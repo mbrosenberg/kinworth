@@ -32,5 +32,6 @@ Before a migration, the server writes a copy of the old ledger to `kinworth.db.b
 Some upgrades run each time a ledger is opened, check the stored shape or data first, and do nothing once the file is current. None of them removes a row.
 
 - The ledger file switches to write-ahead logging.
+- The table `audit_log` for the [audit log](audit-log.md) is added with the first event. An older server ignores it.
 - `crypto_holdings` is unique per wallet, symbol, and owner, so two family members can hold the same coin in a wallet with the same name. A table with the older rule, one row per wallet and symbol, is rebuilt in place.
 - Transaction hashes written by an earlier build are rewritten in the current `v2:` form from the stored fields. Without this, re-importing a statement would insert every trade again. If two stored rows now describe the same trade, both stay.
