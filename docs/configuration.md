@@ -50,14 +50,14 @@ To stay fully offline, set the hours to 0 and turn the daily snapshot off.
 
 ## OpenBao
 
-[OpenBao](openbao.md) explains the setup. A variable wins over the value stored in the settings.
+[OpenBao](openbao.md) explains the setup. A live environment variable wins over the value stored in `kinworth.openbao.json`, so a rotated credential can take effect on restart. `KINWORTH_OPENBAO_*` wins over the matching standard name. An unset or empty prefixed variable falls back to the standard name.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KINWORTH_OPENBAO_ADDR` | unset | Address of OpenBao |
-| `KINWORTH_OPENBAO_ROLE_ID` | unset | AppRole role ID |
-| `KINWORTH_OPENBAO_SECRET_ID` | unset | AppRole secret ID |
-| `KINWORTH_OPENBAO_TOKEN` | unset | Token, instead of an AppRole |
+| `KINWORTH_OPENBAO_ADDR` | unset | Address of OpenBao. Falls back to `OPENBAO_ADDR`. |
+| `KINWORTH_OPENBAO_ROLE_ID` | unset | AppRole role ID. Falls back to `OPENBAO_ROLE_ID`. |
+| `KINWORTH_OPENBAO_SECRET_ID` | unset | AppRole secret ID. Falls back to `OPENBAO_SECRET_ID`. |
+| `KINWORTH_OPENBAO_TOKEN` | unset | Token, instead of an AppRole. Falls back to `OPENBAO_TOKEN`. |
 | `KINWORTH_OPENBAO_MOUNT` | `secret` | Mount of the KV version 2 engine |
 | `KINWORTH_OPENBAO_SECRET_PATH` | `kinworth/vault-key` | Path of the key |
 

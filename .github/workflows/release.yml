@@ -3,8 +3,11 @@
 # Perl and make are required to compile the vendored OpenSSL sources.
 # The images for amd64 and arm64 go to the GitHub container registry.
 #
-# A merge to main that raises the version in Cargo.toml publishes a release. A
-# merge that leaves the version alone ends after the first job. A manual run
+# Every push to main publishes a release unless that commit already has a v*
+# tag. The version is taken from Cargo.toml when that version is a new minor or
+# major, otherwise the next patch after the latest vX.Y.Z tag. The workflow
+# creates the tag with the release and never commits back to main. The server
+# and the command line still report the version in Cargo.toml. A manual run
 # builds everything and publishes nothing.
 name: Release
 
@@ -27,7 +30,7 @@ env:
   IMAGE_NAME: ghcr.io/${{ github.repository }}
 
 jobs:
-  # A version without a tag has not been released yet.
+  # Pick the next version from the tags and Cargo.toml. Do not commit it back.
   plan:
     runs-on: ubuntu-latest
     outputs:
@@ -35,22 +38,19 @@ jobs:
       publish: ${{ steps.plan.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
-      - name: Compare the version with the existing tags
+        with:
+          fetch-depth: 0
+      - name: Choose the version and whether to publish
         id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "The version in Cargo.toml must look like 1.2.3, got: ${version}" >&2
-            exit 1
-          fi
-          publish=false
-          if [[ "${GITHUB_EVENT_NAME}" == push ]]; then
-            tag="$(git ls-remote origin "refs/tags/v${version}")"
-            [[ -n "${tag}" ]] || publish=true
-          fi
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
+          git fetch --tags --force origin
+          plan_output="$(python3 scripts/release_plan.py)"
+          printf '%s\n' "${plan_output}" >> "${GITHUB_OUTPUT}"
+          version="$(printf '%s\n' "${plan_output}" | sed -n 's/^version=//p')"
+          publish="$(printf '%s\n' "${plan_output}" | sed -n 's/^publish=//p')"
           echo "Version ${version}, publish: ${publish}" >> "${GITHUB_STEP_SUMMARY}"
 
   # Every release passes the same checks as a pull request.

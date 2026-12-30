@@ -34,6 +34,10 @@ const ENV_SECRET_ID: &str = "KINWORTH_OPENBAO_SECRET_ID";
 const ENV_TOKEN: &str = "KINWORTH_OPENBAO_TOKEN";
 const ENV_MOUNT: &str = "KINWORTH_OPENBAO_MOUNT";
 const ENV_SECRET_PATH: &str = "KINWORTH_OPENBAO_SECRET_PATH";
+const ENV_ADDR_FALLBACK: &str = "OPENBAO_ADDR";
+const ENV_ROLE_ID_FALLBACK: &str = "OPENBAO_ROLE_ID";
+const ENV_SECRET_ID_FALLBACK: &str = "OPENBAO_SECRET_ID";
+const ENV_TOKEN_FALLBACK: &str = "OPENBAO_TOKEN";
 
 /// Authentication method used against OpenBao.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,6 +460,9 @@ pub fn config_path(db_path: &Path) -> PathBuf {
 }
 
 /// Load file configuration and apply optional environment overrides.
+///
+/// Live environment values win over `kinworth.openbao.json`, so a rotated
+/// AppRole `secret_id` or address can take effect on restart.
 pub fn load_config(db_path: &Path) -> OpenBaoConfig {
     let mut config = read_config_file(db_path).unwrap_or_default();
     apply_env_overrides(&mut config);
@@ -464,7 +471,7 @@ pub fn load_config(db_path: &Path) -> OpenBaoConfig {
 
 /// True when OpenBao address and credentials are present in the environment.
 pub fn env_configured() -> bool {
-    env_nonempty(ENV_ADDR).is_some() && credentials_present_in_env()
+    env_addr().is_some() && credentials_present_in_env()
 }
 
 /// True when OpenBao is the active vault key manager.
@@ -607,7 +614,7 @@ fn read_config_file(db_path: &Path) -> Option<OpenBaoConfig> {
 }
 
 fn apply_env_overrides(config: &mut OpenBaoConfig) {
-    if let Some(value) = env_nonempty(ENV_ADDR) {
+    if let Some(value) = env_addr() {
         config.address = value;
     }
     if let Some(value) = env_nonempty(ENV_MOUNT) {
@@ -616,26 +623,46 @@ fn apply_env_overrides(config: &mut OpenBaoConfig) {
     if let Some(value) = env_nonempty(ENV_SECRET_PATH) {
         config.secret_path = value;
     }
-    if let Some(value) = env_nonempty(ENV_ROLE_ID) {
+    if let Some(value) = env_role_id() {
         config.role_id = Some(value);
-        if env_nonempty(ENV_TOKEN).is_none() {
+        if env_token().is_none() {
             config.auth_mode = AuthMode::Approle;
         }
     }
-    if let Some(value) = env_nonempty(ENV_SECRET_ID) {
+    if let Some(value) = env_secret_id() {
         config.secret_id = Some(value);
     }
-    if let Some(value) = env_nonempty(ENV_TOKEN) {
+    if let Some(value) = env_token() {
         config.token = Some(value);
-        if env_nonempty(ENV_ROLE_ID).is_none() {
+        if env_role_id().is_none() {
             config.auth_mode = AuthMode::Token;
         }
     }
 }
 
 fn credentials_present_in_env() -> bool {
-    env_nonempty(ENV_TOKEN).is_some()
-        || (env_nonempty(ENV_ROLE_ID).is_some() && env_nonempty(ENV_SECRET_ID).is_some())
+    env_token().is_some() || (env_role_id().is_some() && env_secret_id().is_some())
+}
+
+fn env_addr() -> Option<String> {
+    env_with_fallback(ENV_ADDR, ENV_ADDR_FALLBACK)
+}
+
+fn env_role_id() -> Option<String> {
+    env_with_fallback(ENV_ROLE_ID, ENV_ROLE_ID_FALLBACK)
+}
+
+fn env_secret_id() -> Option<String> {
+    env_with_fallback(ENV_SECRET_ID, ENV_SECRET_ID_FALLBACK)
+}
+
+fn env_token() -> Option<String> {
+    env_with_fallback(ENV_TOKEN, ENV_TOKEN_FALLBACK)
+}
+
+/// Prefer the Kinworth-prefixed variable, then the standard OpenBao name.
+fn env_with_fallback(primary: &str, fallback: &str) -> Option<String> {
+    env_nonempty(primary).or_else(|| env_nonempty(fallback))
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -794,5 +821,213 @@ mod tests {
         let encoded = encode_dek(&dek).unwrap();
         assert_eq!(&*decode_dek(&encoded).unwrap(), &dek);
         assert_eq!(&*decode_dek(&hex::encode(dek)).unwrap(), &dek);
+    }
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const OPENBAO_ENV_NAMES: [&str; 10] = [
+        ENV_ADDR,
+        ENV_ROLE_ID,
+        ENV_SECRET_ID,
+        ENV_TOKEN,
+        ENV_MOUNT,
+        ENV_SECRET_PATH,
+        ENV_ADDR_FALLBACK,
+        ENV_ROLE_ID_FALLBACK,
+        ENV_SECRET_ID_FALLBACK,
+        ENV_TOKEN_FALLBACK,
+    ];
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let saved = OPENBAO_ENV_NAMES
+                .iter()
+                .map(|name| {
+                    let previous = std::env::var(name).ok();
+                    std::env::remove_var(name);
+                    (*name, previous)
+                })
+                .collect();
+            Self { saved, _lock: lock }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            std::env::set_var(name, value);
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, previous) in &self.saved {
+                match previous {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    fn db_path_in(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("ledger.db")
+    }
+
+    fn persisted_approle(address: &str, role_id: &str, secret_id: &str) -> OpenBaoConfig {
+        OpenBaoConfig {
+            enabled: true,
+            address: address.to_string(),
+            role_id: Some(role_id.to_string()),
+            secret_id: Some(secret_id.to_string()),
+            ..OpenBaoConfig::default()
+        }
+    }
+
+    #[test]
+    fn kinworth_openbao_vars_take_precedence_over_standard_fallbacks() {
+        let env = EnvGuard::new();
+        env.set(ENV_ADDR, "http://kinworth-openbao:8200");
+        env.set(ENV_ADDR_FALLBACK, "http://standard-openbao:8200");
+        env.set(ENV_ROLE_ID, "kinworth-role");
+        env.set(ENV_ROLE_ID_FALLBACK, "standard-role");
+        env.set(ENV_SECRET_ID, "kinworth-secret");
+        env.set(ENV_SECRET_ID_FALLBACK, "standard-secret");
+        env.set(ENV_TOKEN, "kinworth-token");
+        env.set(ENV_TOKEN_FALLBACK, "standard-token");
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = load_config(&db_path_in(&dir));
+        assert_eq!(config.address, "http://kinworth-openbao:8200");
+        assert_eq!(config.role_id.as_deref(), Some("kinworth-role"));
+        assert_eq!(config.secret_id.as_deref(), Some("kinworth-secret"));
+        assert_eq!(config.token.as_deref(), Some("kinworth-token"));
+        assert!(env_configured());
+    }
+
+    #[test]
+    fn empty_kinworth_openbao_vars_fall_back_to_standard_names() {
+        let env = EnvGuard::new();
+        env.set(ENV_ADDR, "  ");
+        env.set(ENV_ROLE_ID, "");
+        env.set(ENV_SECRET_ID, " ");
+        env.set(ENV_TOKEN, "");
+        env.set(ENV_ADDR_FALLBACK, "http://standard-openbao:8200");
+        env.set(ENV_ROLE_ID_FALLBACK, "standard-role");
+        env.set(ENV_SECRET_ID_FALLBACK, "standard-secret");
+        env.set(ENV_TOKEN_FALLBACK, "standard-token");
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = load_config(&db_path_in(&dir));
+        assert_eq!(config.address, "http://standard-openbao:8200");
+        assert_eq!(config.role_id.as_deref(), Some("standard-role"));
+        assert_eq!(config.secret_id.as_deref(), Some("standard-secret"));
+        assert_eq!(config.token.as_deref(), Some("standard-token"));
+        assert!(env_configured());
+    }
+
+    #[test]
+    fn falls_back_to_standard_openbao_environment_variables() {
+        let env = EnvGuard::new();
+        env.set(ENV_ADDR_FALLBACK, "http://openbao:8200");
+        env.set(ENV_ROLE_ID_FALLBACK, "fallback-role");
+        env.set(ENV_SECRET_ID_FALLBACK, "fallback-secret");
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = load_config(&db_path_in(&dir));
+        assert_eq!(config.address, "http://openbao:8200");
+        assert_eq!(config.role_id.as_deref(), Some("fallback-role"));
+        assert_eq!(config.secret_id.as_deref(), Some("fallback-secret"));
+        assert_eq!(config.auth_mode, AuthMode::Approle);
+        assert!(config.has_secret());
+        assert!(env_configured());
+
+        env.set(ENV_TOKEN_FALLBACK, "fallback-token");
+        std::env::remove_var(ENV_ROLE_ID_FALLBACK);
+        std::env::remove_var(ENV_SECRET_ID_FALLBACK);
+        let token_config = load_config(&db_path_in(&dir));
+        assert_eq!(token_config.token.as_deref(), Some("fallback-token"));
+        assert_eq!(token_config.auth_mode, AuthMode::Token);
+        assert!(env_configured());
+    }
+
+    #[test]
+    fn live_environment_overrides_stale_persisted_credentials_on_restart() {
+        let env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = db_path_in(&dir);
+        save_config(
+            &db_path,
+            &persisted_approle("http://stale-openbao:8200", "stale-role", "stale-secret"),
+        )
+        .unwrap();
+
+        env.set(ENV_ADDR_FALLBACK, "http://live-openbao:8200");
+        env.set(ENV_ROLE_ID_FALLBACK, "rotated-role");
+        env.set(ENV_SECRET_ID_FALLBACK, "rotated-secret");
+        env.set(ENV_MOUNT, "kv");
+        env.set(ENV_SECRET_PATH, "kinworth/rotated-key");
+
+        let config = load_config(&db_path);
+        assert_eq!(config.address, "http://live-openbao:8200");
+        assert_eq!(config.role_id.as_deref(), Some("rotated-role"));
+        assert_eq!(config.secret_id.as_deref(), Some("rotated-secret"));
+        assert_eq!(config.mount, "kv");
+        assert_eq!(config.secret_path, "kinworth/rotated-key");
+        assert!(config.enabled);
+        assert!(config.is_ready());
+        assert!(kms_mode_active(&db_path));
+
+        env.set(ENV_ADDR, "http://prefixed-openbao:8200");
+        env.set(ENV_SECRET_ID, "prefixed-secret");
+        let prefixed = load_config(&db_path);
+        assert_eq!(prefixed.address, "http://prefixed-openbao:8200");
+        assert_eq!(prefixed.secret_id.as_deref(), Some("prefixed-secret"));
+        assert_eq!(prefixed.role_id.as_deref(), Some("rotated-role"));
+    }
+
+    #[test]
+    fn persisted_credentials_stay_in_use_when_no_environment_is_set() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = db_path_in(&dir);
+        save_config(
+            &db_path,
+            &persisted_approle("http://saved-openbao:8200", "saved-role", "saved-secret"),
+        )
+        .unwrap();
+
+        let config = load_config(&db_path);
+        assert_eq!(config.address, "http://saved-openbao:8200");
+        assert_eq!(config.role_id.as_deref(), Some("saved-role"));
+        assert_eq!(config.secret_id.as_deref(), Some("saved-secret"));
+        assert_eq!(config.mount, DEFAULT_MOUNT);
+        assert_eq!(config.secret_path, DEFAULT_SECRET_PATH);
+        assert!(config.is_ready());
+        assert!(kms_mode_active(&db_path));
+        assert!(!env_configured());
+    }
+
+    #[test]
+    fn defaults_stay_unchanged_when_neither_file_nor_environment_is_set() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let config = load_config(&db_path_in(&dir));
+        assert!(!config.enabled);
+        assert!(config.address.is_empty());
+        assert_eq!(config.mount, DEFAULT_MOUNT);
+        assert_eq!(config.secret_path, DEFAULT_SECRET_PATH);
+        assert_eq!(config.auth_mode, AuthMode::Approle);
+        assert!(config.role_id.is_none());
+        assert!(config.secret_id.is_none());
+        assert!(config.token.is_none());
+        assert!(!config.is_ready());
+        assert!(!env_configured());
+        assert!(!kms_mode_active(&db_path_in(&dir)));
     }
 }
