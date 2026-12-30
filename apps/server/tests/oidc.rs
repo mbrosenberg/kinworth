@@ -1738,3 +1738,36 @@ async fn sso_sign_ins_and_what_they_change_are_in_the_audit_log() {
     );
     assert!(!log.body.to_string().contains("audited@example.com"));
 }
+
+#[tokio::test]
+async fn sso_sign_ins_that_fail_at_the_start_are_in_the_audit_log() {
+    // Nothing listens on this port, like a provider that is down.
+    let (_dir, state) = setup_state_with_oidc(Some(oidc_config(
+        "http://127.0.0.1:1",
+        ALLOWED_SUB,
+        ALLOWED_EMAIL,
+    )));
+    setup_unlock_and_logout(&state).await;
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.location(), "/?oidc_error=provider");
+    state.vault.lock().unwrap();
+    let start = request(state.clone(), "POST", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::LOCKED);
+
+    let cookie = password_login(&state).await;
+    let log = request(state, "GET", "/api/admin/audit", None, Some(&cookie)).await;
+    let refused: Vec<_> = log.body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["outcome"] == "failure")
+        .map(|entry| ["actor", "action", "detail"].map(|field| entry[field].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            ["unknown", "sign_in", "method=sso, reason=vault_locked"],
+            ["unknown", "sign_in", "method=sso, reason=provider"],
+        ]
+    );
+}

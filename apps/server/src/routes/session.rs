@@ -505,6 +505,8 @@ pub(super) async fn recover(
     if state.vault.status().state == VaultState::NeedsSetup {
         return Err(ApiError::setup_required());
     }
+    // Refused before the key is looked at, so it is no failed use of the key.
+    kinworth_core::validate_password(&body.new_password).map_err(map_vault_error)?;
     let timezone = state.snapshot.timezone.clone();
     let recovery_key = tokio::task::spawn_blocking({
         let state = state.clone();
@@ -580,6 +582,7 @@ pub(super) async fn change_password(
         return Err(ApiError::kms_mode());
     }
     let user = current_user(&state, &headers)?;
+    kinworth_core::validate_password(&body.new_password).map_err(map_vault_error)?;
     tokio::task::spawn_blocking({
         let state = state.clone();
         move || -> ApiResult<()> {
@@ -640,6 +643,7 @@ pub(super) async fn logout(
 
 pub(super) async fn openbao_unlock(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     if !crate::kms_mode_active(state.vault.db_path()) {
@@ -649,7 +653,7 @@ pub(super) async fn openbao_unlock(
             "OpenBao unlock is only available in OpenBao KMS mode",
         ));
     }
-    crate::try_auto_unlock(&state).await;
+    crate::unlock_with_openbao(&state, Some(client)).await;
     if state.vault.status().state != VaultState::Unlocked {
         return Err(ApiError::openbao_locked());
     }

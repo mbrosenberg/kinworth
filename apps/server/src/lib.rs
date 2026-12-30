@@ -70,6 +70,11 @@ pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Err
 /// Failures leave the vault locked. In OpenBao KMS mode the household password
 /// is not accepted as a fallback.
 pub async fn try_auto_unlock(state: &AppState) {
+    unlock_with_openbao(state, None).await;
+}
+
+/// Like [`try_auto_unlock`]. `client` is who asked for it, if it was a request.
+pub(crate) async fn unlock_with_openbao(state: &AppState, client: Option<audit::Client>) {
     if state.vault.insecure() || state.vault.status().state != VaultState::Locked {
         return;
     }
@@ -102,7 +107,7 @@ pub async fn try_auto_unlock(state: &AppState) {
                 state.openbao.mark_auto_unlocked();
                 routes::ensure_runtime_ready(state, None);
                 tracing::info!("vault auto-unlocked via OpenBao");
-                audit::Event::new(AuditAction::LedgerUnlocked)
+                requested_by(audit::Event::new(AuditAction::LedgerUnlocked), client)
                     .detail("method=openbao")
                     .record(state);
             }
@@ -110,18 +115,18 @@ pub async fn try_auto_unlock(state: &AppState) {
                 tracing::warn!(
                     "OpenBao returned a key, but the ledger did not open; vault remains locked: {err}"
                 );
-                auto_unlock_failed(state, "ledger_not_opened");
+                auto_unlock_failed(state, client, "ledger_not_opened");
             }
         },
         Ok(Err(err)) => {
-            auto_unlock_failed(state, err.outcome());
+            auto_unlock_failed(state, client, err.outcome());
             tracing::warn!(
                 outcome = err.outcome(),
                 "OpenBao auto-unlock failed; vault remains locked"
             );
         }
         Err(_) => {
-            auto_unlock_failed(state, "openbao_unavailable");
+            auto_unlock_failed(state, client, "openbao_unavailable");
             tracing::warn!(
                 outcome = "openbao_unavailable",
                 "OpenBao auto-unlock failed; vault remains locked"
@@ -130,8 +135,16 @@ pub async fn try_auto_unlock(state: &AppState) {
     }
 }
 
-fn auto_unlock_failed(state: &AppState, reason: &str) {
-    audit::Event::failed(AuditAction::LedgerUnlocked)
+fn auto_unlock_failed(state: &AppState, client: Option<audit::Client>, reason: &str) {
+    requested_by(audit::Event::failed(AuditAction::LedgerUnlocked), client)
         .detail(format!("method=openbao, reason={reason}"))
         .record(state);
+}
+
+/// Nobody is signed in while the ledger is locked, so only the address is known.
+fn requested_by(event: audit::Event, client: Option<audit::Client>) -> audit::Event {
+    match client {
+        Some(client) => event.via(client).by_claimed(None),
+        None => event,
+    }
 }

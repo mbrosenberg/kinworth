@@ -47,21 +47,27 @@ struct PreparedOidcStart {
     cookie: axum::http::HeaderValue,
 }
 
-pub(super) async fn oidc_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match prepare_oidc_start(&state, &headers).await {
+pub(super) async fn oidc_start(
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
+    match begin_oidc_start(&state, client, &headers).await {
         Ok(prepared) => with_no_store(redirect_with_cookies(
             &prepared.authorization_url,
             [prepared.cookie],
         )),
         Err(OidcStartFailure::Disabled) => with_no_store(oidc_disabled_response()),
-        Err(OidcStartFailure::VaultLocked) => oidc_error_redirect("vault_locked"),
-        Err(OidcStartFailure::InvalidRequest) => oidc_error_redirect("invalid_request"),
-        Err(OidcStartFailure::Provider) => oidc_error_redirect("provider"),
+        Err(failure) => oidc_error_redirect(failure.reason()),
     }
 }
 
-pub(super) async fn oidc_start_post(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match prepare_oidc_start(&state, &headers).await {
+pub(super) async fn oidc_start_post(
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
+    match begin_oidc_start(&state, client, &headers).await {
         Ok(prepared) => {
             let mut response = Json(OidcStartView {
                 authorization_url: prepared.authorization_url,
@@ -77,6 +83,15 @@ pub(super) async fn oidc_start_post(State(state): State<AppState>, headers: Head
 }
 
 impl OidcStartFailure {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::VaultLocked => "vault_locked",
+            Self::InvalidRequest => "invalid_request",
+            Self::Provider => "provider",
+        }
+    }
+
     fn into_json_response(self) -> Response {
         match self {
             Self::Disabled => oidc_disabled_response(),
@@ -107,6 +122,26 @@ fn oidc_disabled_response() -> Response {
         "OIDC is not enabled",
     )
     .into_response()
+}
+
+/// Record a failed sign-in, before or after the visit to the provider.
+fn record_refusal(state: &AppState, client: Client, reason: &str, username: Option<String>) {
+    Event::failed(AuditAction::SignIn)
+        .via(client)
+        .by_claimed(username)
+        .detail(format!("method=sso, reason={reason}"))
+        .record(state);
+}
+
+/// Prepare the visit to the provider. A failure goes to the audit log.
+async fn begin_oidc_start(
+    state: &AppState,
+    client: Client,
+    headers: &HeaderMap,
+) -> Result<PreparedOidcStart, OidcStartFailure> {
+    prepare_oidc_start(state, headers)
+        .await
+        .inspect_err(|failure| record_refusal(state, client, failure.reason(), None))
 }
 
 async fn prepare_oidc_start(
@@ -200,11 +235,7 @@ pub(super) async fn oidc_callback(
     Query(query): Query<OidcCallbackQuery>,
 ) -> Response {
     let refuse = |reason: &str, username: Option<String>| {
-        Event::failed(AuditAction::SignIn)
-            .via(client)
-            .by_claimed(username)
-            .detail(format!("method=sso, reason={reason}"))
-            .record(&state);
+        record_refusal(&state, client, reason, username);
         oidc_error_redirect(reason)
     };
     let host = request_host(&headers);
