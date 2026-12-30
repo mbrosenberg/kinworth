@@ -10,7 +10,7 @@ Kinworth records who signs in, who changes users or settings, and who downloads 
 | `sign_in` | Sign-in with a password, the household password, or SSO |
 | `sign_in_blocked` | Attempt while the sign-in was blocked after too many wrong passwords |
 | `sign_out` | Sign-out |
-| `ledger_unlocked`, `ledger_locked` | The ledger was opened or locked. OpenBao does this without a user. |
+| `ledger_unlocked`, `ledger_locked` | The ledger was opened or locked. OpenBao does this without a user. If somebody asked for it on the sign-in page, the user is `unknown`. |
 | `password_changed` | The household password was changed |
 | `password_reset` | An administrator set the password of a user |
 | `recovery_key_used` | The recovery key set a new household password. It also signs the administrator in. |
@@ -22,12 +22,12 @@ Kinworth records who signs in, who changes users or settings, and who downloads 
 | `statement_imported`, `history_imported` | Import of a file |
 | `account_deleted` | An account was deleted, alone or with its institution |
 
-Every entry has the time in UTC, the user, the result, and the address of the connection. Some have a target, such as the changed user, and a short detail. `outcome` is `success` or `failure`. Failures are recorded for sign-ins, the setup code, the recovery key, a change of the household password, and OpenBao. Other changes are only recorded when they worked.
+Every entry has the time in UTC, the user, and the result. It also has the address of the connection, unless the server or the identity provider caused it. Some have a target, such as the changed user, and a short detail. `outcome` is `success` or `failure`. Failures are recorded for sign-ins, the setup code, the recovery key, a change of the household password, and OpenBao. Other changes are only recorded when they worked.
 
 - **Changed fields** are named. The role, the sign-in method, and simple settings also show the old and the new value. Secrets and email addresses are never shown.
 - **Ordinary entries** in the ledger, such as a balance or an expense, are not recorded.
 - **A failed sign-in** shows the username only if a user has it. Otherwise it says `unknown`, because people type passwords into the wrong field by mistake. While the ledger is locked, the server does not know the users, so it always says `unknown`.
-- **The reason** of a failed SSO sign-in is one of `unauthorized`, `provider`, `invalid_state`, `invalid_request`, `disabled`, or `vault_locked`. More about it is in the server log.
+- **The reason** of a failed SSO sign-in is one of `unauthorized`, `provider`, `invalid_state`, `invalid_request`, `disabled`, or `vault_locked`. It is also recorded when the visit to the provider could not even start. More about it is in the server log.
 
 ## Address
 
@@ -37,9 +37,12 @@ With Docker, `client` can also be the gateway of the Docker network.
 
 ## How long entries are kept
 
-Entries are kept for 365 days, and at most 10,000 of them. At most 2,000 have no signed-in user, so failed sign-ins cannot push out what users did. If the same failure happens more than ten times in a minute, the rest is left out. The next entry of this kind then says how many in `skipped`.
+Entries are kept for 365 days, and at most 20,000 of them.
 
-While the ledger is locked, up to 200 events wait in memory. They are stored when somebody unlocks it. A restart before that loses them, but not their lines in the server log.
+- **One kind of entry** has the same event, result, and user. Only the newest 500 of each kind are kept. So many imports or failed sign-ins cannot push out a role change or a backup. They can push out older entries of their own kind.
+- **The same failure more than ten times in a minute** fills the ledger no further. When the minute is over, one more entry says in `skipped` how many were left out. The server log has every one of them, each with its address.
+
+While the ledger is locked, up to 200 events wait in memory. They are stored when somebody unlocks it. A restart before that loses them, and the last `skipped` count, but not their lines in the server log.
 
 Nobody can change or delete entries in the dashboard. Someone with the data folder and the key can. If you need a log that an administrator of the server cannot change, forward it to another machine.
 
@@ -58,6 +61,8 @@ With Docker, use a collector that reads container logs, such as Vector, Fluent B
 ```bash
 docker compose logs --no-log-prefix --follow kinworth | jq -c 'select(.target == "audit")'
 ```
+
+Docker keeps container logs without a limit by default. Anyone who can reach the server can cause lines, so set `max-size` and `max-file` for the `json-file` log driver.
 
 As a service, the lines are in the journal: `journalctl -u kinworth -o cat`.
 
