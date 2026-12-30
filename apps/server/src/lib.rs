@@ -18,20 +18,25 @@ mod problems;
 mod routes;
 mod scheduler;
 mod sso;
+mod sso_check;
 mod vault;
 
 pub use routes::{refresh_market, refresh_market_with};
 pub use scheduler::{
     duration_until_next, spawn_daily_backup, spawn_daily_snapshot, spawn_notifications,
-    spawn_refresh,
+    spawn_refresh, spawn_sso_check,
 };
+pub use sso_check::check_sso_sessions;
 
 use std::sync::Arc;
 
 use kinworth_core::AuditAction;
 
 pub use audit::AuditTrail;
-pub use auth::{LoginAttempt, LoginLimiter, SessionStore, LOGIN_MAX_FAILURES};
+pub use auth::{
+    LoginAttempt, LoginLimiter, SessionStore, LOGIN_MAX_FAILURES, SSO_CHECK_INTERVAL,
+    SSO_UNCHECKED_TTL, SSO_UNCONFIRMED_TTL,
+};
 pub use config::{
     BackupConfig, Cli, Config, LogFormat, OidcConfig, RuntimeSettings, SnapshotSchedule,
 };

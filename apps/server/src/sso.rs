@@ -15,7 +15,7 @@ use crate::audit::{Changes, Client, Event};
 use crate::auth::session_token;
 use crate::config::{OidcConfig, OidcConfigError, RuntimeSettings};
 use crate::error::{ApiError, ApiResult};
-use crate::oidc::{callback_redirect_uri, probe_provider, ProviderProbe};
+use crate::oidc::{callback_redirect_uri, probe_provider, resolve_group_role, ProviderProbe};
 use crate::routes::{
     oidc_login_enabled, redact_oidc_diagnostic, require_admin, with_ledger, AppState,
 };
@@ -195,11 +195,7 @@ fn provider_from(state: &AppState, body: ProviderBody) -> ApiResult<OidcConfig> 
     .map_err(config_error)?;
     // The stored secret belongs to the stored provider. Sending it to another
     // address would hand it to whoever runs that one.
-    let other_provider = stored.is_some_and(|stored| {
-        stored.issuer_url != config.issuer_url
-            || stored.internal_issuer_url != config.internal_issuer_url
-            || stored.client_id != config.client_id
-    });
+    let other_provider = stored.is_some_and(|stored| !stored.same_client(&config));
     if other_provider && !typed_secret {
         return Err(config_error(OidcConfigError::ClientSecret));
     }
@@ -218,6 +214,9 @@ fn store(
         if !enabled && oidc_login_enabled(state) {
             require_password_admin(state, conn)?;
         }
+        if let Some(config) = config.as_ref().filter(|_| enabled) {
+            require_own_admin_group(state, conn, headers, config)?;
+        }
         kinworth_core::save_oidc_client(conn, settings.as_ref(), enabled, provider_name)
             .map_err(map_user_error)?;
         let sso_users: Vec<String> = kinworth_core::list_users(conn)
@@ -232,6 +231,10 @@ fn store(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let changed = runtime.oidc_client != config;
+        let same_client = matches!(
+            (&runtime.oidc_client, &config),
+            (Some(old), Some(new)) if old.same_client(new)
+        );
         runtime.oidc_client = config;
         runtime.oidc_enabled = enabled;
         runtime.oidc_provider_name = provider_name.trim().to_string();
@@ -242,6 +245,11 @@ fn store(
             let own = session_token(headers);
             for id in sso_users {
                 state.sessions.revoke_user(&id, own.as_deref());
+            }
+            // The session that stays must not send a refresh token elsewhere, not even
+            // one that the sessions above have left to it.
+            if let Some(own) = own.as_deref().filter(|_| !same_client) {
+                state.sessions.forget_refresh_token(own);
             }
         }
         Ok(())
@@ -256,14 +264,51 @@ pub(crate) fn require_password_admin(
     state: &AppState,
     conn: &kinworth_core::Connection,
 ) -> Result<(), kinworth_app::CommandError> {
-    if !crate::kms_mode_active(state.vault.db_path())
-        || kinworth_core::has_password_admin(conn).map_err(map_user_error)?
-    {
+    if !only_sso_opens(state, conn)? {
         return Ok(());
     }
     Err(kinworth_app::CommandError::new(
         "admin_lockout",
         "without SSO, no administrator could sign in; give one a password first",
+    ))
+}
+
+/// True when an administrator can only sign in through SSO.
+fn only_sso_opens(
+    state: &AppState,
+    conn: &kinworth_core::Connection,
+) -> Result<bool, kinworth_app::CommandError> {
+    Ok(crate::kms_mode_active(state.vault.db_path())
+        && !kinworth_core::has_password_admin(conn).map_err(map_user_error)?)
+}
+
+/// Refuse new groups at the same provider that would not let the caller back in
+/// as an administrator, when SSO is the only way in.
+///
+/// The next check would end the caller's own session, and then nobody could
+/// correct a mistyped group. At another provider, that session is not checked.
+fn require_own_admin_group(
+    state: &AppState,
+    conn: &kinworth_core::Connection,
+    headers: &HeaderMap,
+    config: &OidcConfig,
+) -> Result<(), kinworth_app::CommandError> {
+    let same_provider = state
+        .oidc_client()
+        .is_some_and(|old| old != *config && old.same_client(config));
+    if !same_provider || !config.group_mapping_enabled() {
+        return Ok(());
+    }
+    let groups = session_token(headers).and_then(|own| state.sessions.sso_groups(&own));
+    let stays_admin = groups.is_none_or(|groups| {
+        resolve_group_role(config, &groups) == Some(kinworth_core::ROLE_ADMIN)
+    });
+    if stays_admin || !only_sso_opens(state, conn)? {
+        return Ok(());
+    }
+    Err(kinworth_app::CommandError::new(
+        "admin_groups_lockout",
+        "you are in none of the admin groups, and no administrator has a password",
     ))
 }
 

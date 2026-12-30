@@ -23,6 +23,7 @@ const FAILURES = {
   oidc_access_missing: "settings.ssoAccessMissing",
   oidc_env_managed: "settings.ssoFromEnvironment",
   admin_lockout: "settings.adminLockout",
+  admin_groups_lockout: "settings.ssoAdminGroupsLockout",
 } as const;
 
 const TEST_RESULTS = {

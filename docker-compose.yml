@@ -37,6 +37,7 @@ services:
       # KINWORTH_OIDC_ADMIN_GROUPS: "kinworth-admins"
       # KINWORTH_OIDC_MEMBER_GROUPS: "kinworth-users"
       # KINWORTH_OIDC_VIEWER_GROUPS: "kinworth-viewers"
+      # Kinworth adds offline_access by itself if the provider lists it.
       # KINWORTH_OIDC_SCOPES: "openid profile email groups"
     restart: unless-stopped
 

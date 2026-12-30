@@ -154,6 +154,13 @@ impl OidcConfig {
             .any(|groups| !groups.is_empty())
     }
 
+    /// True when both name the same client at the same provider.
+    pub fn same_client(&self, other: &Self) -> bool {
+        self.issuer_url == other.issuer_url
+            && self.internal_issuer_url == other.internal_issuer_url
+            && self.client_id == other.client_id
+    }
+
     /// Parse optional OIDC settings. Returns `Ok(None)` when the issuer is unset.
     #[allow(clippy::too_many_arguments)]
     pub fn parse(
@@ -474,7 +481,7 @@ fn resolve_scopes(raw: Option<&str>, group_mapping: bool) -> String {
     scopes
 }
 
-fn scope_contains(scopes: &str, wanted: &str) -> bool {
+pub(crate) fn scope_contains(scopes: &str, wanted: &str) -> bool {
     scopes
         .split_whitespace()
         .any(|scope| scope.eq_ignore_ascii_case(wanted))

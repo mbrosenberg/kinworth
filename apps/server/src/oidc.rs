@@ -13,8 +13,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::auth::cookie_secure;
-use crate::config::OidcConfig;
+use crate::auth::{cookie_secure, RefreshToken};
+use crate::config::{scope_contains, OidcConfig};
 
 /// How long a pending OIDC login stays valid.
 pub const OIDC_PENDING_TTL: Duration = Duration::from_secs(10 * 60);
@@ -23,8 +23,11 @@ pub const OIDC_STATE_COOKIE: &str = "kinworth_oidc_state";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Scope that asks for a refresh token.
+const OFFLINE_ACCESS: &str = "offline_access";
+
 /// In-memory, single-use OIDC login attempts.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct OidcPendingStore {
     pending: Mutex<HashMap<String, PendingLogin>>,
 }
@@ -34,6 +37,7 @@ struct PendingLogin {
     nonce: String,
     code_verifier: String,
     redirect_uri: String,
+    offline_access: bool,
     created_at: Instant,
 }
 
@@ -45,6 +49,17 @@ pub struct StartedLogin {
     pub code_verifier: String,
     pub code_challenge: String,
     pub redirect_uri: String,
+    /// Ask for `offline_access` on top of the configured scopes.
+    pub offline_access: bool,
+}
+
+/// What the callback needs to finish a [`StartedLogin`].
+#[derive(Debug, Clone)]
+pub struct TakenLogin {
+    pub nonce: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub offline_access: bool,
 }
 
 /// Identity extracted from a validated ID token and optional userinfo.
@@ -76,12 +91,38 @@ struct DiscoveryDocument {
     token_endpoint: String,
     userinfo_endpoint: Option<String>,
     jwks_uri: Option<String>,
+    scopes_supported: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
-struct TokenResponse {
+/// Answer of the token endpoint. It holds secrets, so it has no `Debug`.
+#[derive(Deserialize)]
+pub struct TokenResponse {
     access_token: Option<String>,
     id_token: Option<String>,
+    refresh_token: Option<RefreshToken>,
+}
+
+impl TokenResponse {
+    /// The refresh token, if the provider gave one.
+    pub fn take_refresh_token(&mut self) -> Option<RefreshToken> {
+        self.refresh_token
+            .take()
+            .filter(|token| !token.expose().is_empty())
+    }
+}
+
+/// Why a check of an open session did not confirm the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshFailure {
+    /// The provider does not let this person in any more.
+    Refused(String),
+    /// The refresh token does not work any more. The person may be locked out, or
+    /// only this one sign-in has ended.
+    TokenInvalid(String),
+    /// The provider rejects the client, which only an administrator can repair.
+    ClientRejected(String),
+    /// The provider could not be reached or gave no usable answer.
+    Unanswered(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,14 +186,10 @@ pub struct ResolvedEndpoints {
     pub token_endpoint: String,
     pub userinfo_endpoint: Option<String>,
     pub jwks_uri: String,
-}
-
-impl Default for OidcPendingStore {
-    fn default() -> Self {
-        Self {
-            pending: Mutex::new(HashMap::new()),
-        }
-    }
+    /// The sign-in should ask for `offline_access` on top of the configured scopes.
+    pub add_offline_access: bool,
+    /// A sign-in uses up the refresh token of an earlier one by the same person.
+    pub keeps_one_refresh_token: bool,
 }
 
 impl OidcPendingStore {
@@ -165,6 +202,7 @@ impl OidcPendingStore {
                     nonce: started.nonce.clone(),
                     code_verifier: started.code_verifier.clone(),
                     redirect_uri: started.redirect_uri.clone(),
+                    offline_access: started.offline_access,
                     created_at: Instant::now(),
                 },
             );
@@ -179,14 +217,17 @@ impl OidcPendingStore {
     }
 
     /// Consume a pending login. Returns `None` when the state is unknown, expired, or reused.
-    pub fn take(&self, state: &str) -> Option<(String, String, String)> {
+    pub fn take(&self, state: &str) -> Option<TakenLogin> {
         let Ok(mut pending) = self.pending.lock() else {
             return None;
         };
         prune_pending(&mut pending, Instant::now());
-        pending
-            .remove(state)
-            .map(|entry| (entry.nonce, entry.code_verifier, entry.redirect_uri))
+        pending.remove(state).map(|entry| TakenLogin {
+            nonce: entry.nonce,
+            code_verifier: entry.code_verifier,
+            redirect_uri: entry.redirect_uri,
+            offline_access: entry.offline_access,
+        })
     }
 }
 
@@ -194,7 +235,7 @@ fn prune_pending(pending: &mut HashMap<String, PendingLogin>, now: Instant) {
     pending.retain(|_, entry| now.saturating_duration_since(entry.created_at) < OIDC_PENDING_TTL);
 }
 
-pub fn start_login(redirect_uri: String) -> StartedLogin {
+pub fn start_login(redirect_uri: String, offline_access: bool) -> StartedLogin {
     let state = random_token();
     let nonce = random_token();
     let code_verifier = random_token();
@@ -205,6 +246,7 @@ pub fn start_login(redirect_uri: String) -> StartedLogin {
         code_verifier,
         code_challenge,
         redirect_uri,
+        offline_access,
     }
 }
 
@@ -241,11 +283,15 @@ pub fn authorization_url(
     let mut url = endpoints.authorization_endpoint.clone();
     let separator = if url.contains('?') { '&' } else { '?' };
     url.push(separator);
+    let mut scopes = config.scopes.clone();
+    if started.offline_access {
+        scopes = format!("{scopes} {OFFLINE_ACCESS}");
+    }
     let params = [
         ("response_type", "code"),
         ("client_id", config.client_id.as_str()),
         ("redirect_uri", started.redirect_uri.as_str()),
-        ("scope", config.scopes.as_str()),
+        ("scope", scopes.as_str()),
         ("state", started.state.as_str()),
         ("nonce", started.nonce.as_str()),
         ("code_challenge", started.code_challenge.as_str()),
@@ -275,6 +321,7 @@ pub fn resolve_endpoints(config: &OidcConfig) -> Result<ResolvedEndpoints, Strin
             ));
         }
     }
+    let keeps_one_refresh_token = is_dex(&document);
     let authorization_endpoint = rewrite_public_url(
         &document.authorization_endpoint,
         &config.internal_issuer_url,
@@ -288,7 +335,39 @@ pub fn resolve_endpoints(config: &OidcConfig) -> Result<ResolvedEndpoints, Strin
         token_endpoint: document.token_endpoint,
         userinfo_endpoint: document.userinfo_endpoint,
         jwks_uri,
+        add_offline_access: adds_offline_access(
+            config,
+            &document.scopes_supported.unwrap_or_default(),
+        ),
+        keeps_one_refresh_token,
     })
+}
+
+/// Whether a sign-in asks for `offline_access`, although the configuration does
+/// not name it.
+///
+/// Some providers give no refresh token without it. At Pocket ID, the token would
+/// end with the browser session there. Keycloak needs no scope, and with it would
+/// leave an offline session behind that outlives the sign-out.
+fn adds_offline_access(config: &OidcConfig, supported: &[String]) -> bool {
+    let keycloak = config.issuer_url.contains("/realms/");
+    !keycloak
+        && !scope_contains(&config.scopes, OFFLINE_ACCESS)
+        && supported.iter().any(|scope| scope == OFFLINE_ACCESS)
+}
+
+/// Whether the provider is Dex, going by the paths of its endpoints.
+///
+/// Dex keeps one refresh token for each person and client, and answers for a
+/// replaced one like for a revoked one. Only here may a session outlive its token.
+fn is_dex(document: &DiscoveryDocument) -> bool {
+    document
+        .authorization_endpoint
+        .strip_suffix("/auth")
+        .is_some_and(|base| {
+            document.token_endpoint == format!("{base}/token")
+                && document.jwks_uri.as_deref() == Some(format!("{base}/keys").as_str())
+        })
 }
 
 /// What a test of the provider found out.
@@ -361,7 +440,7 @@ pub fn exchange_code(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
-) -> Result<(String, Option<String>), String> {
+) -> Result<TokenResponse, String> {
     let agent = http_agent();
     let response = agent
         .post(&endpoints.token_endpoint)
@@ -375,24 +454,140 @@ pub fn exchange_code(
             ("code_verifier", code_verifier),
         ])
         .map_err(|err| format!("OIDC token exchange failed: {err}"))?;
-    let tokens: TokenResponse = response
+    response
         .into_body()
         .read_json()
-        .map_err(|err| format!("OIDC token response was not JSON: {err}"))?;
-    let id_token = tokens
-        .id_token
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "OIDC token response did not include an id_token".to_string())?;
-    Ok((id_token, tokens.access_token))
+        .map_err(|err| format!("OIDC token response was not JSON: {err}"))
 }
 
-pub fn validate_identity(
+/// Exchange a refresh token for new tokens.
+pub fn refresh_tokens(
+    config: &OidcConfig,
+    endpoints: &ResolvedEndpoints,
+    refresh_token: &RefreshToken,
+) -> Result<TokenResponse, RefreshFailure> {
+    let mut response = ureq::Agent::from(http_config().http_status_as_error(false).build())
+        .post(&endpoints.token_endpoint)
+        .header("Accept", "application/json")
+        .send_form([
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.expose()),
+            ("client_id", config.client_id.as_str()),
+            ("client_secret", config.client_secret.as_str()),
+        ])
+        .map_err(|err| RefreshFailure::Unanswered(format!("OIDC refresh failed: {err}")))?;
+    let status = response.status().as_u16();
+    if status == 200 {
+        return response.body_mut().read_json().map_err(|err| {
+            RefreshFailure::Unanswered(format!("OIDC refresh response was not JSON: {err}"))
+        });
+    }
+    let body: Value = response.body_mut().read_json().unwrap_or(Value::Null);
+    Err(refresh_error(
+        status,
+        body.get("error").and_then(Value::as_str),
+    ))
+}
+
+/// Sort an error answer to a refresh. Only one that clearly speaks about the
+/// person may end a session at once.
+fn refresh_error(status: u16, error: Option<&str>) -> RefreshFailure {
+    let text = format!(
+        "the provider answered {status} {}",
+        error.unwrap_or_default()
+    );
+    if status >= 500 {
+        return RefreshFailure::Unanswered(text);
+    }
+    match error {
+        Some("invalid_grant") => RefreshFailure::TokenInvalid(text),
+        Some("access_denied" | "login_required" | "interaction_required" | "consent_required") => {
+            RefreshFailure::Refused(text)
+        }
+        Some("invalid_client" | "unauthorized_client" | "unsupported_grant_type") => {
+            RefreshFailure::ClientRejected(text)
+        }
+        _ => RefreshFailure::Unanswered(text),
+    }
+}
+
+/// The groups of `subject` after a refresh, from the ID token and userinfo like
+/// at a sign-in. Empty when a list decides, because then no group counts.
+///
+/// Missing groups end a session. So the answer is unknown and not empty when
+/// userinfo fails and the ID token names no groups, or when there is no ID token
+/// and userinfo does not mention groups either.
+pub fn refreshed_groups(
+    config: &OidcConfig,
+    endpoints: &ResolvedEndpoints,
+    tokens: &TokenResponse,
+    subject: &str,
+) -> Result<Vec<String>, RefreshFailure> {
+    let same_person = |found: &str| {
+        if found == subject {
+            return Ok(());
+        }
+        Err(RefreshFailure::Refused(
+            "the provider answered for another subject".to_string(),
+        ))
+    };
+    let claims = tokens
+        .id_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(|id_token| decode_id_token(config, endpoints, id_token))
+        .transpose()
+        .map_err(RefreshFailure::Unanswered)?;
+    if let Some(claims) = &claims {
+        same_person(&claims.sub)?;
+    }
+    if !config.group_mapping_enabled() {
+        return Ok(Vec::new());
+    }
+    let from_token = claims.as_ref().and_then(|claims| claims.groups.as_ref());
+    let mut groups = parse_groups_claim(from_token);
+    let userinfo = match (
+        endpoints.userinfo_endpoint.as_deref(),
+        tokens.access_token.as_deref(),
+    ) {
+        (Some(url), Some(access_token)) => Some(fetch_userinfo(url, access_token)),
+        _ => None,
+    };
+    match userinfo {
+        Some(Ok(userinfo)) => {
+            match userinfo.sub.as_deref() {
+                Some(sub) => same_person(sub)?,
+                None if claims.is_none() => {
+                    return Err(RefreshFailure::Unanswered(
+                        "OIDC userinfo did not name a subject".to_string(),
+                    ))
+                }
+                None => {}
+            }
+            if claims.is_none() && userinfo.groups.is_none() {
+                return Err(RefreshFailure::Unanswered(
+                    "the refresh returned no id_token and userinfo names no groups".to_string(),
+                ));
+            }
+            merge_groups(&mut groups, parse_groups_claim(userinfo.groups.as_ref()));
+        }
+        Some(Err(err)) if from_token.is_none() => return Err(RefreshFailure::Unanswered(err)),
+        None if claims.is_none() => {
+            return Err(RefreshFailure::Unanswered(
+                "the refresh returned neither an id_token nor userinfo".to_string(),
+            ))
+        }
+        _ => {}
+    }
+    Ok(groups)
+}
+
+/// Check the signature, issuer, audience, and lifetime of an ID token.
+fn decode_id_token(
     config: &OidcConfig,
     endpoints: &ResolvedEndpoints,
     id_token: &str,
-    nonce: &str,
-    access_token: Option<&str>,
-) -> Result<OidcIdentity, String> {
+) -> Result<IdTokenClaims, String> {
     let header =
         decode_header(id_token).map_err(|err| format!("invalid id_token header: {err}"))?;
     if header.alg != Algorithm::RS256 {
@@ -420,11 +615,26 @@ pub fn validate_identity(
     if !claims.aud.contains(&config.client_id) {
         return Err("id_token audience does not include the client id".to_string());
     }
-    if claims.nonce.as_deref() != Some(nonce) {
-        return Err("id_token nonce does not match the login request".to_string());
-    }
     if claims.exp <= chrono::Utc::now().timestamp() {
         return Err("id_token is expired".to_string());
+    }
+    Ok(claims)
+}
+
+pub fn validate_identity(
+    config: &OidcConfig,
+    endpoints: &ResolvedEndpoints,
+    tokens: &TokenResponse,
+    nonce: &str,
+) -> Result<OidcIdentity, String> {
+    let id_token = tokens
+        .id_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "OIDC token response did not include an id_token".to_string())?;
+    let claims = decode_id_token(config, endpoints, id_token)?;
+    if claims.nonce.as_deref() != Some(nonce) {
+        return Err("id_token nonce does not match the login request".to_string());
     }
     let mut identity = OidcIdentity {
         subject: claims.sub,
@@ -434,9 +644,10 @@ pub fn validate_identity(
         preferred_username: nonempty_claim(claims.preferred_username),
         groups: parse_groups_claim(claims.groups.as_ref()),
     };
-    if let (Some(userinfo_endpoint), Some(access_token)) =
-        (endpoints.userinfo_endpoint.as_deref(), access_token)
-    {
+    if let (Some(userinfo_endpoint), Some(access_token)) = (
+        endpoints.userinfo_endpoint.as_deref(),
+        tokens.access_token.as_deref(),
+    ) {
         if let Ok(userinfo) = fetch_userinfo(userinfo_endpoint, access_token) {
             if let Some(sub) = userinfo.sub.as_deref() {
                 if sub != identity.subject {
@@ -762,10 +973,77 @@ mod tests {
     #[test]
     fn pending_state_is_single_use() {
         let store = OidcPendingStore::default();
-        let started = start_login("http://127.0.0.1:8080/api/auth/oidc/callback".into());
+        let started = start_login("http://127.0.0.1:8080/api/auth/oidc/callback".into(), false);
         store.insert(&started);
         assert!(store.take(&started.state).is_some());
         assert!(store.take(&started.state).is_none());
+    }
+
+    #[test]
+    fn offline_access_is_only_added_where_the_provider_lists_it() {
+        let listed = ["openid".to_string(), OFFLINE_ACCESS.to_string()];
+        let mut config = sample_config();
+        assert!(adds_offline_access(&config, &listed));
+        assert!(!adds_offline_access(&config, &listed[..1]));
+        config.scopes = "openid offline_access".to_string();
+        assert!(!adds_offline_access(&config, &listed));
+
+        let mut keycloak = sample_config();
+        keycloak.issuer_url = "https://idp.example.com/realms/home".to_string();
+        assert!(!adds_offline_access(&keycloak, &listed));
+    }
+
+    #[test]
+    fn dex_is_told_from_other_providers_by_its_endpoints() {
+        let document = |auth: &str, token: &str, keys: &str| DiscoveryDocument {
+            issuer: None,
+            authorization_endpoint: format!("https://idp.example.com{auth}"),
+            token_endpoint: format!("https://idp.example.com{token}"),
+            userinfo_endpoint: None,
+            jwks_uri: Some(format!("https://idp.example.com{keys}")),
+            scopes_supported: None,
+        };
+        assert!(is_dex(&document("/auth", "/token", "/keys")));
+        assert!(is_dex(&document("/dex/auth", "/dex/token", "/dex/keys")));
+        for (auth, token, keys) in [
+            ("/authorize", "/api/oidc/token", "/.well-known/jwks.json"),
+            (
+                "/realms/home/protocol/openid-connect/auth",
+                "/realms/home/protocol/openid-connect/token",
+                "/realms/home/protocol/openid-connect/certs",
+            ),
+            ("/auth", "/other/token", "/keys"),
+        ] {
+            assert!(!is_dex(&document(auth, token, keys)), "{auth}");
+        }
+    }
+
+    #[test]
+    fn only_an_answer_about_the_person_counts_as_refused() {
+        for (status, error, refused) in [
+            (400, Some("invalid_grant"), true),
+            (400, Some("login_required"), true),
+            (403, Some("access_denied"), true),
+            (500, Some("invalid_grant"), false),
+            (429, None, false),
+            (404, None, false),
+            (400, Some("invalid_request"), false),
+            (401, Some("invalid_client"), false),
+        ] {
+            let failure = refresh_error(status, error);
+            assert_eq!(
+                matches!(
+                    failure,
+                    RefreshFailure::Refused(_) | RefreshFailure::TokenInvalid(_)
+                ),
+                refused,
+                "{failure:?}"
+            );
+        }
+        assert!(matches!(
+            refresh_error(401, Some("invalid_client")),
+            RefreshFailure::ClientRejected(_)
+        ));
     }
 
     #[test]

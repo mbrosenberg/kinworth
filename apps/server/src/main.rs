@@ -5,7 +5,8 @@ use std::net::SocketAddr;
 use clap::Parser;
 use kinworth_server::{
     app, run_healthcheck, spawn_daily_backup, spawn_daily_snapshot, spawn_notifications,
-    spawn_refresh, state_from_config, try_auto_unlock, Cli, Config, LogFormat, VaultState,
+    spawn_refresh, spawn_sso_check, state_from_config, try_auto_unlock, Cli, Config, LogFormat,
+    VaultState,
 };
 use tokio::net::TcpListener;
 use tracing::{error, info};
@@ -53,6 +54,7 @@ async fn run(config: Config) -> Result<(), String> {
     spawn_daily_snapshot(state.clone());
     spawn_daily_backup(state.clone());
     spawn_notifications(state.clone());
+    spawn_sso_check(state.clone());
     let listener = TcpListener::bind(config.bind)
         .await
         .map_err(|err| format!("failed to bind {}: {err}", config.bind))?;

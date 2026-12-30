@@ -1,6 +1,7 @@
-//! Daily price refresh, net-worth snapshot, and backup at a fixed local clock time.
+//! Daily price refresh, net-worth snapshot, and backup at a fixed local clock time,
+//! and the check of open SSO sessions.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -16,6 +17,7 @@ use crate::config::SnapshotSchedule;
 use crate::notify;
 use crate::problems::Problem;
 use crate::routes::{refresh_market, AppState};
+use crate::sso_check::check_sso_sessions;
 
 const STARTUP_DELAY: Duration = Duration::from_secs(2);
 
@@ -153,6 +155,22 @@ pub fn spawn_refresh(state: AppState) {
                     report.prices_updated, report.fx_updated
                 );
                 Ok(())
+            })
+            .await;
+        }
+    });
+}
+
+/// Spawn the check of open SSO sessions with the identity provider.
+///
+/// The loop only wakes every [`TICK`]. Each session has its own time to be checked.
+pub fn spawn_sso_check(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(TICK).await;
+            let state = state.clone();
+            run_blocking("SSO session check", move || {
+                check_sso_sessions(&state, Instant::now())
             })
             .await;
         }

@@ -1,6 +1,8 @@
 //! OIDC login tests against a local mock identity provider.
 
 mod common;
+#[path = "oidc/session_check.rs"]
+mod session_check;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -46,6 +48,53 @@ struct MockIdp {
     /// Tells a test that the server asks for tokens, and lets it hold back the answer.
     token_asked: Arc<tokio::sync::Notify>,
     token_gate: Arc<tokio::sync::RwLock<()>>,
+    refresh: Arc<Mutex<RefreshRules>>,
+}
+
+/// How the mock provider treats refresh tokens.
+#[derive(Clone, Default)]
+struct RefreshRules {
+    /// Hand out refresh tokens, a new one with every answer.
+    enabled: bool,
+    /// The refresh tokens that still work, one for each sign-in.
+    live: Vec<String>,
+    issued: usize,
+    /// Let a sign-in use up the refresh token of the one before, and name the
+    /// endpoints like Dex does.
+    like_dex: bool,
+    /// Answer every refresh with this status and error.
+    failure: Option<(u16, &'static str)>,
+    /// Subject in the refreshed ID token, if it differs.
+    other_subject: Option<&'static str>,
+    /// Leave the groups out of a refreshed ID token, so only userinfo has them.
+    groups_only_in_userinfo: bool,
+    userinfo_down: bool,
+    /// Answer a refresh without an ID token.
+    no_id_token: bool,
+    userinfo_without_groups: bool,
+    /// Only hand out a refresh token for the scope `offline_access`.
+    needs_offline_access: bool,
+    scopes_supported: Vec<&'static str>,
+    /// Refuse the scope `offline_access`, although it is listed.
+    refuses_offline_access: bool,
+    /// Scopes of every sign-in so far.
+    asked_scopes: Vec<String>,
+}
+
+impl RefreshRules {
+    /// A new token, in place of the one that was `used` for a refresh.
+    fn next_token(&mut self, used: Option<&str>) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let replaces_all = self.like_dex && used.is_none();
+        self.live
+            .retain(|token| !replaces_all && Some(token.as_str()) != used);
+        self.issued += 1;
+        let token = format!("refresh-token-{}", self.issued);
+        self.live.push(token.clone());
+        Some(token)
+    }
 }
 
 #[derive(Clone)]
@@ -53,6 +102,7 @@ struct IssuedCode {
     nonce: String,
     challenge: String,
     redirect_uri: String,
+    scope: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,15 +111,22 @@ struct AuthorizeQuery {
     state: String,
     nonce: String,
     code_challenge: String,
+    scope: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct TokenForm {
+    grant_type: String,
+    #[serde(default)]
     code: String,
+    #[serde(default)]
     redirect_uri: String,
     client_id: String,
     client_secret: String,
+    #[serde(default)]
     code_verifier: String,
+    #[serde(default)]
+    refresh_token: String,
 }
 
 fn oidc_config(issuer: &str, subjects: &str, emails: &str) -> OidcConfig {
@@ -133,11 +190,14 @@ async fn start_mock_idp_with_groups(
         issuer_suffix: Arc::default(),
         token_asked: Arc::default(),
         token_gate: Arc::default(),
+        refresh: Arc::default(),
     };
     let app = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/jwks", get(jwks))
+        .route("/keys", get(jwks))
         .route("/authorize", get(authorize))
+        .route("/auth", get(authorize))
         .route("/token", post(token))
         .route("/userinfo", get(userinfo))
         .with_state(idp.clone());
@@ -148,12 +208,19 @@ async fn start_mock_idp_with_groups(
 }
 
 async fn discovery(State(idp): State<MockIdp>) -> Json<Value> {
+    let rules = idp.refresh.lock().unwrap();
+    let (authorize, keys) = if rules.like_dex {
+        ("auth", "keys")
+    } else {
+        ("authorize", "jwks")
+    };
     Json(json!({
         "issuer": idp.issuer,
-        "authorization_endpoint": format!("{}/authorize", idp.issuer),
+        "authorization_endpoint": format!("{}/{authorize}", idp.issuer),
         "token_endpoint": format!("{}/token", idp.issuer),
         "userinfo_endpoint": format!("{}/userinfo", idp.issuer),
-        "jwks_uri": format!("{}/jwks", idp.issuer),
+        "jwks_uri": format!("{}/{keys}", idp.issuer),
+        "scopes_supported": rules.scopes_supported,
     }))
 }
 
@@ -171,6 +238,16 @@ async fn jwks() -> Json<Value> {
 }
 
 async fn authorize(State(idp): State<MockIdp>, Query(query): Query<AuthorizeQuery>) -> Response {
+    let mut refresh = idp.refresh.lock().unwrap();
+    refresh.asked_scopes.push(query.scope.clone());
+    if refresh.refuses_offline_access && query.scope.contains("offline_access") {
+        let location = format!(
+            "{}?error=invalid_scope&state={}",
+            query.redirect_uri, query.state
+        );
+        return Redirect::temporary(&location).into_response();
+    }
+    drop(refresh);
     let code = format!("code-{}", query.state);
     idp.codes.lock().unwrap().insert(
         code.clone(),
@@ -178,6 +255,7 @@ async fn authorize(State(idp): State<MockIdp>, Query(query): Query<AuthorizeQuer
             nonce: query.nonce,
             challenge: query.code_challenge,
             redirect_uri: query.redirect_uri.clone(),
+            scope: query.scope,
         },
     );
     let location = format!("{}?code={}&state={}", query.redirect_uri, code, query.state);
@@ -190,6 +268,9 @@ async fn token(State(idp): State<MockIdp>, Form(form): Form<TokenForm>) -> Respo
     if form.client_id != CLIENT_ID || form.client_secret != CLIENT_SECRET {
         let error = Json(json!({ "error": "invalid_client" }));
         return (StatusCode::UNAUTHORIZED, error).into_response();
+    }
+    if form.grant_type == "refresh_token" {
+        return refresh(&idp, &form.refresh_token);
     }
     let issued = idp.codes.lock().unwrap().remove(&form.code);
     let Some(issued) = issued else {
@@ -206,36 +287,76 @@ async fn token(State(idp): State<MockIdp>, Form(form): Form<TokenForm>) -> Respo
     if challenge != issued.challenge {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let mut header = Header::new(Algorithm::RS256);
-    header.kid = Some("test-key".to_string());
     let groups = idp.groups.lock().unwrap().clone();
     let claims = json!({
-        "iss": format!("{}{}", idp.issuer, idp.issuer_suffix.lock().unwrap()),
-        "aud": CLIENT_ID,
-        "sub": idp.subject,
         "email": idp.email,
         "email_verified": idp.email_verified,
         "name": idp.name,
         "preferred_username": idp.preferred_username,
         "groups": groups,
         "nonce": issued.nonce,
+    });
+    let mut rules = idp.refresh.lock().unwrap();
+    let gives_token = !rules.needs_offline_access || issued.scope.contains("offline_access");
+    let refresh_token = gives_token.then(|| rules.next_token(None)).flatten();
+    let id_token = id_token(&idp, &idp.subject, claims);
+    token_answer(Some(id_token), refresh_token)
+}
+
+/// Answer to a refresh. A refreshed ID token has no nonce.
+fn refresh(idp: &MockIdp, refresh_token: &str) -> Response {
+    let rules = idp.refresh.lock().unwrap().clone();
+    let failure = rules.failure.or_else(|| {
+        let works = rules.enabled && rules.live.iter().any(|live| live == refresh_token);
+        (!works).then_some((400, "invalid_grant"))
+    });
+    if let Some((status, error)) = failure {
+        let status = StatusCode::from_u16(status).unwrap();
+        return (status, Json(json!({ "error": error }))).into_response();
+    }
+    let claims = if rules.groups_only_in_userinfo {
+        json!({})
+    } else {
+        json!({ "groups": *idp.groups.lock().unwrap() })
+    };
+    let subject = rules.other_subject.unwrap_or(&idp.subject);
+    let id_token = (!rules.no_id_token).then(|| id_token(idp, subject, claims));
+    let next = idp.refresh.lock().unwrap().next_token(Some(refresh_token));
+    token_answer(id_token, next)
+}
+
+/// ID token for `subject` that also holds `claims`.
+fn id_token(idp: &MockIdp, subject: &str, mut claims: Value) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("test-key".to_string());
+    let base = json!({
+        "iss": format!("{}{}", idp.issuer, idp.issuer_suffix.lock().unwrap()),
+        "aud": CLIENT_ID,
+        "sub": subject,
         "iat": now,
         "exp": now + 300,
     });
-    let id_token = encode(
+    for (key, value) in base.as_object().unwrap() {
+        claims[key] = value.clone();
+    }
+    encode(
         &header,
         &claims,
         &EncodingKey::from_rsa_pem(RSA_PRIVATE_PEM.as_bytes()).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn token_answer(id_token: Option<String>, refresh_token: Option<String>) -> Response {
     Json(json!({
         "access_token": "access-token",
         "token_type": "Bearer",
         "id_token": id_token,
+        "refresh_token": refresh_token,
     }))
     .into_response()
 }
@@ -248,16 +369,20 @@ async fn userinfo(State(idp): State<MockIdp>, headers: HeaderMap) -> Response {
     if !authorized {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let groups = idp.groups.lock().unwrap().clone();
-    Json(json!({
+    if idp.refresh.lock().unwrap().userinfo_down {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let mut claims = json!({
         "sub": idp.subject,
         "email": idp.email,
         "email_verified": idp.email_verified,
         "name": idp.name,
         "preferred_username": idp.preferred_username,
-        "groups": groups,
-    }))
-    .into_response()
+    });
+    if !idp.refresh.lock().unwrap().userinfo_without_groups {
+        claims["groups"] = json!(*idp.groups.lock().unwrap());
+    }
+    Json(claims).into_response()
 }
 
 struct HttpResponse {
@@ -720,13 +845,18 @@ async fn oidc_login_provisions_and_matches_the_users_table() {
 async fn complete_oidc_login(state: &AppState) -> HttpResponse {
     let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
     assert_eq!(start.status, StatusCode::FOUND, "{}", start.location());
-    let callback = callback_path(&follow_idp_redirect(&start.location()).await);
+    follow_to_provider(state, &start).await
+}
+
+/// Let the provider answer a redirect of the server, and return to the callback.
+async fn follow_to_provider(state: &AppState, redirect: &HttpResponse) -> HttpResponse {
+    let callback = callback_path(&follow_idp_redirect(&redirect.location()).await);
     request(
         state.clone(),
         "GET",
         &callback,
         None,
-        Some(&start.cookie_header()),
+        Some(&redirect.cookie_header()),
     )
     .await
 }
@@ -1792,6 +1922,23 @@ async fn a_username_opens_no_prepared_user_when_a_list_decides() {
     assert_eq!(finish.location(), "/?oidc_error=unauthorized");
 }
 
+/// `actor action outcome target detail` of every audit entry, from old to new.
+async fn audit_lines(state: &AppState, cookie: &str) -> Vec<String> {
+    let uri = "/api/admin/audit?limit=200";
+    let log = request(state.clone(), "GET", uri, None, Some(cookie)).await;
+    let text = |value: &Value| value.as_str().unwrap_or("-").to_string();
+    let entries = log.body["entries"].as_array().unwrap();
+    entries
+        .iter()
+        .rev()
+        .map(|entry| {
+            ["actor", "action", "outcome", "target", "detail"]
+                .map(|field| text(&entry[field]))
+                .join(" ")
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn sso_sign_ins_and_what_they_change_are_in_the_audit_log() {
     let groups = vec![MEMBER_GROUP.to_string()];
@@ -1809,20 +1956,7 @@ async fn sso_sign_ins_and_what_they_change_are_in_the_audit_log() {
     let forged = "/api/auth/oidc/callback?code=x&state=forged";
     request(state.clone(), "GET", forged, None, None).await;
 
-    let log = request(state, "GET", "/api/admin/audit", None, Some(&cookie)).await;
-    let text = |value: &Value| value.as_str().unwrap_or("-").to_string();
-    let recorded: Vec<String> = log.body["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .rev()
-        .skip(2)
-        .map(|entry| {
-            ["actor", "action", "outcome", "target", "detail"]
-                .map(|field| text(&entry[field]))
-                .join(" ")
-        })
-        .collect();
+    let recorded = audit_lines(&state, &cookie).await.split_off(2);
     assert_eq!(
         recorded,
         [
@@ -1834,6 +1968,7 @@ async fn sso_sign_ins_and_what_they_change_are_in_the_audit_log() {
             "unknown sign_in failure - method=sso, reason=invalid_state",
         ]
     );
+    let log = request(state, "GET", "/api/admin/audit", None, Some(&cookie)).await;
     assert!(!log.body.to_string().contains("audited@example.com"));
 }
 
