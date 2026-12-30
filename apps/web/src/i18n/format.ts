@@ -122,6 +122,11 @@ export function formatDateTime(locale: Locale, timestamp: string): string {
   return new Intl.DateTimeFormat(DATE_LOCALES[locale], { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
+/** File size in megabytes, or in kilobytes below one of them. */
+export function formatFileSize(bytes: number): string {
+  return bytes < 1_000_000 ? `${Math.ceil(bytes / 1000)} kB` : `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
+
 const MONTHS: MessageKey[] = [
   "projection.monthShort1",
   "projection.monthShort2",

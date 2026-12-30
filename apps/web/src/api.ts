@@ -525,6 +525,77 @@ export async function downloadAdminBackup(): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
+export interface AdminBackupSettings {
+  enabled: boolean;
+  time: string;
+  keep: number;
+}
+
+export interface AdminBackups extends AdminBackupSettings {
+  timezone: string;
+  folder: string;
+  lastResult: { ok: boolean; at: string; detail: string | null } | null;
+  /** There are backups, but none from the last 48 hours. */
+  overdue: boolean;
+  backups: { name: string; at: string; size: number }[];
+}
+
+export async function loadAdminBackups(): Promise<AdminBackups> {
+  return adminJson<AdminBackups>("/api/admin/backups");
+}
+
+export async function saveAdminBackups(input: AdminBackupSettings): Promise<AdminBackups> {
+  return adminJson<AdminBackups>("/api/admin/backups", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function runAdminBackup(): Promise<AdminBackups> {
+  return adminJson<AdminBackups>("/api/admin/backups", { method: "POST" });
+}
+
+export interface AdminReceiver {
+  enabled: boolean;
+  kind: "ntfy" | "webhook";
+  address: string;
+}
+
+export interface AdminNotifications extends AdminReceiver {
+  hasToken: boolean;
+  failing: boolean;
+}
+
+/** Without a token the server keeps the stored one. An empty token removes it. */
+export type AdminNotificationsInput = AdminReceiver & { token?: string };
+
+export interface AdminNotificationTest {
+  ok: boolean;
+  status: "sent" | "rejected" | "unreachable";
+  httpStatus?: number;
+}
+
+export async function loadAdminNotifications(): Promise<AdminNotifications> {
+  return adminJson<AdminNotifications>("/api/admin/notifications");
+}
+
+export async function saveAdminNotifications(input: AdminNotificationsInput): Promise<AdminNotifications> {
+  return adminJson<AdminNotifications>("/api/admin/notifications", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function testAdminNotifications(input: AdminNotificationsInput): Promise<AdminNotificationTest> {
+  return adminJson<AdminNotificationTest>("/api/admin/notifications/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
 export function readFailure(err: unknown): CommandFailure {
   if (typeof err === "string") {
     try {

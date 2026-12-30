@@ -23,15 +23,29 @@ import {
 import { readFailure } from "../api";
 import { useI18n } from "../i18n";
 import { AuditPanel } from "./AuditPanel";
+import { BackupPanel } from "./BackupPanel";
+import { NotificationPanel } from "./NotificationPanel";
 import { SsoPanel } from "./SsoPanel";
 
-type Section = "users" | "sso" | "vault" | "automation" | "audit";
+type Section = "users" | "sso" | "vault" | "automation" | "backups" | "notifications" | "audit";
 
-const SECTIONS: { id: Section; label: `settings.${Section}` }[] = [
+const SECTIONS: {
+  id: Section;
+  label:
+    | "settings.users"
+    | "settings.sso"
+    | "settings.vault"
+    | "settings.automation"
+    | "settings.audit"
+    | "backups.title"
+    | "notifications.title";
+}[] = [
   { id: "users", label: "settings.users" },
   { id: "sso", label: "settings.sso" },
   { id: "vault", label: "settings.vault" },
   { id: "automation", label: "settings.automation" },
+  { id: "backups", label: "backups.title" },
+  { id: "notifications", label: "notifications.title" },
   { id: "audit", label: "settings.audit" },
 ];
 
@@ -182,6 +196,8 @@ export function SettingsPage({
             onInvalid={(message) => setError(message)}
           />
         ) : null}
+        {section === "backups" ? <BackupPanel /> : null}
+        {section === "notifications" ? <NotificationPanel /> : null}
         {section === "audit" ? <AuditPanel /> : null}
       </section>
       {editor ? (
