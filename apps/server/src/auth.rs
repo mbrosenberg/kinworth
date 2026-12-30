@@ -51,7 +51,7 @@ impl SessionStore {
     /// Issue a session bound to `user_id`.
     pub fn issue_for(&self, user_id: &str) -> String {
         let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        rand::rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
         if let Ok(mut tokens) = self.tokens.lock() {
             prune_sessions(&mut tokens, self.ttl, Instant::now());

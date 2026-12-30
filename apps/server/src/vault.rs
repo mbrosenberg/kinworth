@@ -61,7 +61,7 @@ const SETUP_CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// Random setup code of 60 bits, such as `K7QF-2MXP-9RTA`.
 fn random_setup_code() -> String {
     let mut bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let mut code = String::new();
     for (index, byte) in bytes.iter().enumerate() {
         if index > 0 && index % 4 == 0 {
