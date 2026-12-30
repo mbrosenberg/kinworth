@@ -133,7 +133,9 @@ pub fn status_for_code(code: &str) -> StatusCode {
         "invalid_password" | "invalid_recovery_key" | "unauthorized" => StatusCode::UNAUTHORIZED,
         "forbidden" => StatusCode::FORBIDDEN,
         "unknown_user" => StatusCode::NOT_FOUND,
-        "last_admin" | "duplicate_username" | "duplicate_oidc_subject" => StatusCode::CONFLICT,
+        "last_admin" | "admin_lockout" | "duplicate_username" | "duplicate_oidc_subject" => {
+            StatusCode::CONFLICT
+        }
         "needs_setup" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     }

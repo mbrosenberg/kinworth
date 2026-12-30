@@ -303,17 +303,41 @@ export interface AdminSettings {
   snapshotTime: string;
   snapshotTz: string;
   oidcConfigured: boolean;
+  /** Where the identity provider comes from. The environment wins and is read-only here. */
+  oidcSource: "environment" | "settings" | null;
+  oidcCallbackUrl: string | null;
   issuerUrl: string | null;
+  internalIssuerUrl: string | null;
   clientId: string | null;
   oidcAdminGroups: string[];
   oidcMemberGroups: string[];
+  oidcAllowedEmails: string[];
   oidcGroupMapping: boolean;
 }
 
-export type AdminSettingsWritable = Omit<
+/** Settings of the server. Fields of single sign-on that are missing keep their value. */
+export type AdminSettingsWritable = Pick<
   AdminSettings,
-  "oidcConfigured" | "issuerUrl" | "clientId" | "oidcAdminGroups" | "oidcMemberGroups" | "oidcGroupMapping"
->;
+  "refreshIntervalHours" | "snapshotEnabled" | "snapshotTime" | "snapshotTz"
+> &
+  Partial<Pick<AdminSettings, "oidcEnabled" | "oidcProviderName">>;
+
+export interface AdminSsoProvider {
+  issuerUrl: string;
+  internalIssuerUrl: string;
+  clientId: string;
+  /** Empty keeps the stored secret. The server never returns it. */
+  clientSecret: string;
+  adminGroups: string[];
+  memberGroups: string[];
+  allowedEmails: string[];
+}
+
+export interface AdminSsoTest {
+  ok: boolean;
+  status: "ok" | "credentials_unchecked" | "credentials_rejected" | "provider_unusable";
+  detail?: string;
+}
 
 export interface AdminOpenBao {
   enabled: boolean;
@@ -398,6 +422,28 @@ export async function loadAdminSettings(): Promise<AdminSettings> {
 export async function saveAdminSettings(input: AdminSettingsWritable): Promise<AdminSettings> {
   return adminJson<AdminSettings>("/api/admin/settings", {
     method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function saveAdminSso(
+  input: AdminSsoProvider & { enabled: boolean; providerName: string },
+): Promise<AdminSettings> {
+  return adminJson<AdminSettings>("/api/admin/sso", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function removeAdminSso(): Promise<AdminSettings> {
+  return adminJson<AdminSettings>("/api/admin/sso", { method: "DELETE" });
+}
+
+export async function testAdminSso(input: AdminSsoProvider): Promise<AdminSsoTest> {
+  return adminJson<AdminSsoTest>("/api/admin/sso/test", {
+    method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });

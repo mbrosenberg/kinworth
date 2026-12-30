@@ -14,11 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::session_token;
 use crate::error::{ApiError, ApiResult};
+use crate::oidc::callback_redirect_uri;
 use crate::openbao::{
     self, load_config, remove_config, save_config, store_vault_key, AuthMode, OpenBaoClient,
     OpenBaoConfig, OpenBaoError,
 };
-use crate::routes::{no_store, require_admin, with_ledger, AppState};
+use crate::routes::{no_store, oidc_login_enabled, require_admin, with_ledger, AppState};
+use crate::sso::require_password_admin;
 use crate::vault::VaultState;
 
 #[derive(Debug, Serialize)]
@@ -67,18 +69,25 @@ struct SettingsView {
     snapshot_time: String,
     snapshot_tz: String,
     oidc_configured: bool,
+    /// `environment`, `settings`, or nothing while no provider is known.
+    oidc_source: Option<&'static str>,
+    /// Address to register at the provider, as this browser reaches the server.
+    oidc_callback_url: Option<String>,
     issuer_url: Option<String>,
+    internal_issuer_url: Option<String>,
     client_id: Option<String>,
     oidc_admin_groups: Vec<String>,
     oidc_member_groups: Vec<String>,
+    oidc_allowed_emails: Vec<String>,
     oidc_group_mapping: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SettingsBody {
-    oidc_enabled: bool,
-    oidc_provider_name: String,
+    /// Missing fields of single sign-on keep their value.
+    oidc_enabled: Option<bool>,
+    oidc_provider_name: Option<String>,
     refresh_interval_hours: u32,
     snapshot_enabled: bool,
     snapshot_time: String,
@@ -128,7 +137,7 @@ pub(crate) async fn patch_admin_user(
     Json(body): Json<UpdateUserBody>,
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
-    let (user, access_changed) = with_ledger(&state, |conn| {
+    let (user, access_changed) = change_users(&state, |conn| {
         let before = kinworth_core::get_user(conn, &id).map_err(map_user_error)?;
         let user = update_user(
             conn,
@@ -154,6 +163,25 @@ pub(crate) async fn patch_admin_user(
         revoke_sessions(&state, &headers, &id);
     }
     Ok(admin_json(user))
+}
+
+/// Change users, unless that takes the last way to sign in as an administrator.
+fn change_users<T>(
+    state: &AppState,
+    change: impl FnOnce(&kinworth_core::Connection) -> Result<T, kinworth_app::CommandError>,
+) -> ApiResult<T> {
+    with_ledger(state, |conn| {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| map_user_error(err.into()))?;
+        let had_way_in = kinworth_core::has_password_admin(&tx).map_err(map_user_error)?;
+        let changed = change(&tx)?;
+        if had_way_in && !oidc_login_enabled(state) {
+            require_password_admin(state, &tx)?;
+        }
+        tx.commit().map_err(|err| map_user_error(err.into()))?;
+        Ok(changed)
+    })
 }
 
 /// End the sessions of a user whose access changed, except the caller's own.
@@ -190,7 +218,7 @@ pub(crate) async fn delete_admin_user(
             "the signed-in user cannot delete their own account",
         ));
     }
-    with_ledger(&state, |conn| {
+    change_users(&state, |conn| {
         delete_user(conn, &id).map_err(map_user_error)
     })?;
     revoke_sessions(&state, &headers, &id);
@@ -204,7 +232,7 @@ pub(crate) async fn get_admin_settings(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
-    Ok(admin_json(settings_view(&state)))
+    Ok(admin_json(settings_view(&state, &headers)))
 }
 
 pub(crate) async fn put_admin_settings(
@@ -213,23 +241,29 @@ pub(crate) async fn put_admin_settings(
     Json(body): Json<SettingsBody>,
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
+    let current = state.runtime_settings();
     let incoming = AppSettings {
-        oidc_enabled: body.oidc_enabled,
-        oidc_provider_name: body.oidc_provider_name,
+        oidc_enabled: body.oidc_enabled.unwrap_or(current.oidc_enabled),
+        oidc_provider_name: body
+            .oidc_provider_name
+            .unwrap_or(current.oidc_provider_name),
         refresh_interval_hours: body.refresh_interval_hours,
         snapshot_enabled: body.snapshot_enabled,
         snapshot_time: body.snapshot_time,
         snapshot_tz: body.snapshot_tz,
     };
     let validated = validate_app_settings(&incoming).map_err(map_user_error)?;
-    if validated.oidc_enabled && state.oidc.is_none() {
+    if body.oidc_enabled == Some(true) && state.oidc_config().is_none() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_settings",
-            "OIDC cannot be enabled until the server is configured with an issuer",
+            "SSO cannot be enabled before an identity provider is set",
         ));
     }
     with_ledger(&state, |conn| {
+        if !validated.oidc_enabled && oidc_login_enabled(&state) {
+            require_password_admin(&state, conn)?;
+        }
         save_app_settings(conn, &validated)
             .map_err(|err| kinworth_app::CommandError::new("invalid_settings", err.to_string()))
     })?;
@@ -241,7 +275,7 @@ pub(crate) async fn put_admin_settings(
             let _ = kinworth_core::set_snapshot_timezone(&conn, &validated.snapshot_tz);
         }
     }
-    Ok(admin_json(settings_view(&state)))
+    Ok(admin_json(settings_view(&state, &headers)))
 }
 
 pub(crate) async fn download_admin_backup(
@@ -365,40 +399,46 @@ fn backup_stamp(state: &AppState) -> String {
         .to_string()
 }
 
-fn settings_view(state: &AppState) -> SettingsView {
-    let runtime = state
-        .runtime
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-    SettingsView {
-        oidc_enabled: runtime.oidc_enabled && state.oidc.is_some(),
+pub(crate) fn settings_view(state: &AppState, headers: &HeaderMap) -> impl Serialize {
+    let runtime = state.runtime_settings();
+    let oidc = state.oidc_config();
+    let source = if state.oidc_env.is_some() {
+        Some("environment")
+    } else {
+        oidc.as_ref().map(|_| "settings")
+    };
+    let mut view = SettingsView {
+        oidc_enabled: runtime.oidc_enabled && oidc.is_some(),
         oidc_provider_name: runtime.oidc_provider_name,
         refresh_interval_hours: runtime.refresh_interval_hours as u32,
         snapshot_enabled: runtime.snapshot.enabled,
         snapshot_time: runtime.snapshot.time,
         snapshot_tz: runtime.snapshot.timezone,
-        oidc_configured: state.oidc.is_some(),
-        issuer_url: state.oidc.as_ref().map(|oidc| oidc.issuer_url.clone()),
-        client_id: state.oidc.as_ref().map(|oidc| oidc.client_id.clone()),
-        oidc_admin_groups: state
-            .oidc
-            .as_ref()
-            .map(|oidc| oidc.admin_groups.clone())
-            .unwrap_or_default(),
-        oidc_member_groups: state
-            .oidc
-            .as_ref()
-            .map(|oidc| oidc.member_groups.clone())
-            .unwrap_or_default(),
-        oidc_group_mapping: state
-            .oidc
-            .as_ref()
-            .is_some_and(|oidc| oidc.group_mapping_enabled()),
+        oidc_configured: oidc.is_some(),
+        oidc_source: source,
+        oidc_callback_url: callback_redirect_uri(headers).ok(),
+        issuer_url: None,
+        internal_issuer_url: None,
+        client_id: None,
+        oidc_admin_groups: Vec::new(),
+        oidc_member_groups: Vec::new(),
+        oidc_allowed_emails: Vec::new(),
+        oidc_group_mapping: false,
+    };
+    if let Some(oidc) = oidc {
+        view.oidc_group_mapping = oidc.group_mapping_enabled();
+        view.internal_issuer_url =
+            (oidc.internal_issuer_url != oidc.issuer_url).then_some(oidc.internal_issuer_url);
+        view.issuer_url = Some(oidc.issuer_url);
+        view.client_id = Some(oidc.client_id);
+        view.oidc_admin_groups = oidc.admin_groups;
+        view.oidc_member_groups = oidc.member_groups;
+        view.oidc_allowed_emails = oidc.allowed_emails;
     }
+    view
 }
 
-fn admin_json(body: impl Serialize) -> Response {
+pub(crate) fn admin_json(body: impl Serialize) -> Response {
     admin_json_status(StatusCode::OK, body)
 }
 
@@ -800,7 +840,7 @@ fn state_name_locked(state: &AppState) -> &'static str {
     }
 }
 
-fn map_user_error(err: kinworth_core::Error) -> kinworth_app::CommandError {
+pub(crate) fn map_user_error(err: kinworth_core::Error) -> kinworth_app::CommandError {
     match err {
         kinworth_core::Error::UnknownUser(id) => {
             kinworth_app::CommandError::new("unknown_user", format!("user '{id}' was not found"))

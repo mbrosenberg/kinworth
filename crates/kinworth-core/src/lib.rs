@@ -55,8 +55,9 @@ pub use accounts::{
     CATEGORY_FREE_ASSETS, CATEGORY_PILLAR3A, CRYPTO_ACCOUNT_KIND, DEFAULT_BROKER_ID,
 };
 pub use app_settings::{
-    ensure_app_settings_table, load_or_seed_app_settings, save_app_settings, validate_app_settings,
-    AppSettings, AppSettingsDefaults, KEY_OIDC_ENABLED, KEY_OIDC_PROVIDER_NAME,
+    ensure_app_settings_table, link_users_to_issuer, load_oidc_client, load_or_seed_app_settings,
+    save_app_settings, save_oidc_client, validate_app_settings, AppSettings, AppSettingsDefaults,
+    OidcClientSettings, KEY_OIDC_CLIENT, KEY_OIDC_ENABLED, KEY_OIDC_PROVIDER_NAME,
     KEY_REFRESH_INTERVAL_HOURS, KEY_SNAPSHOT_ENABLED, KEY_SNAPSHOT_TIME, KEY_SNAPSHOT_TZ,
     MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS,
 };
@@ -209,12 +210,12 @@ pub use summary::{
 };
 pub use users::{
     authenticate_local, bind_oidc_subject, bootstrap_users, create_user, delete_user,
-    ensure_users_table, find_oidc_account, find_oidc_user, find_user_by_id, find_user_by_username,
-    first_active_admin, get_user, hash_password, list_users, provision_oidc_admin,
-    provision_oidc_user, replace_household_password, set_user_password, sync_oidc_role,
-    touch_login, update_user, verify_password, OidcRoleSync, SessionUser, User, UserCreate,
-    UserUpdate, AUTH_MODE_BOTH, AUTH_MODE_LOCAL, AUTH_MODE_OIDC, BOOTSTRAP_ADMIN_DISPLAY_NAME,
-    BOOTSTRAP_ADMIN_USERNAME, ROLE_ADMIN, ROLE_MEMBER,
+    ensure_users_table, find_oidc_account, find_oidc_user, find_unlinked_sso_user, find_user_by_id,
+    find_user_by_username, first_active_admin, get_user, has_password_admin, hash_password,
+    list_users, provision_oidc_admin, provision_oidc_user, replace_household_password,
+    set_user_password, sync_oidc_role, touch_login, update_user, verify_password, OidcRoleSync,
+    SessionUser, User, UserCreate, UserUpdate, AUTH_MODE_BOTH, AUTH_MODE_LOCAL, AUTH_MODE_OIDC,
+    BOOTSTRAP_ADMIN_DISPLAY_NAME, BOOTSTRAP_ADMIN_USERNAME, ROLE_ADMIN, ROLE_MEMBER,
 };
 pub use wealth_history::{
     list_wealth_history, list_wealth_history_on, WealthGap, WealthGapKind, WealthHistory,

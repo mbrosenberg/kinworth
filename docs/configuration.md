@@ -33,14 +33,14 @@ To stay fully offline, set the hours to 0 and turn the daily snapshot off.
 
 ## Single sign-on
 
-[Sign-in](sign-in.md#single-sign-on) explains how these work together. They are read at every start, except for the name and the switch in the settings, which are starting values like the ones above.
+You can enter the identity provider under **Settings → SSO / OIDC** instead, and then need none of these. [Sign-in](sign-in.md#single-sign-on) explains how they work together. With an issuer in the environment, all of them come from there. They are read at every start, except for the name and the switch in the settings, which are starting values like the ones above.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KINWORTH_OIDC_ISSUER_URL` | unset | Address of the identity provider. Unset keeps single sign-on off. |
+| `KINWORTH_OIDC_ISSUER_URL` | unset | Address of the identity provider. Unset leaves it to the settings. |
 | `KINWORTH_OIDC_INTERNAL_ISSUER_URL` | issuer | Address the server uses, when it differs from the one the browser uses |
-| `KINWORTH_OIDC_CLIENT_ID` | unset | Required |
-| `KINWORTH_OIDC_CLIENT_SECRET` | unset | Required |
+| `KINWORTH_OIDC_CLIENT_ID` | unset | Required with an issuer |
+| `KINWORTH_OIDC_CLIENT_SECRET` | unset | Required with an issuer |
 | `KINWORTH_OIDC_PROVIDER_NAME` | `SSO` | Name on the button, at most 40 characters |
 | `KINWORTH_OIDC_ADMIN_GROUPS` | unset | Groups that become administrators, separated by commas |
 | `KINWORTH_OIDC_MEMBER_GROUPS` | unset | Groups that become members |

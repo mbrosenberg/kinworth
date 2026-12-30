@@ -51,7 +51,7 @@ pub struct Cli {
     /// Open a plaintext ledger with no login. For offline tests only.
     #[arg(long, env = "KINWORTH_INSECURE_NO_AUTH", default_value = "false")]
     pub insecure_no_auth: String,
-    /// Public OIDC issuer URL. Unset disables SSO.
+    /// Public OIDC issuer URL. Unset leaves SSO to the settings page.
     #[arg(long, env = "KINWORTH_OIDC_ISSUER_URL")]
     pub oidc_issuer_url: Option<String>,
     /// Optional server-to-server issuer URL used inside Docker networks.
@@ -61,7 +61,7 @@ pub struct Cli {
     #[arg(long, env = "KINWORTH_OIDC_CLIENT_ID")]
     pub oidc_client_id: Option<String>,
     /// OIDC client secret. Required when SSO is enabled.
-    #[arg(long, env = "KINWORTH_OIDC_CLIENT_SECRET")]
+    #[arg(long, env = "KINWORTH_OIDC_CLIENT_SECRET", hide_env_values = true)]
     pub oidc_client_secret: Option<String>,
     /// Display name for the SSO button. Defaults to `SSO`.
     #[arg(long, env = "KINWORTH_OIDC_PROVIDER_NAME")]
@@ -84,7 +84,7 @@ pub struct Cli {
 }
 
 /// Optional OpenID Connect settings. SSO stays off unless an issuer URL is set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OidcConfig {
     pub issuer_url: String,
     pub internal_issuer_url: String,
@@ -96,6 +96,27 @@ pub struct OidcConfig {
     pub admin_groups: Vec<String>,
     pub member_groups: Vec<String>,
     pub scopes: String,
+}
+
+/// Leaves the client secret out, so it cannot end up in a log.
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer_url", &self.issuer_url)
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why single sign-on settings cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidcConfigError {
+    Issuer,
+    InternalIssuer,
+    ClientId,
+    ClientSecret,
+    /// Neither groups nor a list say who may sign in.
+    Access,
 }
 
 impl OidcConfig {
@@ -118,50 +139,109 @@ impl OidcConfig {
         member_groups: Option<&str>,
         scopes: Option<&str>,
     ) -> Result<Option<Self>, String> {
-        let Some(issuer_url) = nonempty(issuer_url) else {
+        let Some(issuer) = nonempty(issuer_url) else {
             return Ok(None);
         };
-        let issuer_url = normalize_issuer_url(issuer_url, "KINWORTH_OIDC_ISSUER_URL")?;
-        let internal_issuer_url = match nonempty(internal_issuer_url) {
-            Some(value) => normalize_issuer_url(value, "KINWORTH_OIDC_INTERNAL_ISSUER_URL")?,
-            None => issuer_url.clone(),
-        };
-        let client_id = nonempty(client_id).ok_or_else(|| {
-            "OIDC is enabled (KINWORTH_OIDC_ISSUER_URL is set) but KINWORTH_OIDC_CLIENT_ID is missing"
-                .to_string()
-        })?;
-        let client_secret = nonempty(client_secret).ok_or_else(|| {
-            "OIDC is enabled (KINWORTH_OIDC_ISSUER_URL is set) but KINWORTH_OIDC_CLIENT_SECRET is missing"
-                .to_string()
-        })?;
-        let allowed_subjects = split_csv(allowed_subjects);
-        let allowed_emails = split_csv(allowed_emails)
-            .into_iter()
-            .map(|email| email.to_ascii_lowercase())
-            .collect::<Vec<_>>();
-        let admin_groups = split_csv(admin_groups);
-        let member_groups = split_csv(member_groups);
-        let group_mapping = !admin_groups.is_empty() || !member_groups.is_empty();
-        if allowed_subjects.is_empty() && allowed_emails.is_empty() && !group_mapping {
-            return Err(
-                "OIDC is enabled but neither group mapping (KINWORTH_OIDC_ADMIN_GROUPS or KINWORTH_OIDC_MEMBER_GROUPS) nor an allowlist (KINWORTH_OIDC_ALLOWED_SUBJECTS or KINWORTH_OIDC_ALLOWED_EMAILS) is set"
-                    .to_string(),
-            );
+        let text = |value: Option<&str>| nonempty(value).unwrap_or_default().to_string();
+        Self {
+            issuer_url: issuer.to_string(),
+            internal_issuer_url: text(internal_issuer_url),
+            client_id: text(client_id),
+            client_secret: text(client_secret),
+            provider_name: nonempty(provider_name).unwrap_or("SSO").to_string(),
+            allowed_subjects: split_csv(allowed_subjects),
+            allowed_emails: split_csv(allowed_emails),
+            admin_groups: split_csv(admin_groups),
+            member_groups: split_csv(member_groups),
+            scopes: text(scopes),
         }
-        let provider_name = nonempty(provider_name).unwrap_or("SSO").to_string();
-        let scopes = resolve_scopes(scopes, group_mapping);
-        Ok(Some(Self {
-            issuer_url,
-            internal_issuer_url,
-            client_id: client_id.to_string(),
-            client_secret: client_secret.to_string(),
-            provider_name,
-            allowed_subjects,
-            allowed_emails,
-            admin_groups,
-            member_groups,
-            scopes,
-        }))
+        .checked()
+        .map(Some)
+        .map_err(|err| match err {
+            OidcConfigError::Issuer => format!(
+                "invalid KINWORTH_OIDC_ISSUER_URL '{issuer}': expected an http(s) URL"
+            ),
+            OidcConfigError::InternalIssuer => format!(
+                "invalid KINWORTH_OIDC_INTERNAL_ISSUER_URL '{}': expected an http(s) URL",
+                text(internal_issuer_url)
+            ),
+            OidcConfigError::ClientId => "OIDC is enabled (KINWORTH_OIDC_ISSUER_URL is set) but KINWORTH_OIDC_CLIENT_ID is missing".to_string(),
+            OidcConfigError::ClientSecret => "OIDC is enabled (KINWORTH_OIDC_ISSUER_URL is set) but KINWORTH_OIDC_CLIENT_SECRET is missing".to_string(),
+            OidcConfigError::Access => "OIDC is enabled but neither group mapping (KINWORTH_OIDC_ADMIN_GROUPS or KINWORTH_OIDC_MEMBER_GROUPS) nor an allowlist (KINWORTH_OIDC_ALLOWED_SUBJECTS or KINWORTH_OIDC_ALLOWED_EMAILS) is set".to_string(),
+        })
+    }
+
+    /// Configuration from the settings page. The button name is kept elsewhere.
+    pub fn from_settings(
+        settings: &kinworth_core::OidcClientSettings,
+    ) -> Result<Self, OidcConfigError> {
+        let issuer_url = strip_discovery_path(&settings.issuer_url);
+        let internal_issuer_url = strip_discovery_path(&settings.internal_issuer_url);
+        if !plain_address(issuer_url) {
+            return Err(OidcConfigError::Issuer);
+        }
+        if !plain_address(internal_issuer_url) {
+            return Err(OidcConfigError::InternalIssuer);
+        }
+        Self {
+            issuer_url: issuer_url.to_string(),
+            internal_issuer_url: internal_issuer_url.to_string(),
+            client_id: settings.client_id.trim().to_string(),
+            client_secret: settings.client_secret.trim().to_string(),
+            provider_name: "SSO".to_string(),
+            allowed_subjects: Vec::new(),
+            allowed_emails: clean_list(&settings.allowed_emails),
+            admin_groups: clean_list(&settings.admin_groups),
+            member_groups: clean_list(&settings.member_groups),
+            scopes: String::new(),
+        }
+        .checked()
+    }
+
+    /// The part of this configuration that the settings page stores.
+    pub fn to_settings(&self) -> kinworth_core::OidcClientSettings {
+        let internal = if self.internal_issuer_url == self.issuer_url {
+            String::new()
+        } else {
+            self.internal_issuer_url.clone()
+        };
+        kinworth_core::OidcClientSettings {
+            issuer_url: self.issuer_url.clone(),
+            internal_issuer_url: internal,
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            admin_groups: self.admin_groups.clone(),
+            member_groups: self.member_groups.clone(),
+            allowed_emails: self.allowed_emails.clone(),
+        }
+    }
+
+    /// Fill in defaults and refuse settings nobody, or everybody, could sign in with.
+    fn checked(mut self) -> Result<Self, OidcConfigError> {
+        self.issuer_url = normalize_issuer_url(&self.issuer_url).ok_or(OidcConfigError::Issuer)?;
+        self.internal_issuer_url = if self.internal_issuer_url.is_empty() {
+            self.issuer_url.clone()
+        } else {
+            normalize_issuer_url(&self.internal_issuer_url)
+                .ok_or(OidcConfigError::InternalIssuer)?
+        };
+        if self.client_id.is_empty() {
+            return Err(OidcConfigError::ClientId);
+        }
+        if self.client_secret.is_empty() {
+            return Err(OidcConfigError::ClientSecret);
+        }
+        if self.allowed_subjects.is_empty()
+            && self.allowed_emails.is_empty()
+            && !self.group_mapping_enabled()
+        {
+            return Err(OidcConfigError::Access);
+        }
+        for email in &mut self.allowed_emails {
+            email.make_ascii_lowercase();
+        }
+        self.scopes = resolve_scopes(Some(&self.scopes), self.group_mapping_enabled());
+        Ok(self)
     }
 }
 
@@ -180,6 +260,9 @@ pub struct RuntimeSettings {
     pub refresh_interval_hours: u64,
     pub oidc_enabled: bool,
     pub oidc_provider_name: String,
+    /// Identity provider from the settings page. Only known while the ledger is
+    /// open, because it is stored there. One from the environment wins over it.
+    pub oidc_client: Option<OidcConfig>,
 }
 
 impl RuntimeSettings {
@@ -197,6 +280,7 @@ impl RuntimeSettings {
                 .as_ref()
                 .map(|oidc| oidc.provider_name.clone())
                 .unwrap_or_else(|| "SSO".to_string()),
+            oidc_client: None,
         }
     }
 
@@ -342,16 +426,36 @@ fn split_csv(value: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn normalize_issuer_url(raw: &str, name: &str) -> Result<String, String> {
+fn normalize_issuer_url(raw: &str) -> Option<String> {
     let value = raw.trim().trim_end_matches('/');
-    if !(value.starts_with("https://") || value.starts_with("http://")) {
-        return Err(format!("invalid {name} '{raw}': expected an http(s) URL"));
+    let host = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))?;
+    (!host.is_empty()).then(|| value.to_string())
+}
+
+/// People often copy the address of the discovery document instead of the issuer.
+fn strip_discovery_path(raw: &str) -> &str {
+    let value = raw.trim();
+    value
+        .strip_suffix("/.well-known/openid-configuration")
+        .unwrap_or(value)
+}
+
+/// Without credentials, a query, or a typing error in the middle.
+fn plain_address(value: &str) -> bool {
+    !value.contains(|ch: char| ch.is_whitespace() || matches!(ch, '@' | '?' | '#'))
+}
+
+/// Trim every entry and drop empty and repeated ones.
+fn clean_list(values: &[String]) -> Vec<String> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for value in values.iter().map(|value| value.trim()) {
+        if !value.is_empty() && !cleaned.iter().any(|known| known == value) {
+            cleaned.push(value.to_string());
+        }
     }
-    let scheme_len = if value.starts_with("https://") { 8 } else { 7 };
-    if value.len() <= scheme_len {
-        return Err(format!("invalid {name} '{raw}': expected an http(s) URL"));
-    }
-    Ok(value.to_string())
+    cleaned
 }
 
 fn parse_enabled(raw: &str) -> bool {
@@ -512,6 +616,39 @@ mod tests {
         assert_eq!(parsed.allowed_subjects, vec!["user-1", "user-2"]);
         assert_eq!(parsed.allowed_emails, vec!["user.one@example.com"]);
         assert!(!parsed.group_mapping_enabled());
+    }
+
+    #[test]
+    fn settings_become_a_configuration_and_back() {
+        let settings = kinworth_core::OidcClientSettings {
+            issuer_url: " https://idp.example.com/.well-known/openid-configuration ".to_string(),
+            client_id: " kinworth ".to_string(),
+            client_secret: "secret".to_string(),
+            admin_groups: vec![" admins ".to_string(), "admins".to_string(), String::new()],
+            allowed_emails: vec!["Person@Example.com".to_string()],
+            ..Default::default()
+        };
+        let config = OidcConfig::from_settings(&settings).unwrap();
+        assert_eq!(config.issuer_url, "https://idp.example.com");
+        assert_eq!(config.internal_issuer_url, "https://idp.example.com");
+        assert_eq!(config.client_id, "kinworth");
+        assert_eq!(config.admin_groups, vec!["admins"]);
+        assert_eq!(config.allowed_emails, vec!["person@example.com"]);
+        assert_eq!(config.scopes, "openid profile email groups");
+        assert!(!format!("{config:?}").contains("client_secret"));
+        assert_eq!(
+            OidcConfig::from_settings(&config.to_settings()).unwrap(),
+            config
+        );
+        assert_eq!(config.to_settings().internal_issuer_url, "");
+        for address in ["idp.example.com", "https://", "https://a@b", "https://a b"] {
+            let settings = kinworth_core::OidcClientSettings {
+                issuer_url: address.to_string(),
+                ..settings.clone()
+            };
+            let err = OidcConfig::from_settings(&settings).unwrap_err();
+            assert_eq!(err, OidcConfigError::Issuer, "{address}");
+        }
     }
 
     #[test]

@@ -66,6 +66,7 @@ use crate::oidc::{
     identity_allowed, oidc_state_cookie, resolve_endpoints, resolve_group_role,
     set_oidc_state_cookie, start_login, validate_identity, OidcIdentity, OidcPendingStore,
 };
+use crate::sso::{delete_admin_sso, put_admin_sso, test_admin_sso};
 use crate::vault::{Vault, VaultState};
 
 const MAX_CSV_BYTES: usize = 8 * 1024 * 1024;
@@ -83,8 +84,8 @@ pub struct AppState {
     pub login_limiter: Arc<LoginLimiter>,
     pub static_dir: PathBuf,
     pub snapshot: SnapshotSchedule,
-    /// Optional OIDC settings. `None` keeps SSO disabled.
-    pub oidc: Option<OidcConfig>,
+    /// Identity provider from the environment. It wins over the one in the settings.
+    pub oidc_env: Option<OidcConfig>,
     pub oidc_pending: Arc<OidcPendingStore>,
     /// Live automation and SSO settings. Admin writes update this in place.
     pub runtime: Arc<Mutex<RuntimeSettings>>,
@@ -99,6 +100,24 @@ impl AppState {
             .lock()
             .map(|guard| guard.snapshot.clone())
             .unwrap_or_else(|_| self.snapshot.clone())
+    }
+
+    /// Live settings as they are now.
+    pub(crate) fn runtime_settings(&self) -> RuntimeSettings {
+        self.runtime
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Identity provider from the settings page, while the ledger is open.
+    pub(crate) fn oidc_client(&self) -> Option<OidcConfig> {
+        self.runtime_settings().oidc_client
+    }
+
+    /// Identity provider in effect.
+    pub(crate) fn oidc_config(&self) -> Option<OidcConfig> {
+        self.oidc_env.clone().or_else(|| self.oidc_client())
     }
 
     /// Hours between background refreshes. `0` disables the task.
@@ -378,6 +397,8 @@ pub fn app(state: AppState) -> Router {
             "/admin/settings",
             get(get_admin_settings).put(put_admin_settings),
         )
+        .route("/admin/sso", put(put_admin_sso).delete(delete_admin_sso))
+        .route("/admin/sso/test", post(test_admin_sso))
         .route("/admin/backup", get(download_admin_backup))
         .route("/admin/openbao", get(get_admin_openbao))
         .route("/admin/openbao/test", post(test_admin_openbao))
@@ -472,12 +493,8 @@ fn health_view(state: &AppState, headers: &HeaderMap) -> HealthView {
     } else {
         None
     };
-    let runtime = state
-        .runtime
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-    let oidc_enabled = state.oidc.is_some() && runtime.oidc_enabled;
+    let runtime = state.runtime_settings();
+    let oidc_enabled = state.oidc_config().is_some() && runtime.oidc_enabled;
     HealthView {
         ok: true,
         state: status.state,
@@ -911,7 +928,7 @@ async fn prepare_oidc_start(
 ) -> Result<PreparedOidcStart, OidcStartFailure> {
     let host = request_host(headers);
     let scheme = request_scheme(headers);
-    if !oidc_login_enabled(state) {
+    if !oidc_login_enabled(state) && state.vault.status().state != VaultState::Locked {
         tracing::warn!(
             host,
             scheme,
@@ -920,16 +937,6 @@ async fn prepare_oidc_start(
         );
         return Err(OidcStartFailure::Disabled);
     }
-    let Some(mut config) = state.oidc.clone() else {
-        tracing::warn!(
-            host,
-            scheme,
-            outcome = "oidc_disabled",
-            "OIDC login start rejected"
-        );
-        return Err(OidcStartFailure::Disabled);
-    };
-    config.provider_name = oidc_provider_name(state);
     if state.vault.status().state != VaultState::Unlocked {
         tracing::warn!(
             host,
@@ -939,6 +946,16 @@ async fn prepare_oidc_start(
         );
         return Err(OidcStartFailure::VaultLocked);
     }
+    let Some(mut config) = state.oidc_config() else {
+        tracing::warn!(
+            host,
+            scheme,
+            outcome = "oidc_disabled",
+            "OIDC login start rejected"
+        );
+        return Err(OidcStartFailure::Disabled);
+    };
+    config.provider_name = oidc_provider_name(state);
     let redirect_uri = match callback_redirect_uri(headers) {
         Ok(uri) => uri,
         Err(_) => {
@@ -996,6 +1013,16 @@ async fn oidc_callback(
 ) -> Response {
     let host = request_host(&headers);
     let scheme = request_scheme(&headers);
+    // A provider from the settings is only known while the ledger is open.
+    if state.vault.status().state != VaultState::Unlocked {
+        tracing::warn!(
+            host,
+            scheme,
+            outcome = "vault_locked",
+            "OIDC callback rejected"
+        );
+        return oidc_error_redirect("vault_locked");
+    }
     if !oidc_login_enabled(&state) {
         tracing::warn!(
             host,
@@ -1003,16 +1030,16 @@ async fn oidc_callback(
             outcome = "oidc_disabled",
             "OIDC callback rejected"
         );
-        return with_no_store(oidc_disabled_response());
+        return oidc_error_redirect("disabled");
     }
-    let Some(config) = state.oidc.clone() else {
+    let Some(config) = state.oidc_config() else {
         tracing::warn!(
             host,
             scheme,
             outcome = "oidc_disabled",
             "OIDC callback rejected"
         );
-        return with_no_store(oidc_disabled_response());
+        return oidc_error_redirect("disabled");
     };
     if let Some(error) = query.error.as_deref().filter(|value| !value.is_empty()) {
         tracing::warn!(
@@ -1023,15 +1050,6 @@ async fn oidc_callback(
             "OIDC callback failed"
         );
         return oidc_error_redirect("provider");
-    }
-    if state.vault.status().state != VaultState::Unlocked {
-        tracing::warn!(
-            host,
-            scheme,
-            outcome = "vault_locked",
-            "OIDC callback rejected"
-        );
-        return oidc_error_redirect("vault_locked");
     }
     let Some(query_state) = query.state.as_deref().filter(|value| !value.is_empty()) else {
         tracing::warn!(
@@ -1132,7 +1150,7 @@ async fn oidc_callback(
         );
         return oidc_error_redirect("vault_locked");
     }
-    let Some(user) = authorize_oidc_user(&state, &config, &identity) else {
+    let Some(token) = authorize_oidc_user(&state, &config, &identity) else {
         tracing::warn!(
             host,
             scheme,
@@ -1141,7 +1159,6 @@ async fn oidc_callback(
         );
         return oidc_error_redirect("unauthorized");
     };
-    let token = state.sessions.issue_for(&user.id);
     tracing::info!(host, scheme, outcome = "succeeded", "OIDC login succeeded");
     redirect_with_cookies(
         "/",
@@ -1249,7 +1266,7 @@ fn request_scheme(headers: &HeaderMap) -> &'static str {
 }
 
 /// Strip secrets and tokens from OIDC diagnostic text before it is logged.
-fn redact_oidc_diagnostic(value: &str) -> String {
+pub(crate) fn redact_oidc_diagnostic(value: &str) -> String {
     let mut redacted = value.to_string();
     for key in [
         "code",
@@ -1427,6 +1444,10 @@ async fn lock_vault(State(state): State<AppState>) -> ApiResult<Response> {
     }
     state.sessions.clear_all();
     state.vault.lock().map_err(map_vault_error)?;
+    // Its client secret comes from the ledger, so it leaves memory with the key.
+    if let Ok(mut runtime) = state.runtime.lock() {
+        runtime.oidc_client = None;
+    }
     let mut response = StatusCode::NO_CONTENT.into_response();
     response
         .headers_mut()
@@ -2310,11 +2331,33 @@ pub(crate) fn ensure_runtime_ready(state: &AppState, password: Option<&str>) {
         let stored = kinworth_core::load_or_seed_app_settings(conn, &defaults)?;
         if let Ok(mut runtime) = state.runtime.lock() {
             runtime.apply_stored(&stored);
+            runtime.oidc_client = stored_provider(conn);
+        }
+        if let Some(config) = &state.oidc_env {
+            if kinworth_core::link_users_to_issuer(conn, &config.issuer_url)? {
+                tracing::warn!(
+                    "another OIDC issuer is set, SSO users are linked again at their next sign-in"
+                );
+            }
         }
         kinworth_core::set_snapshot_timezone(conn, &stored.snapshot_tz)
     });
     if let Err(err) = seeded {
         tracing::error!("could not prepare users and settings: {err}");
+    }
+}
+
+/// The identity provider from the settings. A broken one only costs SSO, so the
+/// administrator can still sign in with a password and enter it again.
+fn stored_provider(conn: &kinworth_core::Connection) -> Option<OidcConfig> {
+    match kinworth_core::load_oidc_client(conn) {
+        Ok(stored) => OidcConfig::from_settings(&stored?)
+            .inspect_err(|err| tracing::error!("stored identity provider is not usable: {err:?}"))
+            .ok(),
+        Err(err) => {
+            tracing::error!("could not read the stored identity provider: {err}");
+            None
+        }
     }
 }
 
@@ -2385,8 +2428,8 @@ pub(crate) fn no_store(response: &mut Response) {
     );
 }
 
-fn oidc_login_enabled(state: &AppState) -> bool {
-    if state.oidc.is_none() {
+pub(crate) fn oidc_login_enabled(state: &AppState) -> bool {
+    if state.oidc_config().is_none() {
         return false;
     }
     state
@@ -2404,38 +2447,56 @@ fn oidc_provider_name(state: &AppState) -> String {
         .unwrap_or_else(|_| "SSO".to_string())
 }
 
+/// Match the identity with a user and open a session for it.
+///
+/// All of it happens under the ledger lock, like a change of the provider. So a
+/// sign-in that began under other rules is either refused here, or its session
+/// exists by the time the change ends them.
 fn authorize_oidc_user(
     state: &AppState,
     config: &OidcConfig,
     identity: &OidcIdentity,
-) -> Option<kinworth_core::User> {
+) -> Option<String> {
     with_ledger_core(state, |conn| {
-        if config.group_mapping_enabled() {
-            return authorize_oidc_group_user(conn, config, identity);
+        if !oidc_login_enabled(state) || state.oidc_config().as_ref() != Some(config) {
+            return Err(kinworth_core::Error::InvalidPassword);
         }
-        if let Some(user) =
-            kinworth_core::find_oidc_account(conn, &identity.subject, identity.verified_email())?
-        {
-            if !user.is_active {
-                return Err(kinworth_core::Error::InvalidPassword);
-            }
-            let user = kinworth_core::bind_oidc_subject(conn, &user.id, &identity.subject)?;
-            kinworth_core::touch_login(conn, &user.id)?;
-            return kinworth_core::get_user(conn, &user.id);
-        }
-        if identity_allowed(config, identity) {
-            let user = kinworth_core::provision_oidc_admin(
-                conn,
-                &identity.subject,
-                identity.verified_email(),
-                identity.email.as_deref(),
-            )?;
-            kinworth_core::touch_login(conn, &user.id)?;
-            return kinworth_core::get_user(conn, &user.id);
-        }
-        Err(kinworth_core::Error::InvalidPassword)
+        let user = if config.group_mapping_enabled() {
+            authorize_oidc_group_user(conn, config, identity)?
+        } else {
+            authorize_oidc_listed_user(conn, config, identity)?
+        };
+        Ok(state.sessions.issue_for(&user.id))
     })
     .ok()
+}
+
+fn authorize_oidc_listed_user(
+    conn: &kinworth_core::Connection,
+    config: &OidcConfig,
+    identity: &OidcIdentity,
+) -> kinworth_core::Result<kinworth_core::User> {
+    if let Some(user) =
+        kinworth_core::find_oidc_account(conn, &identity.subject, identity.verified_email())?
+    {
+        if !user.is_active {
+            return Err(kinworth_core::Error::InvalidPassword);
+        }
+        let user = kinworth_core::bind_oidc_subject(conn, &user.id, &identity.subject)?;
+        kinworth_core::touch_login(conn, &user.id)?;
+        return kinworth_core::get_user(conn, &user.id);
+    }
+    if !identity_allowed(config, identity) {
+        return Err(kinworth_core::Error::InvalidPassword);
+    }
+    let user = kinworth_core::provision_oidc_admin(
+        conn,
+        &identity.subject,
+        identity.verified_email(),
+        identity.email.as_deref(),
+    )?;
+    kinworth_core::touch_login(conn, &user.id)?;
+    kinworth_core::get_user(conn, &user.id)
 }
 
 fn authorize_oidc_group_user(
@@ -2446,9 +2507,15 @@ fn authorize_oidc_group_user(
     let Some(role) = resolve_group_role(config, &identity.groups) else {
         return Err(kinworth_core::Error::InvalidPassword);
     };
-    if let Some(user) =
-        kinworth_core::find_oidc_account(conn, &identity.subject, identity.verified_email())?
-    {
+    let known =
+        kinworth_core::find_oidc_account(conn, &identity.subject, identity.verified_email())?;
+    // The groups decide about the role, so a username may link a prepared user.
+    // Without groups it must not, because there the user carries the rights.
+    let known = match (known, identity.preferred_username.as_deref()) {
+        (None, Some(username)) => kinworth_core::find_unlinked_sso_user(conn, username, role)?,
+        (known, _) => known,
+    };
+    if let Some(user) = known {
         if !user.is_active {
             return Err(kinworth_core::Error::InvalidPassword);
         }

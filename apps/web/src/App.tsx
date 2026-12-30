@@ -55,7 +55,7 @@ import { QuoteStatusBanners } from "./components/QuoteStatusBanners";
 import { UndoToast } from "./components/UndoToast";
 import { isErrorCode, useI18n, type MessageKey } from "./i18n";
 import { consumeOidcError, oidcErrorKey } from "./oidcError";
-import { probeHealth, type SessionUser, type VaultKeyMode, type VaultState } from "./runtime";
+import { probeHealth, type HealthStatus, type SessionUser, type VaultKeyMode, type VaultState } from "./runtime";
 import { dashboardHasDepotTransactions, defaultHistorySeries } from "./depotChart";
 import {
   groupPillars,
@@ -237,6 +237,19 @@ export function App() {
     }
   }, [t]);
 
+  /** Take over what the server says about itself. Without a server, everything is open. */
+  function applyHealth(health: HealthStatus | null) {
+    setAuthRequired(health?.authRequired === true);
+    setAuthenticated(health ? health.authenticated : true);
+    setVaultState(health?.state ?? "unlocked");
+    setHasExistingData(health?.hasExistingData === true);
+    setOidcEnabled(health?.oidcEnabled === true);
+    setOidcProviderName(health?.oidcProviderName ?? null);
+    setSessionUser(health?.user ?? null);
+    setVaultKeyMode(health?.vaultKeyMode ?? "local_password");
+    setOpenbaoAvailable(health?.openbaoAvailable === true);
+  }
+
   // A session ends when it expires or the server restarts. Ask for a new
   // sign-in then, because every further request would fail.
   useEffect(
@@ -246,9 +259,7 @@ export function App() {
           if (!health || (health.state === "unlocked" && (health.authenticated || !health.authRequired))) {
             return;
           }
-          setVaultState(health.state);
-          setAuthenticated(health.authenticated);
-          setAuthRequired(health.authRequired);
+          applyHealth(health);
           setSessionUser(null);
           setDashboard(null);
           setNotice(null);
@@ -288,15 +299,7 @@ export function App() {
           if (!cancelled) {
             setPreview(loaded.preview);
             setMode(loaded.mode);
-            setAuthRequired(loaded.health?.authRequired === true);
-            setAuthenticated(loaded.health ? loaded.health.authenticated : true);
-            setVaultState(loaded.health?.state ?? "unlocked");
-            setHasExistingData(loaded.health?.hasExistingData === true);
-            setOidcEnabled(loaded.health?.oidcEnabled === true);
-            setOidcProviderName(loaded.health?.oidcProviderName ?? null);
-            setSessionUser(loaded.health?.user ?? null);
-            setVaultKeyMode(loaded.health?.vaultKeyMode ?? "local_password");
-            setOpenbaoAvailable(loaded.health?.openbaoAvailable === true);
+            applyHealth(loaded.health);
           }
           return loaded;
         });
@@ -960,6 +963,11 @@ export function App() {
 
   async function signOut() {
     await logout();
+    // The sign-in card offers what is set up now, not what was at page load.
+    const health = await probeHealth();
+    if (health) {
+      applyHealth(health);
+    }
     setAuthenticated(false);
     setSessionUser(null);
     setDashboard(null);
@@ -979,11 +987,7 @@ export function App() {
     setLoginPending(true);
     setLoginError(null);
     try {
-      const health = await retryOpenBaoUnlock();
-      setVaultState(health.state);
-      setVaultKeyMode(health.vaultKeyMode);
-      setAuthenticated(health.authenticated);
-      setSessionUser(health.user);
+      applyHealth(await retryOpenBaoUnlock());
     } catch (err) {
       setLoginError(authErrorMessage(err, "auth.kmsLockedDescription"));
     } finally {

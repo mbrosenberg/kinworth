@@ -22,6 +22,7 @@ import {
 } from "../api";
 import { readFailure } from "../api";
 import { useI18n } from "../i18n";
+import { SsoPanel } from "./SsoPanel";
 
 type Section = "users" | "sso" | "vault" | "automation";
 
@@ -76,6 +77,11 @@ export function SettingsPage({
     };
   }, [initialSettings, initialUsers, t]);
 
+  function userFailure(err: unknown): string {
+    const failure = readFailure(err);
+    return failure.code === "admin_lockout" ? t("settings.adminLockout") : failure.detail;
+  }
+
   async function reloadUsers() {
     setUsers(await listAdminUsers());
   }
@@ -128,24 +134,13 @@ export function SettingsPage({
                 await reloadUsers();
                 setToast(t("settings.userDeleted"));
               } catch (err) {
-                setError(readFailure(err).detail);
+                setError(userFailure(err));
               }
             }}
           />
         ) : null}
         {section === "sso" && settings ? (
-          <SsoPanel
-            settings={settings}
-            onSave={async (next) => {
-              try {
-                const saved = await saveAdminSettings(next);
-                setSettings(saved);
-                setToast(t("settings.saved"));
-              } catch (err) {
-                setError(readFailure(err).detail);
-              }
-            }}
-          />
+          <SsoPanel settings={settings} onSaved={setSettings} />
         ) : null}
         {section === "vault" ? (
           <VaultPanel
@@ -189,6 +184,7 @@ export function SettingsPage({
       {editor ? (
         <UserModal
           user={editor === "create" ? null : editor}
+          groupsDecide={settings?.oidcGroupMapping ?? false}
           onClose={() => setEditor(null)}
           onSave={async (input) => {
             try {
@@ -201,7 +197,7 @@ export function SettingsPage({
               setEditor(null);
               setToast(t("settings.userSaved"));
             } catch (err) {
-              setError(readFailure(err).detail);
+              setError(userFailure(err));
             }
           }}
         />
@@ -326,81 +322,6 @@ function UsersPanel({
         </table>
       </div>
     </div>
-  );
-}
-
-function SsoPanel({
-  settings,
-  onSave,
-}: {
-  settings: AdminSettings;
-  onSave: (next: AdminSettingsWritable) => void;
-}) {
-  const { t } = useI18n();
-  const [enabled, setEnabled] = useState(settings.oidcEnabled);
-  const [provider, setProvider] = useState(settings.oidcProviderName);
-  const adminGroups = settings.oidcAdminGroups ?? [];
-  const memberGroups = settings.oidcMemberGroups ?? [];
-  return (
-    <form
-      className="mt-4 flex flex-col gap-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        onSave({
-          oidcEnabled: enabled,
-          oidcProviderName: provider,
-          refreshIntervalHours: settings.refreshIntervalHours,
-          snapshotEnabled: settings.snapshotEnabled,
-          snapshotTime: settings.snapshotTime,
-          snapshotTz: settings.snapshotTz,
-        });
-      }}
-    >
-      <dl className="grid gap-2 text-sm">
-        <div>
-          <dt className="text-xs uppercase tracking-[0.12em] text-muted">{t("settings.issuer")}</dt>
-          <dd>{settings.issuerUrl ?? "—"}</dd>
-        </div>
-        <div>
-          <dt className="text-xs uppercase tracking-[0.12em] text-muted">{t("settings.clientId")}</dt>
-          <dd>{settings.clientId ?? "—"}</dd>
-        </div>
-        <div>
-          <dt className="text-xs uppercase tracking-[0.12em] text-muted">{t("settings.configStatus")}</dt>
-          <dd>{settings.oidcConfigured ? t("settings.configured") : t("settings.notConfigured")}</dd>
-        </div>
-        <div>
-          <dt className="text-xs uppercase tracking-[0.12em] text-muted">{t("settings.accessMode")}</dt>
-          <dd>{settings.oidcGroupMapping ? t("settings.accessModeGroups") : t("settings.accessModeAllowlist")}</dd>
-        </div>
-        <div>
-          <dt className="text-xs uppercase tracking-[0.12em] text-muted">{t("settings.adminGroups")}</dt>
-          <dd>{adminGroups.length > 0 ? adminGroups.join(", ") : t("settings.notSet")}</dd>
-        </div>
-        <div>
-          <dt className="text-xs uppercase tracking-[0.12em] text-muted">{t("settings.memberGroups")}</dt>
-          <dd>{memberGroups.length > 0 ? memberGroups.join(", ") : t("settings.notSet")}</dd>
-        </div>
-      </dl>
-      <p className="text-sm text-muted">{t("settings.groupMappingHint")}</p>
-      <label className="flex items-center gap-2 text-sm">
-        <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />
-        {t("settings.enableSso")}
-      </label>
-      <label className="text-xs font-semibold uppercase tracking-[0.14em] text-muted" htmlFor="oidc-provider">
-        {t("settings.providerName")}
-      </label>
-      <input
-        id="oidc-provider"
-        value={provider}
-        placeholder={t("settings.providerHint")}
-        onChange={(event) => setProvider(event.target.value)}
-        className="min-h-11 rounded-xl border border-line bg-paper px-3 py-2 text-sm"
-      />
-      <button type="submit" className="min-h-11 rounded-xl bg-pine-fill px-3 py-2 text-sm font-semibold text-white">
-        {t("settings.save")}
-      </button>
-    </form>
   );
 }
 
@@ -787,8 +708,6 @@ function AutomationPanel({
           return;
         }
         onSave({
-          oidcEnabled: settings.oidcEnabled,
-          oidcProviderName: settings.oidcProviderName,
           refreshIntervalHours: parsed,
           snapshotEnabled: enabled,
           snapshotTime: time,
@@ -837,10 +756,13 @@ function AutomationPanel({
 
 function UserModal({
   user,
+  groupsDecide,
   onClose,
   onSave,
 }: {
   user: AdminUser | null;
+  /** The provider's groups say who may sign in, so a username is enough to link a user. */
+  groupsDecide: boolean;
   onClose: () => void;
   onSave: (input: AdminUserInput) => void;
 }) {
@@ -850,10 +772,13 @@ function UserModal({
   const [role, setRole] = useState<AdminUser["role"]>(user?.role ?? "member");
   const [authMode, setAuthMode] = useState<AdminUser["authMode"]>(user?.authMode ?? "local");
   const [password, setPassword] = useState("");
-  const [oidcSubject, setOidcSubject] = useState(user?.oidcSubject ?? "");
+  const [unlink, setUnlink] = useState(false);
   const [oidcEmail, setOidcEmail] = useState(user?.oidcEmail ?? "");
   const needsPassword = !user && (authMode === "local" || authMode === "both");
   const needsOidc = authMode === "oidc" || authMode === "both";
+  const linked = Boolean(user?.oidcSubject) && !unlink;
+  // Without a link yet, something has to say whose account it is.
+  const needsEmail = !linked && (authMode === "both" || (authMode === "oidc" && (!groupsDecide || user?.isBreakGlass)));
   const title = user ? t("settings.editTitle") : t("settings.createTitle");
   const canSave = useMemo(() => {
     if (!username.trim() || !displayName.trim()) {
@@ -862,11 +787,11 @@ function UserModal({
     if (needsPassword && password.length < 10) {
       return false;
     }
-    if (needsOidc && !oidcSubject.trim() && !oidcEmail.trim()) {
+    if (needsEmail && !oidcEmail.trim()) {
       return false;
     }
     return true;
-  }, [displayName, needsOidc, needsPassword, oidcEmail, oidcSubject, password.length, username]);
+  }, [displayName, needsEmail, needsPassword, oidcEmail, password.length, username]);
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-scrim p-4">
@@ -881,7 +806,7 @@ function UserModal({
             authMode,
             password: password || undefined,
             // The server keeps a field that is missing, so an emptied one is sent as "".
-            oidcSubject: oidcSubject.trim() || (user ? "" : undefined),
+            oidcSubject: unlink ? "" : undefined,
             oidcEmail: oidcEmail.trim() || (user ? "" : undefined),
           });
         }}
@@ -954,16 +879,6 @@ function UserModal({
           ) : null}
           {needsOidc ? (
             <>
-              <label className="text-xs font-semibold uppercase tracking-[0.14em] text-muted" htmlFor="new-subject">
-                {t("settings.oidcSubject")}
-              </label>
-              <input
-                id="new-subject"
-                type="text"
-                value={oidcSubject}
-                onChange={(event) => setOidcSubject(event.target.value)}
-                className="min-h-11 rounded-xl border border-line bg-paper px-3 py-2 text-sm"
-              />
               <label className="text-xs font-semibold uppercase tracking-[0.14em] text-muted" htmlFor="new-email">
                 {t("settings.oidcEmail")}
               </label>
@@ -974,6 +889,17 @@ function UserModal({
                 onChange={(event) => setOidcEmail(event.target.value)}
                 className="min-h-11 rounded-xl border border-line bg-paper px-3 py-2 text-sm"
               />
+              {user?.oidcSubject ? (
+                <label className="flex min-h-11 items-center gap-2 text-sm">
+                  <input type="checkbox" checked={unlink} onChange={(event) => setUnlink(event.target.checked)} />
+                  {t("settings.ssoUnlink")}
+                </label>
+              ) : null}
+              {linked ? null : (
+                <p className="text-xs text-muted">
+                  {t(needsEmail || oidcEmail.trim() ? "settings.ssoLinkByEmail" : "settings.ssoLinkByUsername")}
+                </p>
+              )}
             </>
           ) : null}
         </div>

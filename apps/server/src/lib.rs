@@ -11,6 +11,7 @@ mod oidc;
 pub(crate) mod openbao;
 mod routes;
 mod scheduler;
+mod sso;
 mod vault;
 
 pub use routes::{refresh_market, refresh_market_with};
@@ -48,7 +49,7 @@ pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Err
         login_limiter: Arc::new(auth::LoginLimiter::default()),
         static_dir: config.static_dir.clone(),
         snapshot: config.snapshot.clone(),
-        oidc: config.oidc.clone(),
+        oidc_env: config.oidc.clone(),
         oidc_pending: Arc::new(oidc::OidcPendingStore::default()),
         runtime: Arc::new(std::sync::Mutex::new(RuntimeSettings::from_config(config))),
         openbao: Arc::new(OpenBaoRuntime::new()),

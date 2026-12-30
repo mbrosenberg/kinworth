@@ -242,6 +242,28 @@ impl std::fmt::Display for OpenBaoError {
     }
 }
 
+const FIELD_VAULT_KEY: &str = "vault_key";
+/// Format of the stored key, next to it.
+const FIELD_VERSION: &str = "version";
+const FORMAT_VERSION: u64 = 1;
+
+/// A KV v2 secret with the version it was read at. Version 0 is a new secret.
+#[derive(Default)]
+struct StoredSecret {
+    fields: serde_json::Map<String, Value>,
+    version: u64,
+}
+
+fn expect_success(status: u16, action: &str) -> Result<(), OpenBaoError> {
+    match status {
+        200..=299 => Ok(()),
+        403 => Err(OpenBaoError::AuthFailed),
+        _ => Err(OpenBaoError::Unexpected(format!(
+            "OpenBao KV {action} failed with HTTP {status}"
+        ))),
+    }
+}
+
 /// Minimal OpenBao HTTP client.
 #[derive(Clone)]
 pub struct OpenBaoClient {
@@ -302,32 +324,10 @@ impl OpenBaoClient {
     /// Read the encoded vault key from KV v2.
     pub fn read_vault_key(&self) -> Result<Zeroizing<String>, OpenBaoError> {
         let token = self.client_token()?;
-        let url = format!(
-            "{}/v1/{}/data/{}",
-            self.address, self.mount, self.secret_path
-        );
-        let (status, body) = send(
-            agent()
-                .get(&url)
-                .header("X-Vault-Token", token.as_str())
-                .call(),
-        )?;
-        if status == 404 {
-            return Err(OpenBaoError::NotFound);
-        }
-        if status == 403 {
-            return Err(OpenBaoError::AuthFailed);
-        }
-        if !(200..300).contains(&status) {
-            return Err(OpenBaoError::Unexpected(format!(
-                "OpenBao KV read failed with HTTP {status}"
-            )));
-        }
-        let parsed: Value = serde_json::from_str(&body).map_err(|_| {
-            OpenBaoError::Unexpected("OpenBao KV read returned invalid JSON".to_string())
-        })?;
-        let encoded = parsed
-            .pointer("/data/data/vault_key")
+        let secret = self.read_secret(&token)?.ok_or(OpenBaoError::NotFound)?;
+        let encoded = secret
+            .fields
+            .get(FIELD_VAULT_KEY)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -337,62 +337,114 @@ impl OpenBaoClient {
         Ok(Zeroizing::new(encoded.to_string()))
     }
 
-    /// Write the encoded vault key to KV v2.
+    /// Write the encoded vault key to KV v2. Other fields at the path stay, as a
+    /// platform may keep further secrets of the same app there.
     pub fn write_vault_key(&self, encoded_dek: &str) -> Result<(), OpenBaoError> {
         let token = self.client_token()?;
-        let url = format!(
-            "{}/v1/{}/data/{}",
-            self.address, self.mount, self.secret_path
-        );
-        let payload = json!({
-            "data": {
-                "vault_key": encoded_dek,
-                "version": 1
-            }
-        });
-        let (status, _) = send(
-            agent()
-                .post(&url)
-                .header("X-Vault-Token", token.as_str())
-                .header("Content-Type", "application/json")
-                .send(payload.to_string()),
-        )?;
-        if status == 403 {
-            return Err(OpenBaoError::AuthFailed);
-        }
-        if !(200..300).contains(&status) {
-            return Err(OpenBaoError::Unexpected(format!(
-                "OpenBao KV write failed with HTTP {status}"
-            )));
-        }
-        Ok(())
+        let mut secret = self.read_secret(&token)?.unwrap_or_default();
+        secret
+            .fields
+            .insert(FIELD_VAULT_KEY.to_string(), encoded_dek.into());
+        secret
+            .fields
+            .entry(FIELD_VERSION)
+            .or_insert_with(|| FORMAT_VERSION.into());
+        self.write_secret(&token, secret)
     }
 
-    /// Permanently delete every version of the vault-key secret.
+    /// Remove the vault key. Without other fields at the path, every version of
+    /// the secret goes. Otherwise a new version without the key replaces it, and
+    /// the older versions stay with OpenBao.
     pub fn delete_vault_key(&self) -> Result<(), OpenBaoError> {
         let token = self.client_token()?;
-        let url = format!(
-            "{}/v1/{}/metadata/{}",
-            self.address, self.mount, self.secret_path
-        );
+        let mut secret = self.read_secret(&token)?.unwrap_or_default();
+        let had_key = secret.fields.remove(FIELD_VAULT_KEY).is_some();
+        if secret.fields.get(FIELD_VERSION) == Some(&FORMAT_VERSION.into()) {
+            secret.fields.remove(FIELD_VERSION);
+        }
+        if !secret.fields.is_empty() {
+            return if had_key {
+                self.write_secret(&token, secret)
+            } else {
+                Ok(())
+            };
+        }
         let (status, _) = send(
             agent()
-                .delete(&url)
+                .delete(self.secret_url("metadata"))
                 .header("X-Vault-Token", token.as_str())
                 .call(),
         )?;
         if status == 404 {
             return Ok(());
         }
-        if status == 403 {
-            return Err(OpenBaoError::AuthFailed);
+        expect_success(status, "delete")
+    }
+
+    fn secret_url(&self, kind: &str) -> String {
+        format!(
+            "{}/v1/{}/{kind}/{}",
+            self.address, self.mount, self.secret_path
+        )
+    }
+
+    /// The latest version of the secret, or nothing if there never was one.
+    fn read_secret(&self, token: &str) -> Result<Option<StoredSecret>, OpenBaoError> {
+        let (status, body) = send(
+            agent()
+                .get(self.secret_url("data"))
+                .header("X-Vault-Token", token)
+                .call(),
+        )?;
+        if status != 404 {
+            expect_success(status, "read")?;
         }
-        if !(200..300).contains(&status) {
-            return Err(OpenBaoError::Unexpected(format!(
-                "OpenBao KV delete failed with HTTP {status}"
-            )));
+        let parsed: Value = match serde_json::from_str(&body) {
+            Ok(parsed) => parsed,
+            Err(_) if status == 404 => return Ok(None),
+            Err(_) => {
+                return Err(OpenBaoError::Unexpected(
+                    "OpenBao KV read returned invalid JSON".to_string(),
+                ))
+            }
+        };
+        let version = parsed
+            .pointer("/data/metadata/version")
+            .and_then(Value::as_u64);
+        // OpenBao also answers 404 when the latest version was deleted. The next
+        // write has to name that version then.
+        if status == 404 && version.is_none() {
+            return Ok(None);
         }
-        Ok(())
+        let fields = parsed
+            .pointer("/data/data")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        Ok(Some(StoredSecret {
+            fields,
+            version: version.unwrap_or(0),
+        }))
+    }
+
+    /// Replace the secret, unless somebody else changed it since it was read.
+    fn write_secret(&self, token: &str, secret: StoredSecret) -> Result<(), OpenBaoError> {
+        let payload = Zeroizing::new(
+            json!({ "options": { "cas": secret.version }, "data": secret.fields }).to_string(),
+        );
+        let (status, body) = send(
+            agent()
+                .post(self.secret_url("data"))
+                .header("X-Vault-Token", token)
+                .header("Content-Type", "application/json")
+                .send(payload.as_str()),
+        )?;
+        if status == 400 && body.contains("check-and-set") {
+            return Err(OpenBaoError::Unexpected(
+                "the secret in OpenBao changed at the same moment; try again".to_string(),
+            ));
+        }
+        expect_success(status, "write")
     }
 
     fn client_token(&self) -> Result<Zeroizing<String>, OpenBaoError> {

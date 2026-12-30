@@ -13,7 +13,8 @@ services:
       KINWORTH_SNAPSHOT_ENABLED: "true"
       KINWORTH_SNAPSHOT_TIME: "22:30"
       KINWORTH_SNAPSHOT_TZ: "Europe/Zurich"
-      # Optional OIDC SSO. Leave unset to keep password login only.
+      # Optional OIDC SSO. You can also set it up under Settings > SSO / OIDC.
+      # Values here win over the settings.
       # The public issuer must be reachable from the browser. When the
       # container reaches the IdP on an internal Docker network, set the
       # internal issuer as well.

@@ -11,7 +11,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
-use common::{setup_state_with_oidc, TEST_PASSWORD};
+use common::{setup_state, setup_state_with_oidc, started_in, TEST_PASSWORD};
 use http_body_util::BodyExt;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use kinworth_server::{app, AppState, OidcConfig};
@@ -42,6 +42,9 @@ struct MockIdp {
     groups: Arc<Mutex<Vec<String>>>,
     codes: Arc<Mutex<HashMap<String, IssuedCode>>>,
     issuer_suffix: Arc<Mutex<String>>,
+    /// Tells a test that the server asks for tokens, and lets it hold back the answer.
+    token_asked: Arc<tokio::sync::Notify>,
+    token_gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 #[derive(Clone)]
@@ -125,6 +128,8 @@ async fn start_mock_idp_with_groups(
         groups: Arc::new(Mutex::new(groups)),
         codes: Arc::new(Mutex::new(HashMap::new())),
         issuer_suffix: Arc::default(),
+        token_asked: Arc::default(),
+        token_gate: Arc::default(),
     };
     let app = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
@@ -177,12 +182,16 @@ async fn authorize(State(idp): State<MockIdp>, Query(query): Query<AuthorizeQuer
 }
 
 async fn token(State(idp): State<MockIdp>, Form(form): Form<TokenForm>) -> Response {
+    idp.token_asked.notify_one();
+    let _open = idp.token_gate.read().await;
     if form.client_id != CLIENT_ID || form.client_secret != CLIENT_SECRET {
-        return StatusCode::UNAUTHORIZED.into_response();
+        let error = Json(json!({ "error": "invalid_client" }));
+        return (StatusCode::UNAUTHORIZED, error).into_response();
     }
     let issued = idp.codes.lock().unwrap().remove(&form.code);
     let Some(issued) = issued else {
-        return StatusCode::BAD_REQUEST.into_response();
+        let error = Json(json!({ "error": "invalid_grant" }));
+        return (StatusCode::BAD_REQUEST, error).into_response();
     };
     if issued.redirect_uri != form.redirect_uri {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1124,7 +1133,7 @@ async fn a_verified_email_is_bound_to_the_first_subject() {
 
     let (other_issuer, _) = start_mock_idp("second-subject", "owner@example.com", true).await;
     let mut state = state;
-    state.oidc = Some(oidc_config(&other_issuer, ALLOWED_SUB, ALLOWED_EMAIL));
+    state.oidc_env = Some(oidc_config(&other_issuer, ALLOWED_SUB, ALLOWED_EMAIL));
     let finish = complete_oidc_login(&state).await;
     assert_eq!(finish.location(), "/?oidc_error=unauthorized");
 }
@@ -1176,4 +1185,511 @@ async fn an_issuer_that_ends_with_a_slash_is_accepted() {
     setup_unlock_and_logout(&state).await;
     let finish = complete_oidc_login(&state).await;
     assert_eq!(finish.location(), "/");
+}
+
+/// What the settings page sends to save the mock provider.
+fn provider_form(issuer: &str) -> Value {
+    json!({
+        "enabled": true,
+        "providerName": "Example IdP",
+        "issuerUrl": issuer,
+        "clientId": CLIENT_ID,
+        "clientSecret": CLIENT_SECRET,
+        "adminGroups": [ADMIN_GROUP],
+        "memberGroups": [MEMBER_GROUP],
+        "allowedEmails": []
+    })
+}
+
+#[tokio::test]
+async fn a_provider_from_the_settings_works_at_once_and_after_a_restart() {
+    let (issuer, _) = start_mock_idp_with_groups(
+        "settings-subject",
+        "settings-user@example.com",
+        true,
+        vec![MEMBER_GROUP.to_string()],
+    )
+    .await;
+    let (dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+
+    let saved = request(
+        state.clone(),
+        "PUT",
+        "/api/admin/sso",
+        Some(provider_form(&issuer)),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["oidcSource"], "settings");
+    assert_eq!(saved.body["oidcEnabled"], true);
+    assert_eq!(saved.body["issuerUrl"], issuer.as_str());
+    assert_eq!(
+        saved.body["oidcCallbackUrl"],
+        "http://127.0.0.1:8080/api/auth/oidc/callback"
+    );
+    assert!(!saved.body.to_string().contains(CLIENT_SECRET));
+
+    let health = request(state.clone(), "GET", "/api/health", None, None).await;
+    assert_eq!(health.body["oidcProviderName"], "Example IdP");
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let member = session_cookie(&finish);
+    assert_eq!(session_role(&state, &member).await, "member");
+    // Members cannot see or change the provider.
+    for (method, uri) in [
+        ("PUT", "/api/admin/sso"),
+        ("DELETE", "/api/admin/sso"),
+        ("POST", "/api/admin/sso/test"),
+    ] {
+        let body = (method != "DELETE").then(|| provider_form(&issuer));
+        let refused = request(state.clone(), method, uri, body, Some(&member)).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+
+    // The secret only sits in the encrypted ledger, so a locked one has no SSO.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let content = std::fs::read(&path).unwrap();
+            let found = content
+                .windows(CLIENT_SECRET.len())
+                .any(|part| part == CLIENT_SECRET.as_bytes());
+            assert!(!found, "{}", path.display());
+        }
+    }
+    let locked = request(state, "POST", "/api/auth/lock", None, Some(&admin)).await;
+    assert_eq!(locked.status, StatusCode::NO_CONTENT);
+    let state = started_in(dir.path());
+    let health = request(state.clone(), "GET", "/api/health", None, None).await;
+    assert_eq!(health.body["oidcEnabled"], false);
+    // Someone who comes back from the provider learns why it does not work.
+    for uri in [
+        "/api/auth/oidc/start",
+        "/api/auth/oidc/callback?code=x&state=y",
+    ] {
+        let answer = request(state.clone(), "GET", uri, None, None).await;
+        assert_eq!(answer.location(), "/?oidc_error=vault_locked", "{uri}");
+    }
+    password_login(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+}
+
+#[tokio::test]
+async fn locking_the_ledger_forgets_the_provider_from_the_settings() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let form = provider_form(&issuer);
+    request(
+        state.clone(),
+        "PUT",
+        "/api/admin/sso",
+        Some(form),
+        Some(&admin),
+    )
+    .await;
+    let health = request(state.clone(), "GET", "/api/health", None, None).await;
+    assert_eq!(health.body["oidcEnabled"], true);
+    request(state.clone(), "POST", "/api/auth/lock", None, Some(&admin)).await;
+    let health = request(state.clone(), "GET", "/api/health", None, None).await;
+    assert_eq!(health.body["oidcEnabled"], false);
+    password_login(&state).await;
+    let health = request(state, "GET", "/api/health", None, None).await;
+    assert_eq!(health.body["oidcEnabled"], true);
+}
+
+#[tokio::test]
+async fn an_incomplete_provider_is_refused_with_its_reason() {
+    let (_dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    for (field, value, code) in [
+        ("issuerUrl", json!("idp.example.com"), "oidc_issuer_invalid"),
+        (
+            "internalIssuerUrl",
+            json!("dex:5556"),
+            "oidc_internal_issuer_invalid",
+        ),
+        ("clientId", json!(" "), "oidc_client_id_missing"),
+        ("clientSecret", json!(""), "oidc_secret_missing"),
+        ("providerName", json!(""), "invalid_request"),
+    ] {
+        let mut form = provider_form("https://idp.example.com");
+        form[field] = value;
+        let refused = request(
+            state.clone(),
+            "PUT",
+            "/api/admin/sso",
+            Some(form),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{field}");
+        assert_eq!(refused.body["code"], code);
+    }
+    let mut open_to_all = provider_form("https://idp.example.com");
+    open_to_all["adminGroups"] = json!([" "]);
+    open_to_all["memberGroups"] = json!([]);
+    let refused = request(
+        state.clone(),
+        "PUT",
+        "/api/admin/sso",
+        Some(open_to_all),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(refused.body["code"], "oidc_access_missing");
+    let settings = request(state, "GET", "/api/admin/settings", None, Some(&admin)).await;
+    assert_eq!(settings.body["oidcSource"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_stored_secret_is_kept_but_never_sent_to_another_provider() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (other, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let send = |method: &'static str, uri: &'static str, form: Value| {
+        request(state.clone(), method, uri, Some(form), Some(&admin))
+    };
+    let saved = send("PUT", "/api/admin/sso", provider_form(&issuer)).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+
+    let mut form = provider_form(&issuer);
+    form["clientSecret"] = json!("");
+    form["memberGroups"] = json!([]);
+    let saved = send("PUT", "/api/admin/sso", form.clone()).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let tested = send("POST", "/api/admin/sso/test", form.clone()).await;
+    assert_eq!(tested.body["status"], "ok", "{}", tested.body);
+
+    for (field, value) in [
+        ("issuerUrl", json!(other)),
+        ("internalIssuerUrl", json!(other)),
+        ("clientId", json!("another-client")),
+    ] {
+        let mut changed = form.clone();
+        changed[field] = value;
+        for (method, uri) in [("PUT", "/api/admin/sso"), ("POST", "/api/admin/sso/test")] {
+            let refused = send(method, uri, changed.clone()).await;
+            assert_eq!(refused.body["code"], "oidc_secret_missing", "{field} {uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_connection_test_says_what_is_wrong() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let test = |form: Value| {
+        request(
+            state.clone(),
+            "POST",
+            "/api/admin/sso/test",
+            Some(form),
+            Some(&admin),
+        )
+    };
+    let tested = test(provider_form(&issuer)).await;
+    assert_eq!(tested.body, json!({ "ok": true, "status": "ok" }));
+
+    let mut wrong_secret = provider_form(&issuer);
+    wrong_secret["clientSecret"] = json!("wrong-secret-value");
+    let tested = test(wrong_secret).await;
+    assert_eq!(tested.body["ok"], false);
+    assert_eq!(tested.body["status"], "credentials_rejected");
+
+    let tested = test(provider_form("http://127.0.0.1:1")).await;
+    assert_eq!(tested.body["ok"], false);
+    assert_eq!(tested.body["status"], "provider_unusable");
+    assert!(!tested.body.to_string().contains(CLIENT_SECRET));
+
+    let settings = request(
+        state.clone(),
+        "GET",
+        "/api/admin/settings",
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(settings.body["oidcConfigured"], false);
+}
+
+#[tokio::test]
+async fn the_environment_wins_over_the_settings() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let form = provider_form("https://other.example.com");
+    let refused = request(
+        state.clone(),
+        "PUT",
+        "/api/admin/sso",
+        Some(form.clone()),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert_eq!(refused.body["code"], "oidc_env_managed");
+    let refused = request(
+        state.clone(),
+        "DELETE",
+        "/api/admin/sso",
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    let settings = request(
+        state.clone(),
+        "GET",
+        "/api/admin/settings",
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(settings.body["oidcSource"], "environment");
+    assert_eq!(settings.body["issuerUrl"], issuer.as_str());
+    // The test then checks what is in effect, whatever the request says.
+    let tested = request(
+        state,
+        "POST",
+        "/api/admin/sso/test",
+        Some(form),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(tested.body["status"], "ok", "{}", tested.body);
+}
+
+#[tokio::test]
+async fn new_rules_and_a_removed_provider_end_sso_sessions() {
+    let (issuer, _) = start_mock_idp_with_groups(
+        "settings-subject",
+        "settings-user@example.com",
+        true,
+        vec![MEMBER_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let save = |form: Value| {
+        request(
+            state.clone(),
+            "PUT",
+            "/api/admin/sso",
+            Some(form),
+            Some(&admin),
+        )
+    };
+    save(provider_form(&issuer)).await;
+    let member = session_cookie(&complete_oidc_login(&state).await);
+    let mut renamed = provider_form(&issuer);
+    renamed["providerName"] = json!("Another name");
+    save(renamed).await;
+    assert_eq!(session_role(&state, &member).await, "member");
+
+    let mut admins_only = provider_form(&issuer);
+    admins_only["memberGroups"] = json!([]);
+    save(admins_only).await;
+    assert_eq!(session_role(&state, &member).await, "");
+    assert_eq!(session_role(&state, &admin).await, "admin");
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+
+    let removed = request(
+        state.clone(),
+        "DELETE",
+        "/api/admin/sso",
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert_eq!(removed.body["oidcConfigured"], false);
+    assert_eq!(removed.body["oidcEnabled"], false);
+    let start = request(state, "GET", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_began_under_old_rules_gets_no_session() {
+    let (issuer, idp) = start_mock_idp_with_groups(
+        "slow-subject",
+        "slow@example.com",
+        true,
+        vec![MEMBER_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let saved = request(
+        state.clone(),
+        "PUT",
+        "/api/admin/sso",
+        Some(provider_form(&issuer)),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+
+    // The provider answers only after the administrator has changed the groups.
+    let gate = idp.token_gate.clone();
+    let closed = gate.write().await;
+    let login = tokio::spawn({
+        let state = state.clone();
+        async move { complete_oidc_login(&state).await }
+    });
+    idp.token_asked.notified().await;
+    let mut admins_only = provider_form(&issuer);
+    admins_only["memberGroups"] = json!([]);
+    let saved = request(
+        state.clone(),
+        "PUT",
+        "/api/admin/sso",
+        Some(admins_only),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    drop(closed);
+    let finish = login.await.unwrap();
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+    let users = request(state, "GET", "/api/admin/users", None, Some(&admin)).await;
+    assert_eq!(users.body["users"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn another_issuer_links_the_users_again() {
+    let start = |subject| {
+        start_mock_idp_with_groups(
+            subject,
+            "moving@example.com",
+            true,
+            vec![MEMBER_GROUP.to_string()],
+        )
+    };
+    let (old_issuer, _) = start("old-subject").await;
+    let (new_issuer, _) = start("new-subject").await;
+    let (_dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let save = |issuer: String| {
+        request(
+            state.clone(),
+            "PUT",
+            "/api/admin/sso",
+            Some(provider_form(&issuer)),
+            Some(&admin),
+        )
+    };
+    let subjects = || async {
+        let users = request(state.clone(), "GET", "/api/admin/users", None, Some(&admin)).await;
+        users.body["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|user| user["authMode"] == "oidc")
+            .map(|user| user["oidcSubject"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(save(old_issuer.clone()).await.status, StatusCode::OK);
+    complete_oidc_login(&state).await;
+    // Saving the same provider again keeps the link.
+    assert_eq!(save(old_issuer).await.status, StatusCode::OK);
+    assert_eq!(subjects().await, [json!("old-subject")]);
+
+    // A detour over "no provider" is still a move to another one.
+    request(
+        state.clone(),
+        "DELETE",
+        "/api/admin/sso",
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(subjects().await, [json!("old-subject")]);
+    assert_eq!(save(new_issuer).await.status, StatusCode::OK);
+    assert_eq!(subjects().await, [Value::Null]);
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    assert_eq!(subjects().await, [json!("new-subject")]);
+}
+
+#[tokio::test]
+async fn a_prepared_user_is_linked_by_username_without_a_subject() {
+    let (issuer, _) = start_mock_idp_with_groups(
+        "prepared-subject",
+        "prepared@example.com",
+        false,
+        vec![MEMBER_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let created = request(
+        state.clone(),
+        "POST",
+        "/api/admin/users",
+        Some(json!({
+            "username": "example.user",
+            "displayName": "Person A",
+            "role": "member",
+            "authMode": "oidc"
+        })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let users = request(state, "GET", "/api/admin/users", None, Some(&admin)).await;
+    let users = users.body["users"].as_array().unwrap();
+    assert_eq!(users.len(), 2);
+    let user = users
+        .iter()
+        .find(|user| user["id"] == created.body["id"])
+        .unwrap();
+    assert_eq!(user["oidcSubject"], "prepared-subject");
+    assert_eq!(user["displayName"], "Person A");
+}
+
+#[tokio::test]
+async fn a_username_opens_no_prepared_user_when_a_list_decides() {
+    let (issuer, _) = start_mock_idp("stranger", "stranger@example.com", true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let created = request(
+        state.clone(),
+        "POST",
+        "/api/admin/users",
+        Some(json!({
+            "username": "example.user",
+            "displayName": "Person A",
+            "role": "member",
+            "authMode": "oidc"
+        })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
 }
