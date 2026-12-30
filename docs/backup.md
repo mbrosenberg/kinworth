@@ -16,7 +16,9 @@ The server writes a backup every night at 02:15 and keeps the latest 14. This wo
 - **Content:** the same archive as the download. The server reads every archive again after writing it. With OpenBao, the credentials are not in it.
 - **Space:** every backup is about as large as `kinworth.db`. A ledger of 5 MB therefore takes about 70 MB for 14 backups. While a backup is written, the server also needs room for one more copy next to the ledger.
 - **Old backups** are only deleted after a new one was written. The server deletes nothing but its own files, `kinworth-backup-<time in UTC>.tar`.
-- **While the ledger is locked**, there is no backup. The server makes up for it right after the unlock, when the newest backup is older than 26 hours. It tries again every hour after a failure.
+- **While the ledger is locked**, there is no backup. The server makes up for it right after the unlock, when the newest backup is older than 26 hours.
+- **After a failure**, the server tries again every hour until a backup works.
+- **Without encryption:** with `KINWORTH_INSECURE_NO_AUTH` the ledger is not encrypted, and neither are its backups. If you encrypt the ledger later, delete the backups from before.
 
 These backups are on the same disk as the ledger, so a broken disk takes both. Copy them to another device too, or use a folder on one. In Docker, you can copy them out while the server runs:
 
@@ -38,12 +40,21 @@ With Docker, mount the folder and name it in `docker-compose.yml`. It has to bel
       KINWORTH_BACKUP_DIR: /backups
 ```
 
-As a service, set `KINWORTH_BACKUP_DIR` in `/etc/kinworth.env`. The service may only write to `/var/lib/kinworth`, so allow the folder as well. Run `sudo systemctl edit kinworth` and add:
+As a service, create the folder on the mounted disk. It has to belong to the user of the service:
+
+```bash
+sudo mkdir -p /mnt/disk/kinworth
+sudo chown kinworth: /mnt/disk/kinworth
+```
+
+Set `KINWORTH_BACKUP_DIR=/mnt/disk/kinworth` in `/etc/kinworth.env`. The service may only write to `/var/lib/kinworth`, so allow the folder as well. Run `sudo systemctl edit kinworth` and add:
 
 ```ini
 [Service]
-ReadWritePaths=/mnt/disk/kinworth
+ReadWritePaths=-/mnt/disk/kinworth
 ```
+
+Then run `sudo systemctl restart kinworth`. Keep the `-` before the path. With it, the server also starts when the disk is missing, and reports that the backup failed. Without it, the server does not start at all. Once the disk is back, restart the service.
 
 ### The backup script
 
