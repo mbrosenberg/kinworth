@@ -22,15 +22,17 @@ import {
 } from "../api";
 import { readFailure } from "../api";
 import { useI18n } from "../i18n";
+import { AuditPanel } from "./AuditPanel";
 import { SsoPanel } from "./SsoPanel";
 
-type Section = "users" | "sso" | "vault" | "automation";
+type Section = "users" | "sso" | "vault" | "automation" | "audit";
 
-const SECTIONS: { id: Section; label: "settings.users" | "settings.sso" | "settings.vault" | "settings.automation" }[] = [
+const SECTIONS: { id: Section; label: `settings.${Section}` }[] = [
   { id: "users", label: "settings.users" },
   { id: "sso", label: "settings.sso" },
   { id: "vault", label: "settings.vault" },
   { id: "automation", label: "settings.automation" },
+  { id: "audit", label: "settings.audit" },
 ];
 
 export function SettingsPage({
@@ -180,6 +182,7 @@ export function SettingsPage({
             onInvalid={(message) => setError(message)}
           />
         ) : null}
+        {section === "audit" ? <AuditPanel /> : null}
       </section>
       {editor ? (
         <UserModal

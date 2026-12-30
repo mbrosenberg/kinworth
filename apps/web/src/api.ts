@@ -371,6 +371,26 @@ export interface AdminOpenBaoTest {
   message: string;
 }
 
+/** One event of the audit log. Codes this version does not know are shown as they are. */
+export interface AuditEntry {
+  id: number;
+  at: string;
+  actorId: string | null;
+  /** Username at that time. Missing when the server acted by itself. */
+  actor: string | null;
+  action: string;
+  outcome: string;
+  target: string | null;
+  client: string | null;
+  forwardedFor: string | null;
+  detail: string | null;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  nextBefore: number | null;
+}
+
 async function adminJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, { credentials: "same-origin", ...init });
   const text = await response.text();
@@ -447,6 +467,11 @@ export async function testAdminSso(input: AdminSsoProvider): Promise<AdminSsoTes
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
+}
+
+/** Newest entries first. `before` continues after an earlier page. */
+export async function loadAuditLog(before?: number): Promise<AuditPage> {
+  return adminJson<AuditPage>(`/api/admin/audit${before === undefined ? "" : `?before=${before}`}`);
 }
 
 export async function loadAdminOpenBao(): Promise<AdminOpenBao> {
