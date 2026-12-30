@@ -149,6 +149,29 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build container image
         run: docker build -t kinworth:ci .
+      - name: Check the static runtime image
+        run: |
+          set -euo pipefail
+          cid="$(docker create kinworth:ci)"
+          docker cp "${cid}:/usr/local/bin/kinworth-server" /tmp/kinworth-server
+          docker rm "${cid}"
+          file /tmp/kinworth-server | grep -Eq 'static-pie linked|statically linked'
+          ldd /tmp/kinworth-server >/tmp/kinworth-ldd 2>&1 || true
+          grep -Eq 'not a dynamic executable|statically linked' /tmp/kinworth-ldd
+          docker run -d --name kinworth-ci -p 18080:8080 kinworth:ci
+          healthy=false
+          for _ in $(seq 1 30); do
+            if docker exec kinworth-ci /usr/local/bin/kinworth-server --healthcheck; then
+              healthy=true
+              break
+            fi
+            sleep 1
+          done
+          test "${healthy}" = true
+          curl -fsS http://127.0.0.1:18080/api/health | grep -q '"ok":true'
+          docker inspect -f '{{.Config.User}}' kinworth-ci | grep -qx '999:999'
+          docker logs kinworth-ci
+          docker rm -f kinworth-ci
 
   # The one check that branch protection requires. A skipped job is fine.
   ci-ok:

@@ -10,7 +10,7 @@ cd kinworth
 docker compose up --build --detach
 ```
 
-`docker-compose.yml` publishes port 8080 and keeps the ledger in the volume `kinworth-data`. Recreating the container does not touch the volume. Change settings in the `environment` section; [Configuration](configuration.md) lists them.
+`docker-compose.yml` publishes port 8080 and keeps the ledger in the volume `kinworth-data`. Recreating the container does not touch the volume. The process runs as user `999:999`, the same numeric owner as before, so an existing volume stays writable. The image has no shell. Change settings in the `environment` section; [Configuration](configuration.md) lists them.
 
 A release also publishes an image for `amd64` and `arm64` to the GitHub container registry of this repository. To use it, replace `build: .` with `image: ghcr.io/<owner>/<repository>:<tag>`.
 
