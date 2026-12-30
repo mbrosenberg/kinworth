@@ -1,23 +1,20 @@
-# Build a static ARM64 tarball for Raspberry Pi and publish it on v* tags.
+# Build a static ARM64 tarball for Raspberry Pi and publish it as a release.
 # cargo-zigbuild supplies the musl C compiler for SQLCipher and vendored OpenSSL.
 # Perl and make are required to compile the vendored OpenSSL sources.
-# A tag also publishes a container image for amd64 and arm64. A manual run without
-# a tag builds everything and publishes nothing.
+# The images for amd64 and arm64 go to the GitHub container registry.
+#
+# A merge to main that raises the version in Cargo.toml publishes a release. A
+# merge that leaves the version alone ends after the first job. A manual run
+# builds everything and publishes nothing.
 name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to publish (for example v0.1.0). Leave empty to upload workflow artifacts only."
-        required: false
-        type: string
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -30,64 +27,48 @@ env:
   IMAGE_NAME: ghcr.io/${{ github.repository }}
 
 jobs:
-  # Every release passes the same checks as a pull request.
-  checks:
-    uses: ./.github/workflows/ci.yml
-
-  release:
-    needs: checks
+  # A version without a tag has not been released yet.
+  plan:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
-      - name: Resolve release tag
-        id: meta
-        env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
-        run: |
-          set -euo pipefail
-          tag=""
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF#refs/tags/}"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            tag="${INPUT_TAG}"
-          fi
-          if [[ -n "${tag}" && ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Tag must look like v0.1.0, got: ${tag}" >&2
-            exit 1
-          fi
-          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-          if [[ -n "${tag}" ]]; then
-            echo "publish=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "publish=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      # Check out the commit that started this run. Tag pushes use the tagged
-      # commit. workflow_dispatch from main uses that main commit, so a new
-      # tag can be published without creating the tag or a temporary branch first.
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-
-      - name: Resolve package version
-        id: version
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
+      - name: Compare the version with the existing tags
+        id: plan
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [[ -z "${version}" ]]; then
-            echo "Cargo.toml is missing the workspace version" >&2
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "The version in Cargo.toml must look like 1.2.3, got: ${version}" >&2
             exit 1
           fi
-          # The server reports this version, so it has to match the tag.
-          if [[ -n "${TAG}" && "${TAG}" != "v${version}" ]]; then
-            echo "Tag ${TAG} does not match version ${version} in Cargo.toml" >&2
-            exit 1
+          publish=false
+          if [[ "${GITHUB_EVENT_NAME}" == push ]]; then
+            tag="$(git ls-remote origin "refs/tags/v${version}")"
+            [[ -n "${tag}" ]] || publish=true
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "archive=kinworth-${version}-linux-arm64.tar.gz" >> "${GITHUB_OUTPUT}"
+          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
+          echo "Version ${version}, publish: ${publish}" >> "${GITHUB_STEP_SUMMARY}"
+
+  # Every release passes the same checks as a pull request.
+  checks:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [plan, checks]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      ARCHIVE: kinworth-${{ needs.plan.outputs.version }}-linux-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with:
@@ -128,9 +109,6 @@ jobs:
         run: cargo zigbuild --release -p kinworth-server --target "${TARGET}"
 
       - name: Package tarball and checksums
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          ARCHIVE: ${{ steps.version.outputs.archive }}
         run: |
           set -euo pipefail
           stage="dist/kinworth-${VERSION}-linux-arm64"
@@ -157,18 +135,17 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: kinworth-${{ steps.version.outputs.version }}-linux-arm64
+          name: kinworth-${{ env.VERSION }}-linux-arm64
           path: |
-            dist/${{ steps.version.outputs.archive }}
+            dist/${{ env.ARCHIVE }}
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.publish == 'true'
+        if: needs.plan.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          ARCHIVE: ${{ steps.version.outputs.archive }}
+          TAG: v${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -184,7 +161,7 @@ jobs:
 
   # Each platform builds on its own machine, because emulation takes too long.
   image:
-    needs: checks
+    needs: [plan, checks]
     strategy:
       matrix:
         include:
@@ -195,11 +172,9 @@ jobs:
       contents: read
       packages: write
     env:
-      PUBLISH: ${{ github.ref_type == 'tag' || inputs.tag != '' }}
+      PUBLISH: ${{ needs.plan.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
       - uses: docker/setup-buildx-action@v4
       - name: Log in to GitHub Container Registry
         if: env.PUBLISH == 'true'
@@ -208,7 +183,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Build the image, and push it by digest for a tag
+      - name: Build the image, and push it by digest for a release
         id: build
         uses: docker/build-push-action@v7
         with:
@@ -236,8 +211,8 @@ jobs:
 
   # Publish both platforms under one tag, once the release itself is out.
   image-tags:
-    needs: [release, image]
-    if: github.ref_type == 'tag' || inputs.tag != ''
+    needs: [plan, release, image]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -255,7 +230,7 @@ jobs:
           password: ${{ github.token }}
       - name: Tag the image
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: v${{ needs.plan.outputs.version }}
         working-directory: digests
         run: |
           set -euo pipefail
