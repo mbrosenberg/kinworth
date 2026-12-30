@@ -171,6 +171,13 @@ impl OidcPendingStore {
         }
     }
 
+    /// Forget every pending login, because it belongs to another provider now.
+    pub fn clear(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+    }
+
     /// Consume a pending login. Returns `None` when the state is unknown, expired, or reused.
     pub fn take(&self, state: &str) -> Option<(String, String, String)> {
         let Ok(mut pending) = self.pending.lock() else {
@@ -284,6 +291,59 @@ pub fn resolve_endpoints(config: &OidcConfig) -> Result<ResolvedEndpoints, Strin
     })
 }
 
+/// What a test of the provider found out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderProbe {
+    /// The provider knows the client and its secret.
+    Accepted,
+    /// The provider answers, but does not say whether the secret is right.
+    Reachable,
+    CredentialsRejected,
+    Unusable(String),
+}
+
+/// Test everything of a sign-in that works without a person: the discovery
+/// document, the signing keys, and the client with its secret.
+pub fn probe_provider(config: &OidcConfig, redirect_uri: &str) -> ProviderProbe {
+    let endpoints = match resolve_endpoints(config) {
+        Ok(endpoints) => endpoints,
+        Err(err) => return ProviderProbe::Unusable(err),
+    };
+    let signing_key = get_json::<JwkSet>(&endpoints.jwks_uri)
+        .and_then(|jwks| select_jwk(&jwks, None).map(|_| ()));
+    if let Err(err) = signing_key {
+        return ProviderProbe::Unusable(err);
+    }
+    // A provider checks the client before the code. So a made-up code tells a
+    // wrong secret (`invalid_client`) from a right one (`invalid_grant`).
+    let answer = ureq::Agent::from(http_config().http_status_as_error(false).build())
+        .post(&endpoints.token_endpoint)
+        .header("Accept", "application/json")
+        .send_form([
+            ("grant_type", "authorization_code"),
+            ("code", "connection-test"),
+            ("redirect_uri", redirect_uri),
+            ("client_id", config.client_id.as_str()),
+            ("client_secret", config.client_secret.as_str()),
+            ("code_verifier", random_token().as_str()),
+        ]);
+    let mut response = match answer {
+        Ok(response) => response,
+        Err(err) => {
+            return ProviderProbe::Unusable(format!(
+                "OIDC request to {} failed: {err}",
+                endpoints.token_endpoint
+            ))
+        }
+    };
+    let body: Value = response.body_mut().read_json().unwrap_or(Value::Null);
+    match body.get("error").and_then(Value::as_str) {
+        Some("invalid_grant") => ProviderProbe::Accepted,
+        Some("invalid_client" | "unauthorized_client") => ProviderProbe::CredentialsRejected,
+        _ => ProviderProbe::Reachable,
+    }
+}
+
 pub fn rewrite_public_url(url: &str, internal_issuer: &str, public_issuer: &str) -> String {
     if internal_issuer == public_issuer {
         return url.to_string();
@@ -355,7 +415,7 @@ pub fn validate_identity(
         .map_err(|err| format!("id_token validation failed: {err}"))?
         .claims;
     if claims.iss.trim_end_matches('/') != config.issuer_url {
-        return Err("id_token issuer does not match KINWORTH_OIDC_ISSUER_URL".to_string());
+        return Err("id_token issuer does not match the configured issuer".to_string());
     }
     if !claims.aud.contains(&config.client_id) {
         return Err("id_token audience does not include the client id".to_string());
@@ -548,13 +608,15 @@ fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
 }
 
 fn http_agent() -> ureq::Agent {
+    http_config().build().into()
+}
+
+fn http_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
         .user_agent("kinworth-server")
         .max_redirects(0)
         .proxy(None)
-        .build()
-        .into()
 }
 
 fn select_jwk<'a>(jwks: &'a JwkSet, kid: Option<&str>) -> Result<&'a Jwk, String> {

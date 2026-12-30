@@ -39,11 +39,15 @@ The values are stored in `kinworth.openbao.json` next to the ledger, readable on
 
 A `KINWORTH_OPENBAO_*` variable wins over the matching `OPENBAO_*` variable, and a live environment value wins over the value stored in `kinworth.openbao.json`. After an AppRole `secret_id` is rotated, put the new value in the environment and restart the server. The same applies to the address, role ID, and token. `KINWORTH_OPENBAO_MOUNT` and `KINWORTH_OPENBAO_SECRET_PATH` keep their defaults `secret` and `kinworth/vault-key`.
 
+The secret at this path may hold other fields, such as those of a platform that runs Kinworth. Kinworth only changes `vault_key` and `version` there.
+
 After a switch, the key file `kinworth.key.json` still holds the ledger key, wrapped with the last household password and recovery key. Keep both secret, also for old backups.
 
 ## Switch back
 
 Choose **Switch to a local password** in the same place while the ledger is open. You set a new household password and get a new recovery key.
+
+Kinworth then removes the key from OpenBao with all its versions. If the secret holds other fields, only the latest version loses the key, because the older ones belong to the others as well. The key opens the ledger, so remove these versions in OpenBao with `bao kv destroy`.
 
 ## When OpenBao does not answer
 

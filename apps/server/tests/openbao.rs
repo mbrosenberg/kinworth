@@ -30,7 +30,14 @@ struct MockState {
     sealed: bool,
     initialized: bool,
     refuse_delete: bool,
-    secrets: HashMap<String, String>,
+    secrets: HashMap<String, StoredSecret>,
+}
+
+/// Fields and version of a KV v2 secret.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StoredSecret {
+    fields: serde_json::Map<String, Value>,
+    version: u64,
 }
 
 async fn start_mock(sealed: bool) -> (String, MockBao) {
@@ -126,7 +133,10 @@ async fn mock_read(
     match state.secrets.get("kinworth/vault-key") {
         Some(value) => (
             StatusCode::OK,
-            Json(json!({ "data": { "data": { "vault_key": value, "version": 1 } } })),
+            Json(json!({ "data": {
+                "data": value.fields,
+                "metadata": { "version": value.version }
+            } })),
         ),
         None => (StatusCode::NOT_FOUND, Json(json!({ "errors": [] }))),
     }
@@ -136,19 +146,25 @@ async fn mock_write(
     State(mock): State<MockBao>,
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
-) -> StatusCode {
+) -> (StatusCode, Json<Value>) {
     if !token_ok(&headers) {
-        return StatusCode::FORBIDDEN;
+        return (StatusCode::FORBIDDEN, Json(json!({ "errors": ["denied"] })));
     }
-    let Some(value) = body.pointer("/data/vault_key").and_then(Value::as_str) else {
-        return StatusCode::BAD_REQUEST;
+    let Some(fields) = body["data"].as_object().cloned() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "errors": [] })));
     };
-    mock.inner
-        .lock()
-        .unwrap()
+    let mut state = mock.inner.lock().unwrap();
+    let secret = state
         .secrets
-        .insert("kinworth/vault-key".to_string(), value.to_string());
-    StatusCode::NO_CONTENT
+        .entry("kinworth/vault-key".to_string())
+        .or_default();
+    if body.pointer("/options/cas") != Some(&json!(secret.version)) {
+        let reason = "check-and-set parameter did not match the current version";
+        return (StatusCode::BAD_REQUEST, Json(json!({ "errors": [reason] })));
+    }
+    secret.fields = fields;
+    secret.version += 1;
+    (StatusCode::OK, Json(json!({ "data": {} })))
 }
 
 async fn mock_delete(State(mock): State<MockBao>, headers: axum::http::HeaderMap) -> StatusCode {
@@ -247,6 +263,56 @@ async fn approle_login_writes_reads_and_deletes_kv_v2() {
     assert_eq!(disabled["vaultKeyMode"], "local_password");
     assert!(disabled["recoveryKey"].as_str().unwrap_or("").contains('-'));
     assert!(mock.inner.lock().unwrap().secrets.is_empty());
+}
+
+#[tokio::test]
+async fn other_secrets_at_the_same_path_stay() {
+    let (address, mock) = start_mock(false).await;
+    let platform = json!({ "OIDC_CLIENT_SECRET": "from-the-platform", "version": "theirs" });
+    let platform = platform.as_object().unwrap().clone();
+    {
+        let mut state = mock.inner.lock().unwrap();
+        // The platform keeps the history, so nobody may delete the whole path.
+        state.refuse_delete = true;
+        state.secrets.insert(
+            "kinworth/vault-key".to_string(),
+            StoredSecret {
+                fields: platform.clone(),
+                version: 3,
+            },
+        );
+    }
+    let stored = || mock.inner.lock().unwrap().secrets["kinworth/vault-key"].clone();
+    let dir = tempfile::tempdir().unwrap();
+    let state = started_in(dir.path());
+    let cookie = setup_admin(&state).await;
+
+    let (status, body, _) = json_request(
+        state.clone(),
+        "POST",
+        "/api/admin/openbao/enable",
+        Some(enable_body(&address, "approle")),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut fields = stored().fields;
+    assert!(fields.remove("vault_key").is_some());
+    assert_eq!(fields, platform);
+
+    let mut body = disable_body();
+    body["force"] = json!(false);
+    let (status, body, _) = json_request(
+        state,
+        "POST",
+        "/api/admin/openbao/disable",
+        Some(body),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored().fields, platform);
+    assert_eq!(stored().version, 5);
 }
 
 #[tokio::test]
@@ -527,6 +593,69 @@ async fn openbao_kms_mode_rejects_household_password_actions() {
         .vault
         .unlock_with_password(TEST_PASSWORD, "Europe/Zurich")
         .unwrap();
+}
+
+#[tokio::test]
+async fn single_sign_on_stays_while_no_administrator_has_a_password() {
+    let (address, _) = start_mock(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = started_in(dir.path());
+    let cookie = setup_admin(&state).await;
+    let send = |method: &'static str, uri: String, body: Option<Value>| {
+        let (state, cookie) = (state.clone(), cookie.clone());
+        async move {
+            let (status, body, _) =
+                json_request(state, method, &uri, body, Some(cookie.as_str())).await;
+            (status, body)
+        }
+    };
+    let sso = |enabled: bool| {
+        let body = json!({
+            "enabled": enabled,
+            "providerName": "Example IdP",
+            "issuerUrl": "https://idp.example.com",
+            "clientId": "kinworth",
+            "clientSecret": "client-secret",
+            "adminGroups": ["admins"]
+        });
+        send("PUT", "/api/admin/sso".to_string(), Some(body))
+    };
+    let enable = Some(enable_body(&address, "approle"));
+    let (status, body) = send("POST", "/api/admin/openbao/enable".to_string(), enable).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (_, users) = send("GET", "/api/admin/users".to_string(), None).await;
+    let admin = format!(
+        "/api/admin/users/{}",
+        users["users"][0]["id"].as_str().unwrap()
+    );
+    let sso_only = json!({ "authMode": "oidc", "oidcEmail": "person@example.com" });
+
+    // Without SSO, the last password stays.
+    let (status, body) = send("PATCH", admin.clone(), Some(sso_only.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "admin_lockout");
+    let (_, users) = send("GET", "/api/admin/users".to_string(), None).await;
+    assert_eq!(users["users"][0]["authMode"], "local");
+
+    // With SSO it may go, and then SSO stays.
+    let (status, body) = sso(true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send("PATCH", admin.clone(), Some(sso_only)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (status, body) in [
+        sso(false).await,
+        send("DELETE", "/api/admin/sso".to_string(), None).await,
+    ] {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "admin_lockout");
+    }
+
+    let local = json!({ "authMode": "local" });
+    let (status, body) = send("PATCH", admin, Some(local)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send("DELETE", "/api/admin/sso".to_string(), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]

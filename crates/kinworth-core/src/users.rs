@@ -248,6 +248,7 @@ pub fn create_user(conn: &Connection, input: UserCreate) -> Result<User> {
         input.password.as_deref(),
         &oidc_subject,
         &oidc_email,
+        input.is_break_glass,
     )?;
     if find_user_by_username(conn, &username)?.is_some() {
         return Err(Error::DuplicateUsername(username));
@@ -317,6 +318,7 @@ pub fn update_user(conn: &Connection, id: &str, update: UserUpdate) -> Result<Us
         password_hash.as_deref().map(|_| "set"),
         &oidc_subject,
         &oidc_email,
+        is_break_glass,
     )?;
     let now = timestamp();
     conn.execute(
@@ -364,6 +366,30 @@ pub fn delete_user(conn: &Connection, id: &str) -> Result<()> {
     }
     conn.execute("DELETE FROM users WHERE id = ?1", params![id])?;
     Ok(())
+}
+
+/// Forget which accounts at the identity provider the users belong to.
+pub(crate) fn unlink_sso_users(conn: &Connection) -> Result<()> {
+    ensure_users_table(conn)?;
+    conn.execute(
+        "UPDATE users SET oidc_subject = NULL, updated_at = ?1 WHERE oidc_subject IS NOT NULL",
+        params![timestamp()],
+    )?;
+    Ok(())
+}
+
+/// Whether an active administrator can sign in with a password of their own.
+pub fn has_password_admin(conn: &Connection) -> Result<bool> {
+    ensure_users_table(conn)?;
+    conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM users
+             WHERE role = 'admin' AND is_active = 1
+               AND auth_mode IN ('local', 'both') AND password_hash IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(Error::from)
 }
 
 /// Verify a local username and password. Inactive users and SSO-only accounts fail.
@@ -437,7 +463,31 @@ pub fn find_oidc_account(
     Ok(None)
 }
 
-/// Store `oidc_subject` when an email match found a row that had none.
+/// Match a user that an administrator prepared for SSO by username alone.
+///
+/// The username is a weak link, because some providers let people change their
+/// own. So it only counts for an SSO-only user that is not linked yet and has no
+/// email address on file. An administrator is only matched when the provider's
+/// groups make this person one anyway (`role`). Inactive rows are included, so
+/// a deactivated person is turned away and not created again.
+pub fn find_unlinked_sso_user(
+    conn: &Connection,
+    username: &str,
+    role: &str,
+) -> Result<Option<User>> {
+    Ok(
+        find_user_by_username(conn, username.trim())?.filter(|user| {
+            let blank = |value: &Option<String>| value.as_deref().unwrap_or("").trim().is_empty();
+            user.auth_mode == AUTH_MODE_OIDC
+                && !user.is_break_glass
+                && blank(&user.oidc_subject)
+                && blank(&user.oidc_email)
+                && (user.role != ROLE_ADMIN || role == ROLE_ADMIN || !user.is_active)
+        }),
+    )
+}
+
+/// Store `oidc_subject` when a match by email or username found a row that had none.
 pub fn bind_oidc_subject(conn: &Connection, id: &str, subject: &str) -> Result<User> {
     let user = get_user(conn, id)?;
     if user
@@ -761,9 +811,9 @@ fn validate_auth_requirements(
     password: Option<&str>,
     oidc_subject: &Option<String>,
     oidc_email: &Option<String>,
+    is_break_glass: bool,
 ) -> Result<()> {
     let needs_password = auth_mode == AUTH_MODE_LOCAL || auth_mode == AUTH_MODE_BOTH;
-    let needs_oidc = auth_mode == AUTH_MODE_OIDC || auth_mode == AUTH_MODE_BOTH;
     if needs_password && password.map(str::is_empty).unwrap_or(true) {
         return Err(Error::InvalidUser(
             "password is required for local login".to_string(),
@@ -776,9 +826,16 @@ fn validate_auth_requirements(
             }
         }
     }
-    if needs_oidc && oidc_subject.is_none() && oidc_email.is_none() {
+    // An SSO-only user can be linked by username, see `find_unlinked_sso_user`.
+    // One with a password or the emergency account cannot, so its link has to be said.
+    let linked_by_username = auth_mode == AUTH_MODE_OIDC && !is_break_glass;
+    if oidc_auth_mode(auth_mode)
+        && !linked_by_username
+        && oidc_subject.is_none()
+        && oidc_email.is_none()
+    {
         return Err(Error::InvalidUser(
-            "oidc subject or email is required for SSO login".to_string(),
+            "an email address is required to link this account with SSO".to_string(),
         ));
     }
     Ok(())
@@ -1012,6 +1069,61 @@ mod tests {
         let synced = sync_oidc_role(&conn, &oidc_admin.id, ROLE_MEMBER).unwrap();
         assert!(!synced.demotion_skipped);
         assert_eq!(synced.user.role, ROLE_MEMBER);
+    }
+
+    #[test]
+    fn a_username_links_only_a_prepared_sso_user() {
+        let conn = open_in_memory().unwrap();
+        bootstrap_users(&conn, Some("household-secret")).unwrap();
+        let prepare = |username: &str, role: &str, mode: &str, email: Option<&str>| {
+            create_user(
+                &conn,
+                UserCreate {
+                    username: username.to_string(),
+                    display_name: username.to_string(),
+                    role: role.to_string(),
+                    auth_mode: mode.to_string(),
+                    password: (mode != AUTH_MODE_OIDC).then(|| "member-secret-1".to_string()),
+                    oidc_subject: None,
+                    oidc_email: email.map(str::to_string),
+                    is_break_glass: false,
+                },
+            )
+        };
+        let found = |username: &str, role: &str| {
+            find_unlinked_sso_user(&conn, username, role)
+                .unwrap()
+                .map(|user| user.username)
+        };
+        let member = prepare("person.a", ROLE_MEMBER, AUTH_MODE_OIDC, None).unwrap();
+        let admin = prepare("person.b", ROLE_ADMIN, AUTH_MODE_OIDC, None).unwrap();
+        prepare("person.c", ROLE_MEMBER, AUTH_MODE_LOCAL, None).unwrap();
+        let email = Some("person@example.com");
+        prepare("person.d", ROLE_MEMBER, AUTH_MODE_BOTH, email).unwrap();
+        prepare("person.e", ROLE_MEMBER, AUTH_MODE_OIDC, email).unwrap();
+        assert!(prepare("person.f", ROLE_MEMBER, AUTH_MODE_BOTH, None).is_err());
+
+        assert_eq!(found("Person.A", ROLE_MEMBER).as_deref(), Some("person.a"));
+        assert_eq!(found("person.b", ROLE_ADMIN).as_deref(), Some("person.b"));
+        assert_eq!(found("person.b", ROLE_MEMBER), None);
+        let others = ["admin", "person.c", "person.d", "person.e", "nobody"];
+        assert_eq!(
+            others.map(|name| found(name, ROLE_ADMIN)),
+            [const { None }; 5]
+        );
+
+        update_user(
+            &conn,
+            &admin.id,
+            UserUpdate {
+                is_active: Some(false),
+                ..UserUpdate::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found("person.b", ROLE_MEMBER).as_deref(), Some("person.b"));
+        bind_oidc_subject(&conn, &member.id, "subject-a").unwrap();
+        assert_eq!(found("person.a", ROLE_MEMBER), None);
     }
 
     #[test]

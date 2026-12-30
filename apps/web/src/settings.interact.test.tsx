@@ -57,6 +57,10 @@ const settings: AdminSettings = {
   snapshotTime: "22:30",
   snapshotTz: "Europe/Zurich",
   oidcConfigured: true,
+  oidcSource: "environment",
+  oidcCallbackUrl: "https://kinworth.example.com/api/auth/oidc/callback",
+  internalIssuerUrl: null,
+  oidcAllowedEmails: [],
   issuerUrl: "https://idp.example.com",
   clientId: "kinworth",
   oidcAdminGroups: ["kinworth-admins"],
@@ -90,7 +94,101 @@ describe("settings interactions", () => {
       auth.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
     assert.equal(host.querySelector("#new-password"), null);
-    assert.ok(host.querySelector("#new-subject"));
+    assert.equal(host.querySelector("#new-subject"), null);
+
+    // Groups decide here, so the username alone links the account.
+    const save = [...host.querySelectorAll("button")].find((button) => button.textContent === de.settings.save);
+    assert.ok(save);
+    await type(host, "#new-username", "person.a");
+    await type(host, "#new-display", "Person A");
+    assert.equal(save.disabled, false);
+    assert.match(host.textContent ?? "", new RegExp(de.settings.ssoLinkByUsername));
+    await act(async () => {
+      auth.value = "both";
+      auth.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await type(host, "#new-password", "member-secret-1");
+    assert.equal(save.disabled, true);
+    await type(host, "#new-email", "person@example.com");
+    assert.equal(save.disabled, false);
+  });
+
+  it("sets up single sign-on, explains errors, and tests the provider", async () => {
+    const calls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    const answers: Array<() => Response> = [
+      () => jsonResponse({ code: "oidc_access_missing", detail: "raw server text" }, 400),
+      () => jsonResponse({ ok: false, status: "credentials_rejected" }),
+      () =>
+        jsonResponse({
+          ...settings,
+          oidcEnabled: true,
+          oidcSource: "settings",
+          oidcAdminGroups: ["admins", "Print Admins"],
+        }),
+    ];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), method: init?.method ?? "GET", body: JSON.parse(String(init?.body)) });
+      return answers[calls.length - 1]();
+    }) as typeof fetch;
+    try {
+      const { host } = await renderClient(
+        createElement(SettingsPage, {
+          vaultUnlocked: true,
+          initialUsers: users,
+          initialSettings: {
+            ...settings,
+            oidcConfigured: false,
+            oidcSource: null,
+            issuerUrl: null,
+            clientId: null,
+            oidcAdminGroups: [],
+            oidcMemberGroups: [],
+            oidcGroupMapping: false,
+          },
+          initialOpenBao: openbao,
+        }),
+      );
+      await click(host, de.settings.sso);
+      assert.match(host.textContent ?? "", /https:\/\/kinworth\.example\.com\/api\/auth\/oidc\/callback/);
+      await type(host, "#sso-issuer", "https://idp.example.com");
+      await type(host, "#sso-client-id", "kinworth");
+      await type(host, "#sso-client-secret", "client-secret");
+      await click(host, de.settings.save);
+      assert.match(host.textContent ?? "", new RegExp(de.settings.ssoAccessMissing));
+      assert.doesNotMatch(host.textContent ?? "", /raw server text/);
+
+      await type(host, "#sso-admin-groups", "admins, Print Admins,");
+      await type(host, "#sso-member-groups", "family");
+      await click(host, de.settings.openbaoTest);
+      assert.match(host.textContent ?? "", new RegExp(de.settings.ssoTestRejected));
+
+      await click(host, de.settings.save);
+      assert.match(host.textContent ?? "", new RegExp(de.settings.saved));
+      assert.doesNotMatch(host.textContent ?? "", new RegExp(de.settings.ssoAccessMissing));
+      const secret = host.querySelector("#sso-client-secret") as HTMLInputElement;
+      assert.equal(secret.value, "");
+      assert.equal(secret.placeholder, de.settings.openbaoSecretKept);
+      assert.ok([...host.querySelectorAll("button")].some((button) => button.textContent === de.settings.ssoRemove));
+
+      assert.deepEqual(
+        calls.map((call) => `${call.method} ${call.url}`),
+        ["PUT /api/admin/sso", "POST /api/admin/sso/test", "PUT /api/admin/sso"],
+      );
+      assert.deepEqual(calls[2].body, {
+        enabled: true,
+        providerName: "SSO",
+        issuerUrl: "https://idp.example.com",
+        internalIssuerUrl: "",
+        clientId: "kinworth",
+        clientSecret: "client-secret",
+        adminGroups: ["admins", "Print Admins"],
+        memberGroups: ["family"],
+        allowedEmails: [],
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("switches the sidebar to automation and vault sections", async () => {
@@ -131,6 +229,9 @@ describe("settings interactions", () => {
     assert.match(host.textContent ?? "", /kinworth-admins/);
     assert.match(host.textContent ?? "", /kinworth-users/);
     assert.match(host.textContent ?? "", new RegExp(de.settings.accessModeGroups));
+    // The environment wins, so there is nothing to type.
+    assert.match(host.textContent ?? "", /KINWORTH_OIDC_/);
+    assert.equal(host.querySelector("#sso-issuer"), null);
   });
 
   it("toggles AppRole and token fields and runs OpenBao actions", async () => {
@@ -278,6 +379,26 @@ describe("settings interactions", () => {
     }
   });
 });
+
+async function type(host: HTMLElement, selector: string, value: string) {
+  const input = host.querySelector(selector) as HTMLInputElement | null;
+  assert.ok(input, selector);
+  // React ignores a value that was set through its own tracked property.
+  const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setValue?.call(input, value);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+}
+
+async function click(host: HTMLElement, label: string) {
+  const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent === label);
+  assert.ok(button, label);
+  await act(async () => {
+    button.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
