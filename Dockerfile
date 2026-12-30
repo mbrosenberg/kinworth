@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:26-bookworm AS frontend
+FROM node:26-bookworm@sha256:46b1474ea201f33d5e7e48161021d9951de265d886ec0e638ebfb430ac3e84be AS frontend
 WORKDIR /src/apps/web
 COPY apps/web/package.json apps/web/package-lock.json ./
 RUN npm ci
@@ -12,7 +12,7 @@ RUN npm run build \
 # Native musl toolchains on amd64 and arm64 keep the runtime image free of a
 # libc and of package-manager CVEs. SQLCipher and vendored OpenSSL need a C
 # compiler, Perl, make, and CMake.
-FROM rust:bookworm AS backend
+FROM rust:bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS backend
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
