@@ -20,6 +20,9 @@ interface I18nValue {
   t: (key: MessageKey, vars?: Record<string, string>) => string;
 }
 
+/** Looks up a text in the language of the page. */
+export type Translate = I18nValue["t"];
+
 const I18nContext = createContext<I18nValue | null>(null);
 
 export function I18nProvider({ children, initial }: { children?: ReactNode; initial?: Locale }) {

@@ -1,0 +1,105 @@
+import { useEffect, useRef, useState } from "react";
+
+import {
+  fetchReloadBundle,
+  shouldReuseHistoryFetch,
+  type HistoryFetchMark,
+  type ReloadBundle,
+} from "../appReload";
+import type { CashflowView, Dashboard, HistoryStatus, NetWorthSnapshot, WealthHistory } from "../types";
+import type { Notices } from "./useNotice";
+import type { Session } from "./useSession";
+
+export type Book = ReturnType<typeof useBook>;
+
+/** What was last loaded from the ledger. */
+export function useBook() {
+  const [dashboard, setDashboard] = useState<Dashboard | null>(null);
+  const [cashflow, setCashflow] = useState<CashflowView | null>(null);
+  const [history, setHistory] = useState<NetWorthSnapshot[]>([]);
+  const [wealth, setWealth] = useState<WealthHistory>({ points: [], gaps: [] });
+  const [historyStatus, setHistoryStatus] = useState<HistoryStatus | null>(null);
+  const historyMark = useRef<HistoryFetchMark | null>(null);
+
+  function showHistory(mark: HistoryFetchMark, points: NetWorthSnapshot[], daily: WealthHistory) {
+    historyMark.current = mark;
+    setHistory(points);
+    setWealth(daily);
+  }
+
+  function show(bundle: ReloadBundle, person: number | null) {
+    showHistory({ dashboard: bundle.dashboard, person }, bundle.history, bundle.wealth);
+    setDashboard(bundle.dashboard);
+    setCashflow(bundle.cashflow);
+    setHistoryStatus(bundle.historyStatus);
+  }
+
+  return {
+    dashboard,
+    cashflow,
+    history,
+    wealth,
+    historyStatus,
+    historyMark,
+    show,
+    showHistory,
+    showCashflow: setCashflow,
+    close: () => setDashboard(null),
+  };
+}
+
+/** Load the book at page load, after a sign-in, and on retry. */
+export function useBookLoad(session: Session, book: Book, notices: Notices) {
+  useEffect(() => {
+    let cancelled = false;
+    session
+      .connect(() => cancelled)
+      .then(async ({ client, signInNeeded }) => {
+        if (signInNeeded) {
+          return;
+        }
+        const bundle = await fetchReloadBundle(client, null, null);
+        if (!cancelled) {
+          book.show(bundle, null);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          notices.showFailure(err);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session.connection]);
+}
+
+/** Load the history of the chosen person, unless the last reload brought it along. */
+export function usePersonHistory(session: Session, book: Book, notices: Notices, person: number | null) {
+  const { dashboard } = book;
+
+  useEffect(() => {
+    const client = session.clientRef.current;
+    if (!client || dashboard === null) {
+      return;
+    }
+    if (shouldReuseHistoryFetch(book.historyMark.current, dashboard, person)) {
+      return;
+    }
+    let cancelled = false;
+    void Promise.all([client.listHistory(person), client.listWealthHistory(person)])
+      .then(([points, daily]) => {
+        if (!cancelled) {
+          book.showHistory({ dashboard, person }, points, daily);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          notices.showFailure(err);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [person, dashboard]);
+}
