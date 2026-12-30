@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
     forwarded_for TEXT,
     detail TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_audit_log_kind ON audit_log (action, outcome, actor);
 ";
 
 /// Longest page of [`list_audit_log`].
@@ -29,11 +30,12 @@ pub const AUDIT_PAGE_MAX: u32 = 200;
 
 /// Days an entry is kept.
 const MAX_AGE_DAYS: i64 = 365;
-/// Most entries that are kept, so the log cannot fill the disk.
-const MAX_ROWS: u32 = 10_000;
-/// Most of them without a signed-in user. Anyone in the network can cause
-/// these, and a flood of them must not push out what users did.
-const MAX_ANONYMOUS_ROWS: u32 = 2_000;
+/// Most entries with the same action, outcome, and actor. A flood pushes out
+/// only its own kind, never the traces of something else.
+const MAX_ROWS_PER_KIND: u32 = 500;
+/// Most entries that are kept, so the log cannot fill the disk. It is far above
+/// what one person can cause with every kind of event.
+const MAX_ROWS: u32 = 20_000;
 /// Longest target or detail text, in characters.
 const MAX_TEXT_CHARS: usize = 200;
 
@@ -197,8 +199,9 @@ pub fn append_audit_events<'a>(
                 event.detail.as_deref().map(clip),
             ],
         )?;
+        prune_kind(&tx, event)?;
     }
-    prune(&tx, MAX_ROWS, MAX_ANONYMOUS_ROWS)?;
+    prune(&tx, MAX_ROWS)?;
     tx.commit()?;
     Ok(())
 }
@@ -243,15 +246,27 @@ pub fn list_audit_log(conn: &Connection, before: Option<i64>, limit: u32) -> Res
     })
 }
 
-fn prune(conn: &Connection, max_rows: u32, max_anonymous: u32) -> Result<()> {
+/// Drop the oldest entries of the same kind as `event`.
+fn prune_kind(conn: &Connection, event: &AuditEvent) -> Result<()> {
+    conn.execute(
+        "DELETE FROM audit_log
+         WHERE action = ?1 AND outcome = ?2 AND actor IS ?3 AND id <= (
+             SELECT id FROM audit_log
+             WHERE action = ?1 AND outcome = ?2 AND actor IS ?3
+             ORDER BY id DESC LIMIT 1 OFFSET ?4)",
+        params![
+            event.action.as_str(),
+            event.outcome.as_str(),
+            event.actor,
+            MAX_ROWS_PER_KIND
+        ],
+    )?;
+    Ok(())
+}
+
+fn prune(conn: &Connection, max_rows: u32) -> Result<()> {
     let oldest = format_timestamp(Utc::now() - Duration::days(MAX_AGE_DAYS));
     conn.execute("DELETE FROM audit_log WHERE at < ?1", params![oldest])?;
-    conn.execute(
-        "DELETE FROM audit_log WHERE actor_id IS NULL AND id <= (
-             SELECT id FROM audit_log WHERE actor_id IS NULL
-             ORDER BY id DESC LIMIT 1 OFFSET ?1)",
-        params![max_anonymous],
-    )?;
     conn.execute(
         "DELETE FROM audit_log WHERE id <= (
              SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?1)",
@@ -328,15 +343,50 @@ mod tests {
     }
 
     #[test]
-    fn a_flood_without_a_user_does_not_push_out_what_users_did() {
+    fn a_flood_pushes_out_only_its_own_kind() {
         let conn = open_in_memory().unwrap();
-        let mut events = vec![event(Some("user-1"), "kept")];
-        events.extend((1..=6).map(|n| event(None, &n.to_string())));
+        let by = |actor: Option<&str>, action, outcome| AuditEvent {
+            actor: actor.map(str::to_string),
+            ..AuditEvent::new(action, outcome)
+        };
+        let success = |actor, action| by(actor, action, AuditOutcome::Success);
+        let kept = [
+            success(Some("admin"), AuditAction::BackupDownloaded),
+            success(Some("admin"), AuditAction::HistoryImported),
+            success(Some("member"), AuditAction::SignIn),
+            // Changes by the identity provider and an unlock by the server.
+            success(None, AuditAction::UserChanged),
+            success(None, AuditAction::LedgerUnlocked),
+            by(Some("admin"), AuditAction::SignIn, AuditOutcome::Failure),
+        ];
+        append_audit_events(&conn, &kept).unwrap();
+        let floods = [
+            success(Some("member"), AuditAction::HistoryImported),
+            by(Some("unknown"), AuditAction::SignIn, AuditOutcome::Failure),
+            by(None, AuditAction::LedgerUnlocked, AuditOutcome::Failure),
+        ];
+        for flood in &floods {
+            let events = std::iter::repeat_n(flood, MAX_ROWS_PER_KIND as usize + 20);
+            append_audit_events(&conn, events).unwrap();
+        }
+        let rows = |filter: &str| -> u32 {
+            let sql = format!("SELECT count(*) FROM audit_log WHERE {filter}");
+            conn.query_row(&sql, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(rows(&format!("id <= {}", kept.len())), kept.len() as u32);
+        assert_eq!(
+            rows("true"),
+            kept.len() as u32 + floods.len() as u32 * MAX_ROWS_PER_KIND
+        );
+    }
+
+    #[test]
+    fn the_total_is_bounded() {
+        let conn = open_in_memory().unwrap();
+        let events: Vec<_> = (1..=6).map(|n| event(None, &n.to_string())).collect();
         append_audit_events(&conn, &events).unwrap();
-        prune(&conn, 100, 2).unwrap();
-        assert_eq!(details(&conn), ["6", "5", "kept"]);
-        prune(&conn, 1, 2).unwrap();
-        assert_eq!(details(&conn), ["6"]);
+        prune(&conn, 2).unwrap();
+        assert_eq!(details(&conn), ["6", "5"]);
     }
 
     #[test]
