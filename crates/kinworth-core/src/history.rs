@@ -326,6 +326,18 @@ pub fn household_snapshot_exists(conn: &Connection, snapshot_date: NaiveDate) ->
     Ok(found.is_some())
 }
 
+/// True when any household snapshot is older than `date`.
+pub fn household_snapshot_before(conn: &Connection, date: NaiveDate) -> Result<bool> {
+    ensure_snapshot_history_columns(conn)?;
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM net_worth_snapshots
+         WHERE snapshot_date < ?1 AND owner_id IS NULL)",
+        params![date.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(Error::from)
+}
+
 /// Latest household snapshot stamp for the current base currency.
 pub fn last_household_snapshot(conn: &Connection) -> Result<Option<LastSnapshotStamp>> {
     ensure_snapshot_history_columns(conn)?;

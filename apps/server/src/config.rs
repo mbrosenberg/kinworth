@@ -1,11 +1,11 @@
 //! Runtime configuration from environment variables and CLI flags.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use kinworth_core::{MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS};
+use kinworth_core::{BackupSettings, MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS};
 
 const DEFAULT_DB_PATH: &str = "./kinworth.db";
 const DEFAULT_BIND: &str = "0.0.0.0:8080";
@@ -51,6 +51,19 @@ pub struct Cli {
     /// Time zone used for the daily snapshot clock.
     #[arg(long, env = "KINWORTH_SNAPSHOT_TZ", default_value = "Europe/Zurich")]
     pub snapshot_tz: String,
+    /// Folder for the automatic backups. Defaults to `backups` next to the ledger.
+    #[arg(long, env = "KINWORTH_BACKUP_DIR")]
+    pub backup_dir: Option<PathBuf>,
+    /// Daily backup. Defaults to enabled. Set false or 0 to disable. First start only,
+    /// like the next two: later the values from the settings page count.
+    #[arg(long, env = "KINWORTH_BACKUP_ENABLED", default_value = "true")]
+    pub backup_enabled: String,
+    /// Local clock time for the daily backup, `HH:MM`, in the time zone of the snapshot.
+    #[arg(long, env = "KINWORTH_BACKUP_TIME", default_value = "02:15")]
+    pub backup_time: String,
+    /// Number of automatic backups to keep, at most 365.
+    #[arg(long, env = "KINWORTH_BACKUP_KEEP", default_value_t = 14)]
+    pub backup_keep: u32,
     /// Open a plaintext ledger with no login. For offline tests only.
     #[arg(long, env = "KINWORTH_INSECURE_NO_AUTH", default_value = "false")]
     pub insecure_no_auth: String,
@@ -263,6 +276,23 @@ pub struct SnapshotSchedule {
     pub timezone: String,
 }
 
+/// Folder of the automatic backups, and their settings for a ledger without any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupConfig {
+    pub dir: PathBuf,
+    pub defaults: BackupSettings,
+}
+
+impl BackupConfig {
+    /// The defaults, with the folder next to the ledger.
+    pub fn beside(db_path: &Path) -> Self {
+        Self {
+            dir: kinworth_core::db_dir(db_path).join("backups"),
+            defaults: BackupSettings::default(),
+        }
+    }
+}
+
 /// Live settings that the admin console can change without a restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSettings {
@@ -326,6 +356,7 @@ pub struct Config {
     pub setup_code: Option<String>,
     pub refresh_interval: Option<Duration>,
     pub snapshot: SnapshotSchedule,
+    pub backup: BackupConfig,
     pub insecure_no_auth: bool,
     pub oidc: Option<OidcConfig>,
 }
@@ -344,6 +375,19 @@ impl Config {
             enabled: parse_enabled(&cli.snapshot_enabled),
             time: parse_snapshot_time(&cli.snapshot_time)?,
             timezone: parse_snapshot_tz(&cli.snapshot_tz)?,
+        };
+        let backup = BackupConfig {
+            dir: cli
+                .backup_dir
+                .unwrap_or_else(|| BackupConfig::beside(&cli.db_path).dir),
+            defaults: kinworth_core::validate_backup_settings(&BackupSettings {
+                enabled: parse_enabled(&cli.backup_enabled),
+                time: cli.backup_time,
+                keep: cli.backup_keep,
+            })
+            .map_err(|err| {
+                format!("invalid KINWORTH_BACKUP_TIME or KINWORTH_BACKUP_KEEP: {err}")
+            })?,
         };
         let setup_code = cli
             .setup_code
@@ -375,6 +419,7 @@ impl Config {
             setup_code,
             refresh_interval,
             snapshot,
+            backup,
             insecure_no_auth: parse_flag(&cli.insecure_no_auth),
             oidc,
         };
@@ -510,6 +555,35 @@ fn parse_snapshot_tz(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backups_go_next_to_the_ledger_unless_a_folder_is_set() {
+        let config = |args: &[&str]| {
+            Config::from_cli(Cli::parse_from(
+                [&["kinworth-server", "--db-path=/data/kinworth.db"], args].concat(),
+            ))
+        };
+        let backup = config(&[]).unwrap().backup;
+        assert_eq!(backup, BackupConfig::beside(Path::new("/data/kinworth.db")));
+        assert_eq!(backup.dir, Path::new("/data/backups"));
+        assert_eq!(backup.defaults, BackupSettings::default());
+
+        let backup = config(&[
+            "--backup-dir=/mnt/disk",
+            "--backup-enabled=0",
+            "--backup-keep=3",
+        ])
+        .unwrap()
+        .backup;
+        assert_eq!(backup.dir, Path::new("/mnt/disk"));
+        assert!(!backup.defaults.enabled);
+        assert_eq!(backup.defaults.keep, 3);
+
+        for wrong in ["--backup-keep=0", "--backup-time=25:00"] {
+            let err = config(&[wrong]).unwrap_err();
+            assert!(err.contains("KINWORTH_BACKUP_"), "{err}");
+        }
+    }
 
     #[test]
     fn refuses_values_that_the_ledger_would_not_open_with() {

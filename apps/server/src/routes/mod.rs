@@ -31,8 +31,14 @@ use crate::admin::{
 };
 use crate::audit::{list_admin_audit, store_waiting, AuditTrail};
 use crate::auth::{session_token, LoginLimiter, SessionStore};
+use crate::backup_admin::{
+    download_backup, get_admin_backups, put_admin_backups, run_admin_backup,
+};
 use crate::config::{OidcConfig, RuntimeSettings, SnapshotSchedule};
 use crate::error::{ApiError, ApiResult};
+use crate::notify_admin::{
+    get_admin_notifications, put_admin_notifications, test_admin_notifications,
+};
 use crate::oidc::OidcPendingStore;
 use crate::sso::{delete_admin_sso, put_admin_sso, test_admin_sso};
 use crate::vault::{Vault, VaultState};
@@ -91,6 +97,11 @@ pub struct AppState {
     pub openbao: Arc<crate::openbao::OpenBaoRuntime>,
     /// Audit events that wait for the ledger to open.
     pub audit: Arc<AuditTrail>,
+    /// Automatic backups: their folder, live settings, and last result.
+    pub backup: Arc<crate::backup::BackupRuntime>,
+    /// What needs attention, collected by the background jobs.
+    pub problems: Arc<crate::problems::Problems>,
+    pub notifier: Arc<crate::notify::Notifier>,
 }
 
 impl AppState {
@@ -272,6 +283,18 @@ pub fn app(state: AppState) -> Router {
         .route("/admin/sso/test", post(test_admin_sso))
         .route("/admin/audit", get(list_admin_audit))
         .route("/admin/backup", get(download_admin_backup))
+        .route(
+            "/admin/backups",
+            get(get_admin_backups)
+                .put(put_admin_backups)
+                .post(run_admin_backup),
+        )
+        .route("/admin/backups/{name}", get(download_backup))
+        .route(
+            "/admin/notifications",
+            get(get_admin_notifications).put(put_admin_notifications),
+        )
+        .route("/admin/notifications/test", post(test_admin_notifications))
         .route("/admin/openbao", get(get_admin_openbao))
         .route("/admin/openbao/test", post(test_admin_openbao))
         .route("/admin/openbao/enable", post(enable_admin_openbao))
@@ -481,7 +504,7 @@ fn with_ledger_mut<T>(
     body(&mut conn).map_err(ApiError::from)
 }
 
-fn with_ledger_core<T>(
+pub(crate) fn with_ledger_core<T>(
     state: &AppState,
     body: impl FnOnce(&kinworth_core::Connection) -> kinworth_core::Result<T>,
 ) -> kinworth_core::Result<T> {
@@ -512,6 +535,7 @@ pub(crate) fn ensure_runtime_ready(state: &AppState, password: Option<&str>) {
             runtime.apply_stored(&stored);
             runtime.oidc_client = stored_provider(conn);
         }
+        state.backup.load(conn)?;
         if let Some(config) = &state.oidc_env {
             if kinworth_core::link_users_to_issuer(conn, &config.issuer_url)? {
                 tracing::warn!(

@@ -163,10 +163,7 @@ pub fn save_oidc_client(
             link_users_to_issuer(&tx, &client.issuer_url)?;
         }
         None => {
-            tx.execute(
-                "DELETE FROM app_settings WHERE key = ?1",
-                params![KEY_OIDC_CLIENT],
-            )?;
+            remove(&tx, KEY_OIDC_CLIENT)?;
         }
     }
     upsert(&tx, KEY_OIDC_ENABLED, bool_text(enabled))?;
@@ -246,7 +243,7 @@ fn read_app_settings(conn: &Connection, defaults: &AppSettingsDefaults) -> Resul
     validate_app_settings(&stored)
 }
 
-fn seed_if_absent(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(crate) fn seed_if_absent(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, ?2)",
         params![key, value],
@@ -254,7 +251,7 @@ fn seed_if_absent(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn upsert(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(crate) fn upsert(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -263,7 +260,12 @@ fn upsert(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_text(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(crate) fn remove(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
+pub(crate) fn read_text(conn: &Connection, key: &str) -> Result<Option<String>> {
     conn.query_row(
         "SELECT value FROM app_settings WHERE key = ?1",
         params![key],
@@ -273,7 +275,7 @@ fn read_text(conn: &Connection, key: &str) -> Result<Option<String>> {
     .map_err(Error::from)
 }
 
-fn read_bool(conn: &Connection, key: &str) -> Result<Option<bool>> {
+pub(crate) fn read_bool(conn: &Connection, key: &str) -> Result<Option<bool>> {
     Ok(read_text(conn, key)?.map(|value| parse_bool(&value)))
 }
 
@@ -284,7 +286,7 @@ fn parse_bool(raw: &str) -> bool {
     )
 }
 
-fn bool_text(value: bool) -> &'static str {
+pub(crate) fn bool_text(value: bool) -> &'static str {
     if value {
         "true"
     } else {
@@ -292,20 +294,20 @@ fn bool_text(value: bool) -> &'static str {
     }
 }
 
-fn parse_hhmm(raw: &str) -> Result<String> {
+pub(crate) fn parse_hhmm(raw: &str) -> Result<String> {
     let value = raw.trim();
     let (hour, minute) = value
         .split_once(':')
-        .ok_or_else(|| Error::InvalidSettings(format!("snapshot time '{value}' must be HH:MM")))?;
+        .ok_or_else(|| Error::InvalidSettings(format!("time '{value}' must be HH:MM")))?;
     let hour: u32 = hour
         .parse()
-        .map_err(|_| Error::InvalidSettings(format!("snapshot time '{value}' must be HH:MM")))?;
+        .map_err(|_| Error::InvalidSettings(format!("time '{value}' must be HH:MM")))?;
     let minute: u32 = minute
         .parse()
-        .map_err(|_| Error::InvalidSettings(format!("snapshot time '{value}' must be HH:MM")))?;
+        .map_err(|_| Error::InvalidSettings(format!("time '{value}' must be HH:MM")))?;
     if hour > 23 || minute > 59 {
         return Err(Error::InvalidSettings(format!(
-            "snapshot time '{value}' must be HH:MM"
+            "time '{value}' must be HH:MM"
         )));
     }
     Ok(format!("{hour:02}:{minute:02}"))

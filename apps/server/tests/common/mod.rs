@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use kinworth_server::{
-    app, state_from_config, AppState, Config, OidcConfig, SnapshotSchedule, Vault,
+    app, state_from_config, AppState, BackupConfig, Config, OidcConfig, SnapshotSchedule, Vault,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -29,6 +29,7 @@ fn state_for(dir: &Path, insecure_no_auth: bool, oidc: Option<OidcConfig>) -> Ap
             time: "22:30".to_string(),
             timezone: "Europe/Zurich".to_string(),
         },
+        backup: BackupConfig::beside(&dir.join("ledger.db")),
         insecure_no_auth,
         oidc,
     })
@@ -79,6 +80,36 @@ pub async fn setup_and_unlock(state: &AppState) -> (String, String) {
 
 pub async fn setup_admin(state: &AppState) -> String {
     setup_and_unlock(state).await.0
+}
+
+/// Create a member and return its id and session cookie.
+pub async fn member_session(state: &AppState, admin: &str) -> (String, String) {
+    let (status, body, _) = json_request(
+        state.clone(),
+        "POST",
+        "/api/admin/users",
+        Some(json!({
+            "username": "member",
+            "displayName": "Member",
+            "role": "member",
+            "authMode": "local",
+            "password": "member-secret"
+        })),
+        Some(admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let (status, body, cookie) = json_request(
+        state.clone(),
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "username": "member", "password": "member-secret" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (id, cookie_header(&cookie.expect("session cookie")))
 }
 
 /// Send a request. Returns the status, the JSON body, and `Set-Cookie`.

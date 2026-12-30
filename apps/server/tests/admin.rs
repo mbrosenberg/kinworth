@@ -331,36 +331,6 @@ async fn a_downloaded_backup_restores_on_a_new_server() {
     assert_eq!(status, StatusCode::OK, "users come back with the backup");
 }
 
-/// Create a member and return its id and session cookie.
-async fn member_session(state: &AppState, admin: &str) -> (String, String) {
-    let (status, body, _) = json_request(
-        state.clone(),
-        "POST",
-        "/api/admin/users",
-        Some(json!({
-            "username": "member",
-            "displayName": "Member",
-            "role": "member",
-            "authMode": "local",
-            "password": "member-secret"
-        })),
-        Some(admin),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let id = body["id"].as_str().unwrap().to_string();
-    let (status, body, cookie) = json_request(
-        state.clone(),
-        "POST",
-        "/api/auth/login",
-        Some(json!({ "username": "member", "password": "member-secret" })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    (id, cookie_header(&cookie.expect("session cookie")))
-}
-
 async fn portfolio_status(state: &AppState, cookie: &str) -> StatusCode {
     json_request(state.clone(), "GET", "/api/portfolio", None, Some(cookie))
         .await

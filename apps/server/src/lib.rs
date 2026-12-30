@@ -5,18 +5,26 @@
 mod admin;
 mod audit;
 mod auth;
+mod backup;
+mod backup_admin;
 mod config;
 mod error;
 mod healthcheck;
+mod notify;
+mod notify_admin;
 mod oidc;
 pub(crate) mod openbao;
+mod problems;
 mod routes;
 mod scheduler;
 mod sso;
 mod vault;
 
 pub use routes::{refresh_market, refresh_market_with};
-pub use scheduler::{duration_until_next, spawn_daily_snapshot, spawn_refresh};
+pub use scheduler::{
+    duration_until_next, spawn_daily_backup, spawn_daily_snapshot, spawn_notifications,
+    spawn_refresh,
+};
 
 use std::sync::Arc;
 
@@ -24,7 +32,9 @@ use kinworth_core::AuditAction;
 
 pub use audit::AuditTrail;
 pub use auth::{LoginAttempt, LoginLimiter, SessionStore, LOGIN_MAX_FAILURES};
-pub use config::{Cli, Config, LogFormat, OidcConfig, RuntimeSettings, SnapshotSchedule};
+pub use config::{
+    BackupConfig, Cli, Config, LogFormat, OidcConfig, RuntimeSettings, SnapshotSchedule,
+};
 pub use healthcheck::run_healthcheck;
 pub use oidc::OidcPendingStore;
 pub use openbao::{env_configured, kms_mode_active, vault_key_mode, OpenBaoRuntime};
@@ -58,6 +68,9 @@ pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Err
         runtime: Arc::new(std::sync::Mutex::new(RuntimeSettings::from_config(config))),
         openbao: Arc::new(OpenBaoRuntime::new()),
         audit: Arc::default(),
+        backup: Arc::new(backup::BackupRuntime::new(&config.backup)),
+        problems: Arc::default(),
+        notifier: Arc::default(),
     };
     if state.vault.is_unlocked() {
         routes::ensure_runtime_ready(&state, None);

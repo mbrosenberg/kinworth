@@ -18,7 +18,7 @@ use crate::config::RuntimeSettings;
 use crate::error::{ApiError, ApiResult};
 use crate::oidc::callback_redirect_uri;
 use crate::openbao::{
-    self, load_config, remove_config, save_config, store_vault_key, AuthMode, OpenBaoClient,
+    load_config, remove_config, save_config, store_vault_key, AuthMode, OpenBaoClient,
     OpenBaoConfig, OpenBaoError,
 };
 use crate::routes::{no_store, oidc_login_enabled, require_admin, with_ledger, AppState};
@@ -384,12 +384,8 @@ pub(crate) async fn download_admin_backup(
     Ok(response)
 }
 
-/// One archive with everything a restore needs, except for what OpenBao holds.
-///
-/// The key file only holds the wrapped key. The OpenBao settings go in without
-/// their credentials, because these open the ledger.
 fn write_backup(state: &AppState) -> ApiResult<Vec<u8>> {
-    build_backup(state).map_err(|err| {
+    crate::backup::write_archive(&state.vault, Vec::new()).map_err(|err| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "database",
@@ -397,68 +393,6 @@ fn write_backup(state: &AppState) -> ApiResult<Vec<u8>> {
         )
     })
 }
-
-fn build_backup(state: &AppState) -> kinworth_core::Result<Vec<u8>> {
-    let db_path = state.vault.db_path();
-    // Created with mode 0700 next to the ledger and removed on drop, also after an error.
-    let dir = tempfile::Builder::new()
-        .prefix(".kinworth-backup-")
-        .tempdir_in(kinworth_core::db_dir(db_path))?;
-    let copy = dir.path().join("ledger.db");
-    state.vault.backup_to(&copy)?;
-
-    let mut archive = tar::Builder::new(Vec::new());
-    let ledger_name = db_path.file_name().unwrap_or(copy.as_os_str());
-    append_private(&mut archive, ledger_name.as_ref(), &std::fs::read(&copy)?)?;
-    // Without a login there is no key file.
-    if !state.vault.insecure() {
-        append_private(
-            &mut archive,
-            kinworth_core::KEY_FILE_NAME.as_ref(),
-            &std::fs::read(kinworth_core::key_file_path(db_path))?,
-        )?;
-    }
-    let notes = if openbao::kms_mode_active(db_path) {
-        let settings = openbao::config_without_credentials(db_path)
-            .map_err(|err| kinworth_core::Error::Encryption(err.message()))?;
-        append_private(&mut archive, openbao::OPENBAO_FILE_NAME.as_ref(), &settings)?;
-        RESTORE_WITH_OPENBAO
-    } else {
-        RESTORE_WITH_PASSWORD
-    };
-    append_private(&mut archive, "RESTORE.txt".as_ref(), notes.as_bytes())?;
-    Ok(archive.into_inner()?)
-}
-
-/// Add a file that only its owner can read after unpacking.
-fn append_private(
-    archive: &mut tar::Builder<Vec<u8>>,
-    name: &std::path::Path,
-    content: &[u8],
-) -> std::io::Result<()> {
-    let mut header = tar::Header::new_gnu();
-    header.set_size(content.len() as u64);
-    header.set_mode(0o600);
-    archive.append_data(&mut header, name, content)
-}
-
-const RESTORE_WITH_PASSWORD: &str = "\
-To restore this backup, stop the server and put both files into its data
-directory, replacing the ones there. Remove leftover files that end in -wal or
--shm. Then start the server and sign in with the password that was valid when
-the backup was made. The recovery key from that time works as well.
-";
-
-const RESTORE_WITH_OPENBAO: &str = "\
-The key for this ledger is in OpenBao, not in this archive. Back up OpenBao as
-well: without that key nobody can open the ledger.
-
-To restore, stop the server and put the three files into its data directory,
-replacing the ones there. Remove leftover files that end in -wal or -shm. The
-credentials for OpenBao are not in this archive. Add the one that belongs to
-\"auth_mode\" to kinworth.openbao.json before you start the server: \"secret_id\"
-for approle, or \"token\" for token.
-";
 
 fn backup_stamp(state: &AppState) -> String {
     let tz_name = state.runtime_snapshot().timezone;
