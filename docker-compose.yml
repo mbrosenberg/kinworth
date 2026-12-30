@@ -13,6 +13,8 @@ services:
       KINWORTH_SNAPSHOT_ENABLED: "true"
       KINWORTH_SNAPSHOT_TIME: "22:30"
       KINWORTH_SNAPSHOT_TZ: "Europe/Zurich"
+      # One JSON object per log line, for a log collector or a SIEM.
+      # KINWORTH_LOG_FORMAT: "json"
       # Optional OIDC SSO. You can also set it up under Settings > SSO / OIDC.
       # Values here win over the settings.
       # The public issuer must be reachable from the browser. When the

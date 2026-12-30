@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use kinworth_core::{MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS};
 
 const DEFAULT_DB_PATH: &str = "./kinworth.db";
@@ -34,6 +34,9 @@ pub struct Cli {
     /// Ask a running server on this machine for its health, then exit.
     #[arg(long)]
     pub healthcheck: bool,
+    /// Form of the log. `json` writes one JSON object per line, for a log collector.
+    #[arg(long, env = "KINWORTH_LOG_FORMAT", value_enum, default_value = "text")]
+    pub log_format: LogFormat,
     /// Hours between background price and FX refreshes, at most 168. Unset or 0 leaves
     /// only the refresh before the daily snapshot. First start only: later the value
     /// from the settings page counts.
@@ -81,6 +84,13 @@ pub struct Cli {
     /// OIDC scopes. Defaults to `openid profile email groups`.
     #[arg(long, env = "KINWORTH_OIDC_SCOPES")]
     pub oidc_scopes: Option<String>,
+}
+
+/// How the server writes its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogFormat {
+    Text,
+    Json,
 }
 
 /// Optional OpenID Connect settings. SSO stays off unless an issuer URL is set.
@@ -521,6 +531,16 @@ mod tests {
         };
         assert!(sso("Example IdP").is_ok());
         assert!(sso(&long_name).is_err());
+    }
+
+    #[test]
+    fn the_log_is_text_unless_json_is_asked_for() {
+        let format = |args: &[&str]| {
+            Cli::try_parse_from([&["kinworth-server"], args].concat()).map(|cli| cli.log_format)
+        };
+        assert_eq!(format(&[]).unwrap(), LogFormat::Text);
+        assert_eq!(format(&["--log-format=json"]).unwrap(), LogFormat::Json);
+        assert!(format(&["--log-format=xml"]).is_err());
     }
 
     #[test]

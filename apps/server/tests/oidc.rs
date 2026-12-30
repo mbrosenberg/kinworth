@@ -1693,3 +1693,48 @@ async fn a_username_opens_no_prepared_user_when_a_list_decides() {
     let finish = complete_oidc_login(&state).await;
     assert_eq!(finish.location(), "/?oidc_error=unauthorized");
 }
+
+#[tokio::test]
+async fn sso_sign_ins_and_what_they_change_are_in_the_audit_log() {
+    let groups = vec![MEMBER_GROUP.to_string()];
+    let (issuer, idp) =
+        start_mock_idp_with_groups("audit-subject", "audited@example.com", true, groups).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    complete_oidc_login(&state).await;
+    *idp.groups.lock().unwrap() = vec![ADMIN_GROUP.to_string()];
+    let cookie = session_cookie(&complete_oidc_login(&state).await);
+    *idp.groups.lock().unwrap() = Vec::new();
+    let refused = complete_oidc_login(&state).await;
+    assert_eq!(refused.location(), "/?oidc_error=unauthorized");
+    let forged = "/api/auth/oidc/callback?code=x&state=forged";
+    request(state.clone(), "GET", forged, None, None).await;
+
+    let log = request(state, "GET", "/api/admin/audit", None, Some(&cookie)).await;
+    let text = |value: &Value| value.as_str().unwrap_or("-").to_string();
+    let recorded: Vec<String> = log.body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .skip(2)
+        .map(|entry| {
+            ["actor", "action", "outcome", "target", "detail"]
+                .map(|field| text(&entry[field]))
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            "- user_created success example.user method=sso, role=member, auth_mode=oidc",
+            "example.user sign_in success - method=sso",
+            "- user_changed success example.user method=sso, role=member->admin",
+            "example.user sign_in success - method=sso",
+            "example.user sign_in failure - method=sso, reason=unauthorized",
+            "unknown sign_in failure - method=sso, reason=invalid_state",
+        ]
+    );
+    assert!(!log.body.to_string().contains("audited@example.com"));
+}

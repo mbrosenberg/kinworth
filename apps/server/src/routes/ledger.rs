@@ -1,7 +1,7 @@
 //! Accounts, positions, imports, and the other records of the ledger.
 
 use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::Json;
 use kinworth_app::{
     apply_account_cash, create_account_view, create_cash_account_view, create_crypto_view,
@@ -21,11 +21,13 @@ use kinworth_app::{
     LedgerAccountView, ManualItemInputView, ManualItemView, Pillar2EntryInput, Pillar2EntryView,
     PositionDetailView,
 };
+use kinworth_core::AuditAction;
 use serde::Deserialize;
 
+use crate::audit::{Client, Event};
 use crate::error::{ApiError, ApiResult};
 
-use super::{with_ledger, with_ledger_mut, AppState, MAX_CSV_BYTES};
+use super::{current_user, with_ledger, with_ledger_mut, AppState, MAX_CSV_BYTES};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -187,18 +189,32 @@ async fn read_import_multipart(multipart: &mut Multipart) -> ApiResult<ImportPay
 
 pub(super) async fn import_csv(
     State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
     request: Request,
 ) -> ApiResult<Json<ImportReport>> {
+    let user = current_user(&state, &headers)?;
     let payload = read_import_payload(&state, request).await?;
-    with_ledger_mut(&state, |conn| {
+    let report = with_ledger_mut(&state, |conn| {
         import_csv_bytes(
             conn,
             &payload.account_key,
             payload.filename.as_deref(),
             &payload.csv,
         )
-    })
-    .map(Json)
+    })?;
+    Event::new(AuditAction::StatementImported)
+        .via(client)
+        .by(&user)
+        .on_ledger_item(&report.account_key)
+        .detail(format!(
+            "imported={}, duplicates={}, skipped={}",
+            report.inserted,
+            report.duplicates_skipped,
+            report.skipped_rows.len()
+        ))
+        .record(&state);
+    Ok(Json(report))
 }
 
 pub(super) async fn preview_csv(
@@ -242,9 +258,35 @@ pub(super) async fn update_account(
 
 pub(super) async fn delete_account(
     State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<DeleteImpactView>> {
-    with_ledger(&state, |conn| delete_account_view(conn, &id)).map(Json)
+    let user = current_user(&state, &headers)?;
+    let impact = with_ledger(&state, |conn| delete_account_view(conn, &id))?;
+    record_deletion(&state, client, &user, &impact);
+    Ok(Json(impact))
+}
+
+/// Record deleted accounts. An institution without accounts is no event.
+fn record_deletion(
+    state: &AppState,
+    client: Client,
+    user: &kinworth_core::User,
+    impact: &DeleteImpactView,
+) {
+    if impact.account_count == 0 {
+        return;
+    }
+    Event::new(AuditAction::AccountDeleted)
+        .via(client)
+        .by(user)
+        .on_ledger_item(&impact.name)
+        .detail(format!(
+            "with={}, accounts={}, transactions={}",
+            impact.kind, impact.account_count, impact.transaction_count
+        ))
+        .record(state);
 }
 
 pub(super) async fn preview_account_delete(
@@ -354,9 +396,14 @@ pub(super) async fn preview_institution_delete(
 
 pub(super) async fn delete_institution(
     State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<DeleteImpactView>> {
-    with_ledger(&state, |conn| delete_institution_view(conn, id)).map(Json)
+    let user = current_user(&state, &headers)?;
+    let impact = with_ledger(&state, |conn| delete_institution_view(conn, id))?;
+    record_deletion(&state, client, &user, &impact);
+    Ok(Json(impact))
 }
 
 pub(super) async fn rename_cash_account(
@@ -372,9 +419,17 @@ pub(super) async fn rename_cash_account(
 
 pub(super) async fn delete_cash_account(
     State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    with_ledger(&state, |conn| delete_cash_account_view(conn, &id))?;
+    let user = current_user(&state, &headers)?;
+    let impact = with_ledger(&state, |conn| {
+        let impact = preview_account_delete_view(conn, &id)?;
+        delete_cash_account_view(conn, &id)?;
+        Ok(impact)
+    })?;
+    record_deletion(&state, client, &user, &impact);
     Ok(StatusCode::NO_CONTENT)
 }
 

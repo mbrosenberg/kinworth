@@ -1,7 +1,7 @@
 //! Net worth and depot history.
 
 use axum::extract::{FromRequest, Multipart, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::Json;
 use kinworth_app::{
     import_history_csv_view, last_history_stamp_view, list_depot_history_view, list_history_view,
@@ -9,11 +9,13 @@ use kinworth_app::{
     refresh_depot_history_view, CommandError, DepotHistoryRequest, NetWorthSnapshotView,
     SnapshotRequest, WealthHistoryView,
 };
+use kinworth_core::AuditAction;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{Client, Event};
 use crate::error::{ApiError, ApiResult};
 
-use super::{with_ledger, AppState, MAX_CSV_BYTES};
+use super::{current_user, with_ledger, AppState, MAX_CSV_BYTES};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,8 +165,11 @@ pub(super) async fn history_status(
 
 pub(super) async fn import_history(
     State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
     request: Request,
 ) -> ApiResult<Json<kinworth_app::HistoryImportView>> {
+    let user = current_user(&state, &headers)?;
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -210,5 +215,14 @@ pub(super) async fn import_history(
     if csv.trim().is_empty() {
         return Err(CommandError::new("empty_path", "empty csv").into());
     }
-    with_ledger(&state, |conn| import_history_csv_view(conn, &csv)).map(Json)
+    let report = with_ledger(&state, |conn| import_history_csv_view(conn, &csv))?;
+    Event::new(AuditAction::HistoryImported)
+        .via(client)
+        .by(&user)
+        .detail(format!(
+            "imported={}, skipped={}",
+            report.imported, report.skipped
+        ))
+        .record(&state);
+    Ok(Json(report))
 }
