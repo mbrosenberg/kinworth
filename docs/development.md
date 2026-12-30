@@ -63,13 +63,14 @@ For an encrypted ledger, put the household password into `KINWORTH_PASSWORD`. Th
 
 ## Release
 
-A release comes out by itself when a pull request that raises the version is merged:
+Every merge to `main` publishes a release. The workflow does not commit back to `main`.
 
-1. Set the version in `[workspace.package]` of `Cargo.toml` and run `cargo check` to update `Cargo.lock`.
-2. Open a pull request and merge it once the checks pass.
+1. If the version in `[workspace.package]` of `Cargo.toml` is higher than the latest `vX.Y.Z` tag, and that version has no tag yet, that version is used. Raise it when you want a minor or major release, and run `cargo check` to update `Cargo.lock`.
+2. Otherwise the patch number of the latest stable tag is increased by one. After `v0.1.1`, the next ordinary merge becomes `0.1.2`.
+3. The workflow runs all checks again, builds the archive for 64-bit ARM Linux and the images for `amd64` and `arm64`, creates the tag, and publishes the release.
 
-The release workflow then runs all checks again, builds the archive for 64-bit ARM Linux and the images for `amd64` and `arm64`, creates the tag, and publishes the release. A merge that leaves the version alone publishes nothing.
+A commit that already has a `v*` tag is not released again. Pre-release tags such as `v0.1.2-rc.1` do not count as the latest stable version. The release tag, the archive name (`kinworth-<version>-linux-arm64.tar.gz`), the GitHub Release title, and the container tags (`v<version>` and `latest`) all use the version chosen above. The server and the command line still report the version from `Cargo.toml` with `--version`.
 
-The version has to be higher than every earlier release. A version such as `1.2.3-rc.1` becomes a pre-release and leaves the image tag `latest` alone. After the first release, make the container package public in its settings on GitHub, or nobody else can pull the image.
+A version such as `1.2.3-rc.1` becomes a pre-release and leaves the image tag `latest` alone. After the first release, make the container package public in its settings on GitHub, or nobody else can pull the image.
 
 To try the workflow, start it by hand. It then builds everything and publishes nothing.
