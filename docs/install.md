@@ -43,6 +43,21 @@ It checks the download against its checksum, backs up an existing ledger, instal
 
 **Upgrade:** run the same command again. The installer replaces the service file, so keep your own settings in `/etc/kinworth.env`, one `NAME=value` per line. If it holds a secret, protect it with `sudo chmod 600 /etc/kinworth.env`. Restart with `sudo systemctl restart kinworth`.
 
+## Verify a release
+
+Every release is signed by the release workflow of this repository. The signature proves that a file or an image was built there and not changed since. To check it, you need the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
+
+```bash
+gh release download v1.2.3 --repo <owner>/<repository>
+gh attestation verify kinworth-1.2.3-linux-arm64.tar.gz --repo <owner>/<repository>
+
+gh attestation verify oci://ghcr.io/<owner>/<repository>:v1.2.3 --repo <owner>/<repository>
+```
+
+A release also contains the list of all Rust and JavaScript packages behind it, `kinworth-1.2.3.spdx.json` (SPDX). The list is signed for the archive and for the image. To check that, add `--predicate-type https://spdx.dev/Document/v2.3` to the commands above.
+
+The installer checks only the checksum, not the signature. Older releases have no signature.
+
 ## Build it yourself
 
 You need Node.js 26, a C compiler, Perl, `make`, and `rustup`, which installs the pinned Rust version by itself.
