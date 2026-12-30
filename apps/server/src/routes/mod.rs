@@ -357,7 +357,8 @@ fn may_write(user: &kinworth_core::User) -> bool {
 }
 
 /// Requests that change nothing. A viewer is refused everything else, so a new
-/// route that writes needs no check of its own. A `GET` must never write.
+/// route that writes needs no check of its own. A `GET` must never write anything
+/// but its audit event.
 ///
 /// Sign-in and sign-out are public and do not get here. Locking the ledger and
 /// changing the household password affect everyone, so they are refused.

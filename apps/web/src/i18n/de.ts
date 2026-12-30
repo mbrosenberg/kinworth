@@ -333,6 +333,7 @@ export const de = {
     openbaoDisabled: "OpenBao ausgeschaltet",
     backupCreated: "Backup geschrieben",
     backupDownloaded: "Backup heruntergeladen",
+    dataExported: "Daten exportiert",
     statementImported: "Auszug importiert",
     historyImported: "Verlauf importiert",
     accountDeleted: "Konto gelöscht",

@@ -1,14 +1,16 @@
 //! Downloads of the ledger as CSV files, for every signed-in user.
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use kinworth_app::CsvExport;
+use kinworth_core::AuditAction;
 use serde::Deserialize;
 
+use crate::audit::{Client, Event};
 use crate::error::ApiResult;
 
-use super::{no_store, with_ledger, AppState};
+use super::{current_user, no_store, with_ledger, AppState};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,19 +20,37 @@ pub(super) struct TransactionsQuery {
 
 pub(super) async fn export_transactions(
     State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
     Query(query): Query<TransactionsQuery>,
 ) -> ApiResult<Response> {
-    with_ledger(&state, |conn| {
+    let user = current_user(&state, &headers)?;
+    let export = with_ledger(&state, |conn| {
         kinworth_app::export_transactions(conn, &query.account_key)
-    })
-    .map(download)
+    })?;
+    Event::new(AuditAction::DataExported)
+        .via(client)
+        .by(&user)
+        .on_ledger_item(&query.account_key)
+        .detail("file=transactions")
+        .record(&state);
+    Ok(download(export))
 }
 
 pub(super) async fn export_file(
     State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
     Path(file): Path<String>,
 ) -> ApiResult<Response> {
-    with_ledger(&state, |conn| kinworth_app::export_file(conn, &file)).map(download)
+    let user = current_user(&state, &headers)?;
+    let export = with_ledger(&state, |conn| kinworth_app::export_file(conn, &file))?;
+    Event::new(AuditAction::DataExported)
+        .via(client)
+        .by(&user)
+        .detail(format!("file={file}"))
+        .record(&state);
+    Ok(download(export))
 }
 
 /// The file as an attachment that no cache keeps.

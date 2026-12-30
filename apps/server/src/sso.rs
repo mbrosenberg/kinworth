@@ -155,6 +155,7 @@ fn provider_changes(before: &RuntimeSettings, after: &RuntimeSettings) -> Change
     changes.field("client_secret", before.client_secret, after.client_secret);
     changes.field("admin_groups", before.admin_groups, after.admin_groups);
     changes.field("member_groups", before.member_groups, after.member_groups);
+    changes.field("viewer_groups", before.viewer_groups, after.viewer_groups);
     changes.field(
         "allowed_emails",
         before.allowed_emails,

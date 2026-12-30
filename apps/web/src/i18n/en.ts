@@ -335,6 +335,7 @@ export const en: Messages = {
     openbaoDisabled: "OpenBao turned off",
     backupCreated: "Backup written",
     backupDownloaded: "Backup downloaded",
+    dataExported: "Data exported",
     statementImported: "Statement imported",
     historyImported: "History imported",
     accountDeleted: "Account deleted",

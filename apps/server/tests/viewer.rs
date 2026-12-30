@@ -99,12 +99,17 @@ async fn sign_in_as(state: &AppState, admin: &str, role: &str) -> String {
     cookie_header(&cookie.unwrap())
 }
 
-/// Rows written through the connection that every request uses.
+/// Rows written through the connection that every request uses, apart from the
+/// audit log. That only grows in these tests.
 fn writes(state: &AppState) -> i64 {
     let ledger = state.vault.ledger().unwrap();
     let conn = ledger.lock().unwrap();
-    conn.query_row("SELECT total_changes()", [], |row| row.get(0))
-        .unwrap()
+    conn.query_row(
+        "SELECT total_changes() - (SELECT count(*) FROM audit_log)",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
 }
 
 /// Give the ledger one record of each kind.
