@@ -42,7 +42,7 @@ The chart starts on the first day an amount is known and ends with today. It is 
 - **Pillar 2** holds the yearly value until the next year.
 - **Crypto, property, and debt** have no dated values. They come from the daily snapshots, so their past starts with the first snapshot.
 
-Days on which an amount is not known are drawn dashed, and the note under the chart names what is missing. A change over a period compares only complete days.
+Point at the chart, or touch it, to read the values of a day. If an amount is not known on that day, the total is marked as incomplete, and the note under the chart names what is missing. A change over a period compares only complete days.
 
 ## Gains
 

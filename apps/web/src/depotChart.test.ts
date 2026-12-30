@@ -2,10 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
-  chartScale,
   defaultHistorySeries,
   depotPillLabel,
-  formatDepotAxisDate,
   rangePerformance,
 } from "./depotChart";
 import type { DepotAccountOption, DepotHistoryPoint } from "./types";
@@ -21,20 +19,6 @@ function point(date: string, market: string, invested: string): DepotHistoryPoin
 }
 
 describe("depot chart helpers", () => {
-  it("clamps the axis floor at zero when every series value is non-negative", () => {
-    const scale = chartScale([point("2026-01-01", "10", "8"), point("2026-02-01", "12", "8")]);
-    assert.ok(scale.min >= 0);
-    assert.ok(scale.max > 12);
-  });
-
-  it("formats short ranges as day.month and long ranges with a year", () => {
-    const intraYear = [{ date: "2026-03-01" }, { date: "2026-06-01" }];
-    assert.equal(formatDepotAxisDate("2026-03-01", "3M", intraYear), "01.03.");
-    const multiYear = [{ date: "2023-03-21" }, { date: "2026-12-21" }];
-    assert.equal(formatDepotAxisDate("2023-03-21", "MAX", multiYear), "Mär 23");
-    assert.equal(formatDepotAxisDate("2026-12-21", "1Y", intraYear), "21.12.26");
-  });
-
   it("computes MAX return as gain versus invested capital, ignoring later deposits", () => {
     const change = rangePerformance(
       [point("2024-01-01", "1000", "800"), point("2025-06-01", "6000", "5000"), point("2026-12-21", "12000", "10000")],

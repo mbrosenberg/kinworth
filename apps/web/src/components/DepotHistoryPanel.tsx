@@ -1,17 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 
-import {
-  chartScale,
-  depotFiltersMatch,
-  depotPillLabel,
-  formatDepotAxisDate,
-  normalizeDepotRange,
-  rangePerformance,
-} from "../depotChart";
+import { depotFiltersMatch, depotPillLabel, normalizeDepotRange, rangePerformance } from "../depotChart";
 import { useI18n } from "../i18n";
-import { formatAmount, formatDate, formatMoney, formatPercent, formatSigned } from "../i18n/format";
+import { formatDate, formatMoney, formatPercent, formatSigned } from "../i18n/format";
 import type { DepotHistory, DepotHistoryPoint, DepotHistoryQuery } from "../types";
-import { scrubHandlers } from "./chartScrub";
+import { Chart, dateAxis } from "./Chart";
 
 const RANGES = [
   { key: "1M", label: "depot.range1m" },
@@ -50,8 +43,7 @@ export function DepotHistoryPanel({
   onFilters?: (filters: DepotHistoryQuery) => void;
   onRefresh?: () => void;
 }) {
-  const { t, locale } = useI18n();
-  const [hover, setHover] = useState<number | null>(null);
+  const { t } = useI18n();
   const onRefreshRef = useRef(onRefresh);
   const autoRefresh = useRef(false);
   onRefreshRef.current = onRefresh;
@@ -61,10 +53,6 @@ export function DepotHistoryPanel({
   const accountKey = lockedAccountKey ?? filters.accountKey ?? null;
   const matched = depotFiltersMatch(depot, { ...filters, range, category, accountKey });
   const visible = matched ? depot : null;
-
-  useEffect(() => {
-    setHover(null);
-  }, [range, category, accountKey, visible?.asOf, visible?.points.length]);
 
   useEffect(() => {
     if (autoRefresh.current || !visible || visible.coverage.historicalFetched || visible.points.length === 0) {
@@ -78,7 +66,6 @@ export function DepotHistoryPanel({
   }, [visible]);
 
   const points = visible?.points ?? [];
-  const active = hover !== null ? points[hover] ?? null : points.at(-1) ?? null;
   const names = visible?.coverage.fallbackPositions.map((position) => position.name || position.isin).join(", ") ?? "";
   const period = rangePerformance(points, range);
   const performanceHint =
@@ -166,7 +153,7 @@ export function DepotHistoryPanel({
       </div>
       {loading && !visible ? <p className="mt-6 text-sm text-muted">{t("common.loading")}</p> : null}
       {visible && points.length === 0 ? <p className="mt-6 text-sm text-muted">{t("depot.empty")}</p> : null}
-      {visible && points.length > 0 && active ? (
+      {visible && points.length > 0 ? (
         <>
           <div className="mt-4 grid gap-3 sm:grid-cols-3">
             <Kpi label={t("depot.value")} value={visible.summary.marketValueChf} suffix={baseCurrency} />
@@ -181,38 +168,7 @@ export function DepotHistoryPanel({
               dividendsChf={visible.summary.dividendsChf}
             />
           </div>
-          <div className="relative mt-4">
-            <DepotChart
-              points={points}
-              range={range}
-              hover={hover}
-              onHover={setHover}
-              label={t("depot.title")}
-              compact={compact}
-            />
-            <div className="mt-2 rounded-xl border border-line bg-card/95 px-3 py-2 text-sm" data-depot-active-date={active.date}>
-              <p className="font-semibold">{formatDate(locale, active.date)}</p>
-              <p className="mt-1">
-                {t("depot.market")}: {formatMoney(locale, active.marketValueChf)} {baseCurrency}
-              </p>
-              <p>
-                {t("depot.investedLine")}: {formatMoney(locale, active.investedCapitalChf)} {baseCurrency}
-              </p>
-              <p>
-                {t("depot.diff")}: {formatSigned(locale, active.unrealizedPnlChf)} {baseCurrency} ({formatPercent(locale, active.returnPct)})
-              </p>
-            </div>
-          </div>
-          <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-muted">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-0.5 w-4 bg-pine" />
-              {t("depot.market")}
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-0 w-4 border-t border-dashed border-ink" />
-              {t("depot.investedLine")}
-            </span>
-          </div>
+          <DepotChart points={points} baseCurrency={baseCurrency} compact={compact} />
           {visible.coverage.fallbackCount > 0 ? (
             <p role="note" className="mt-3 text-sm text-muted">
               {t("depot.fallback", { names })}
@@ -318,85 +274,46 @@ function isZeroAmount(value: string): boolean {
 
 function DepotChart({
   points,
-  range,
-  hover,
-  onHover,
-  label,
+  baseCurrency,
   compact,
 }: {
   points: DepotHistoryPoint[];
-  range: string;
-  hover: number | null;
-  onHover: (index: number | null) => void;
-  label: string;
+  baseCurrency: string;
   compact: boolean;
 }) {
-  const { locale } = useI18n();
-  const width = 760;
-  const height = compact ? 220 : 280;
-  const padX = 72;
-  const padY = 24;
-  const scale = useMemo(() => chartScale(points), [points]);
-  const xAt = (index: number) => padX + (index / Math.max(points.length - 1, 1)) * (width - padX * 2);
-  const yAt = (value: number) => padY + (1 - (value - scale.min) / scale.span) * (height - padY * 2);
-  const market = points.map((point) => Number(point.marketValueChf));
-  const invested = points.map((point) => Number(point.investedCapitalChf));
-  const marketLine = linePath(market, xAt, yAt);
-  const area = `${marketLine} L${xAt(market.length - 1)} ${yAt(scale.min)} L${xAt(0)} ${yAt(scale.min)} Z`;
-  const hoverPoint = hover !== null ? { x: xAt(hover), y: yAt(market[hover] ?? 0) } : null;
-  const ticks = [0, 0.5, 1];
-  const dateIndexes = dateLabelIndexes(points.length);
-
+  const { t, locale } = useI18n();
   return (
-    <svg
-      viewBox={`0 0 ${width} ${height}`}
-      className={`block w-full ${compact ? "h-44 sm:h-56" : "h-52 sm:h-72"}`}
-      role="img"
-      aria-label={label}
-      data-chart-min={String(scale.min)}
-      {...scrubHandlers(points.length, { viewWidth: width, viewHeight: height, padX }, onHover)}
-    >
-      <defs>
-        <linearGradient id="depot-market-fill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="var(--color-pine)" stopOpacity="0.28" />
-          <stop offset="100%" stopColor="var(--color-pine)" stopOpacity="0.02" />
-        </linearGradient>
-      </defs>
-      {ticks.map((tick) => {
-        const value = scale.min + (1 - tick) * scale.span;
-        const y = padY + tick * (height - padY * 2);
-        return (
-          <g key={tick}>
-            <line x1={padX} x2={width - padX} y1={y} y2={y} stroke="var(--color-line)" strokeWidth="1" />
-            <text x={8} y={y + 4} fill="var(--color-muted)" fontSize="14">
-              {formatAmount(locale, String(Math.round(value)), 0)}
-            </text>
-          </g>
-        );
-      })}
-      <path d={area} fill="url(#depot-market-fill)" />
-      <path d={linePath(invested, xAt, yAt)} fill="none" stroke="var(--color-ink)" strokeWidth="2" strokeDasharray="7 5" strokeLinejoin="round" />
-      <path d={marketLine} fill="none" stroke="var(--color-pine)" strokeWidth="2.6" strokeLinejoin="round" strokeLinecap="round" />
-      {dateIndexes.map((index) => (
-        <text key={points[index].date} x={xAt(index)} y={height - 4} fill="var(--color-muted)" fontSize="13" textAnchor="middle">
-          {formatDepotAxisDate(points[index].date, range, points)}
-        </text>
-      ))}
-      {hoverPoint ? <circle cx={hoverPoint.x} cy={hoverPoint.y} r="5" fill="var(--color-pine)" stroke="var(--color-card)" strokeWidth="2" /> : null}
-    </svg>
+    <Chart
+      label={t("depot.title")}
+      compact={compact}
+      values={points.map((point) => Number(point.marketValueChf))}
+      lines={[
+        {
+          key: "invested",
+          values: points.map((point) => Number(point.investedCapitalChf)),
+          color: "var(--color-ink)",
+          dashed: true,
+        },
+      ]}
+      {...dateAxis(locale, points.map((point) => point.date))}
+      reading={(index) => {
+        const point = points[index];
+        return {
+          title: formatDate(locale, point.date),
+          rows: [
+            { label: t("depot.market"), value: `${formatMoney(locale, point.marketValueChf)} ${baseCurrency}` },
+            { label: t("depot.investedLine"), value: `${formatMoney(locale, point.investedCapitalChf)} ${baseCurrency}` },
+            {
+              label: t("depot.diff"),
+              value: `${formatSigned(locale, point.unrealizedPnlChf)} ${baseCurrency} (${formatPercent(locale, point.returnPct)})`,
+            },
+          ],
+        };
+      }}
+      legend={[
+        { label: t("depot.market"), color: "var(--color-pine)", kind: "line" },
+        { label: t("depot.investedLine"), color: "var(--color-ink)", kind: "dashed" },
+      ]}
+    />
   );
-}
-
-function linePath(values: number[], xAt: (index: number) => number, yAt: (value: number) => number): string {
-  return values.map((value, index) => `${index === 0 ? "M" : "L"}${xAt(index).toFixed(1)} ${yAt(value).toFixed(1)}`).join(" ");
-}
-
-function dateLabelIndexes(length: number): number[] {
-  if (length <= 1) {
-    return [0];
-  }
-  if (length === 2) {
-    return [0, 1];
-  }
-  return [0, Math.floor((length - 1) / 2), length - 1];
 }

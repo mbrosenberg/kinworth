@@ -1,15 +1,8 @@
 import { useMemo, useState } from "react";
 
-import {
-  completenessRuns,
-  filterHistoryRange,
-  linePath,
-  rangeDelta,
-  timePositions,
-  timeTicks,
-} from "../historyChart";
+import { filterHistoryRange, rangeDelta } from "../historyChart";
 import { memberLabel, useI18n, type Locale, type MessageKey } from "../i18n";
-import { formatDate, formatPercent, formatWholeSigned } from "../i18n/format";
+import { formatDate, formatMoney, formatPercent, formatWholeSigned } from "../i18n/format";
 import {
   openHoldings,
   shareOf,
@@ -18,6 +11,7 @@ import {
   type WealthTotals,
 } from "../pillars";
 import type { Dashboard, WealthHistory, WealthPoint } from "../types";
+import { Chart, dateAxis } from "./Chart";
 import { Money } from "./Money";
 import { WealthActionMenu } from "./WealthActionMenu";
 import { WealthGapsNote } from "./WealthGapsNote";
@@ -146,7 +140,7 @@ export function WealthHome({
           </div>
           </div>
         </div>
-        <AreaChart points={visible} emptyLabel={t("history.empty")} />
+        <NetWorthChart points={visible} emptyLabel={t("history.empty")} />
         <WealthGapsNote points={visible} gaps={wealth.gaps} />
         <AllocationBar buckets={buckets} total={totals.totalWealth} />
         <ul className="mt-2 divide-y divide-line/70">
@@ -315,8 +309,8 @@ function AllocationBar({
   );
 }
 
-function AreaChart({ points, emptyLabel }: { points: WealthPoint[]; emptyLabel: string }) {
-  const { t } = useI18n();
+function NetWorthChart({ points, emptyLabel }: { points: WealthPoint[]; emptyLabel: string }) {
+  const { t, locale } = useI18n();
   if (points.length < 2) {
     return (
       <div className="mt-6 flex h-40 items-center justify-center rounded-2xl bg-sand/40 px-4 text-center text-sm text-muted">
@@ -324,76 +318,25 @@ function AreaChart({ points, emptyLabel }: { points: WealthPoint[]; emptyLabel: 
       </div>
     );
   }
-  const width = 760;
-  const height = 220;
-  const values = points.map((point) => Number(point.totalNetWorth));
-  const rawMin = Math.min(...values);
-  const rawMax = Math.max(...values);
-  const pad = (rawMax - rawMin) * 0.12 || 1;
-  const min = rawMin - pad;
-  const max = rawMax + pad;
-  const span = max - min || 1;
-  const positions = timePositions(points);
-  const xAt = (index: number) => positions[index] * width;
-  const yAt = (value: number) => 16 + (1 - (value - min) / span) * (height - 36);
-  const area = `${linePath(values, xAt, yAt)} L${width} ${height} L0 ${height} Z`;
-  const last = values.at(-1) ?? 0;
-  const withYear = points[0].snapshotDate.slice(0, 4) !== points[points.length - 1].snapshotDate.slice(0, 4);
-  const labels = timeTicks(points, 4).map((tick) => monthTick(t, tick.date, withYear));
   return (
-    <div className="mt-4">
-      <div className="relative">
-        <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-44 w-full sm:h-56" role="img">
-          <path d={area} fill="var(--color-pine-fill)" opacity="0.22" />
-          {completenessRuns(points).map((run) => (
-            <path
-              key={run.from}
-              d={linePath(values, xAt, yAt, run.from, run.to)}
-              fill="none"
-              stroke="var(--color-pine-fill)"
-              strokeWidth="2.5"
-              vectorEffect="non-scaling-stroke"
-              strokeDasharray={run.complete ? undefined : "6 6"}
-            />
-          ))}
-        </svg>
-        {/* Outside the drawing, because the drawing stretches and would flatten the dot. */}
-        <span
-          aria-hidden="true"
-          className="absolute right-0 size-2.5 -translate-y-1/2 translate-x-1/2 rounded-full bg-pine-fill"
-          style={{ top: `${(yAt(last) / height) * 100}%` }}
-        />
-      </div>
-      <div className="mt-1 flex justify-between text-xs text-muted">
-        {labels.map((label, index) => (
-          <span key={index}>{label === labels[index - 1] ? "" : label}</span>
-        ))}
-      </div>
-    </div>
+    <Chart
+      label={t("timeline.title")}
+      values={points.map((point) => Number(point.totalNetWorth))}
+      {...dateAxis(locale, points.map((point) => point.snapshotDate))}
+      reading={(index) => {
+        const point = points[index];
+        return {
+          title: formatDate(locale, point.snapshotDate),
+          rows: [
+            {
+              label: t(point.complete === false ? "timeline.tooltipKnown" : "summary.totalWealth"),
+              value: `${formatMoney(locale, point.totalNetWorth)} ${t("common.chf")}`,
+            },
+          ],
+        };
+      }}
+    />
   );
-}
-
-const MONTH_SHORT: MessageKey[] = [
-  "projection.monthShort1",
-  "projection.monthShort2",
-  "projection.monthShort3",
-  "projection.monthShort4",
-  "projection.monthShort5",
-  "projection.monthShort6",
-  "projection.monthShort7",
-  "projection.monthShort8",
-  "projection.monthShort9",
-  "projection.monthShort10",
-  "projection.monthShort11",
-  "projection.monthShort12",
-];
-
-function monthTick(t: (key: MessageKey) => string, iso: string, withYear: boolean): string {
-  const key = MONTH_SHORT[Number(iso.slice(5, 7)) - 1];
-  if (!key) {
-    return "";
-  }
-  return withYear ? `${t(key)} ${iso.slice(0, 4)}` : t(key);
 }
 
 function BucketIcon({ id }: { id: WealthBucketId }) {

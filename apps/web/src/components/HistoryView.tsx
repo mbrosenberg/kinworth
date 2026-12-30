@@ -2,30 +2,23 @@ import { useMemo, useState } from "react";
 
 import { subtractDecimal } from "../decimal";
 import {
-  chartCeiling,
-  chartFloor,
-  completenessRuns,
   filterHistoryRange,
   hasOtherLayer,
-  linePath,
   monthlyCheckins,
   pillarBreakdown,
-  pillarStackTop,
+  pillarLayers,
   rangeDelta,
-  timePositions,
-  timeTicks,
   withoutPillar2,
   withoutPillar2And3a,
   type HistoryMode,
   type HistoryRange,
 } from "../historyChart";
 import { useI18n, type Locale } from "../i18n";
-import { formatAmount, formatDate, formatMoney, formatPercent, formatSigned } from "../i18n/format";
+import { formatDate, formatMoney, formatPercent, formatSigned } from "../i18n/format";
 import { shareOf, type WealthTotals } from "../pillars";
 import { dateInTimezone, timezoneAbbreviation } from "../timezone";
-import { formatDepotAxisDate } from "../depotChart";
 import type { DepotHistory, DepotHistoryQuery, HistoryStatus, NetWorthSnapshot, WealthHistory, WealthPoint } from "../types";
-import { scrubHandlers } from "./chartScrub";
+import { Chart, dateAxis, type ChartBand, type ChartLegendItem, type ChartLine } from "./Chart";
 import { DepotHistoryPanel } from "./DepotHistoryPanel";
 import { Money } from "./Money";
 import { OverlaySheet } from "./OverlaySheet";
@@ -41,8 +34,8 @@ const RANGES: { key: HistoryRange; label: "history.range1m" | "history.range3m" 
 ];
 
 const FREE_COLOR = "var(--color-pine)";
-const PILLAR3A_COLOR = "var(--color-anl)";
-const PILLAR2_COLOR = "var(--color-geb)";
+const PILLAR3A_COLOR = "var(--color-geb)";
+const PILLAR2_COLOR = "var(--color-anl)";
 /** Net property and other assets above the three pillars. */
 const OTHER_COLOR = "var(--color-prop)";
 /** Net debt, drawn over the top of the pillar stack down to the total. */
@@ -95,11 +88,9 @@ export function HistoryView({
   const [series, setSeries] = useState<"wealth" | "depots">(initialSeries);
   const [range, setRange] = useState<HistoryRange>(initialRange);
   const [mode, setMode] = useState<HistoryMode>(initialMode);
-  const [hover, setHover] = useState<number | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const visible = useMemo(() => filterHistoryRange(wealth.points, range), [wealth, range]);
   const change = rangeDelta(visible);
-  const active = hover !== null ? visible[hover] ?? null : null;
   const checkins = monthlyCheckins(points).slice().reverse();
 
   return (
@@ -202,23 +193,10 @@ export function HistoryView({
             </button>
           </div>
         ) : (
-          <div className="relative mt-4">
-            <WealthChart points={visible} mode={mode} range={range} hover={hover} onHover={setHover} label={t("timeline.title")} />
-            <ChartTooltip point={active ?? visible[visible.length - 1]} pinned={active !== null} baseCurrency={baseCurrency} />
-          </div>
+          <WealthChart points={visible} mode={mode} baseCurrency={baseCurrency} />
         )}
         <WealthGapsNote points={visible} gaps={wealth.gaps} />
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line/80 pt-4">
-          <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
-            <LegendSwatch color={FREE_COLOR} label={t("timeline.tooltipFree")} />
-            <LegendSwatch color={PILLAR3A_COLOR} label={t("timeline.tooltip3a")} />
-            <LegendSwatch color={PILLAR2_COLOR} label={t("timeline.tooltip2")} />
-            {hasOtherLayer(visible) ? <LegendSwatch color={OTHER_COLOR} label={t("timeline.tooltipOther")} /> : null}
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full border-2 border-pine bg-card" />
-              {t("timeline.legendMonthly")}
-            </span>
-          </div>
           <StatusBadge status={status} />
           <div className="flex flex-wrap gap-2">
             <button
@@ -441,15 +419,6 @@ function Kpi({
   );
 }
 
-function LegendSwatch({ color, label }: { color: string; label: string }) {
-  return (
-    <span className="inline-flex items-center gap-1.5">
-      <span className="h-2.5 w-2.5 rounded-sm" style={{ background: color }} />
-      {label}
-    </span>
-  );
-}
-
 function StatusBadge({ status }: { status: HistoryStatus | null }) {
   const { t, locale } = useI18n();
   if (!status) {
@@ -475,290 +444,94 @@ function StatusBadge({ status }: { status: HistoryStatus | null }) {
 function MonthlyBadge() {
   const { t } = useI18n();
   return (
-    <p className="mt-1 inline-flex rounded-full bg-gold-soft px-2 py-0.5 text-xs font-semibold text-gold">{t("timeline.monthlyUpdate")}</p>
+    <span className="rounded-full bg-gold-soft px-2 py-0.5 text-xs font-semibold text-gold">{t("timeline.monthlyUpdate")}</span>
   );
 }
 
-function MonthlyMarker({ x, y }: { x: number; y: number }) {
-  return <circle cx={x} cy={y} r="4.5" fill="var(--color-card)" stroke={FREE_COLOR} strokeWidth="2" />;
-}
-
-function MonthlyCheckinMark({
-  point,
-  x,
-  y,
-}: {
-  point: WealthPoint;
-  x: number;
-  y: number;
-}) {
-  if (!point.isMonthlyCheckin) {
-    return null;
-  }
-  return <MonthlyMarker x={x} y={y} />;
-}
-
-/**
- * Values of one snapshot.
- *
- * On a wide screen it floats over the chart while a point is selected. On a
- * phone it sits below the chart and always shows a point, the latest one
- * until another is selected: floating there would cover the chart under the
- * finger, and appearing on first touch would shift the page.
- */
-function ChartTooltip({
-  point,
-  pinned,
-  baseCurrency,
-}: {
-  point: WealthPoint;
-  pinned: boolean;
-  baseCurrency: string;
-}) {
+function WealthChart({ points, mode, baseCurrency }: { points: WealthPoint[]; mode: HistoryMode; baseCurrency: string }) {
   const { t, locale } = useI18n();
-  const parts = pillarBreakdown(point);
-  return (
-    <div
-      className={`mt-2 rounded-xl border border-line bg-card/95 px-3 py-2 text-sm shadow-sm sm:pointer-events-none sm:absolute sm:right-3 sm:top-3 sm:mt-0 ${
-        pinned ? "" : "sm:hidden"
-      }`}
-    >
-      <p className="font-semibold">{formatDate(locale, point.snapshotDate)}</p>
-      {point.isMonthlyCheckin ? <MonthlyBadge /> : null}
-      <p className="mt-1">
-        {t(point.complete === false ? "timeline.tooltipKnown" : "timeline.tooltipTotal")}: {formatMoney(locale, point.totalNetWorth)} {baseCurrency}
-      </p>
-      <p>
-        {t("timeline.tooltipFree")}: {formatMoney(locale, parts.free)} {baseCurrency}
-      </p>
-      <p>
-        {t("timeline.tooltip3a")}: {formatMoney(locale, parts.pillar3a)} {baseCurrency}
-      </p>
-      <p>
-        {t("timeline.tooltip2")}: {formatMoney(locale, parts.pillar2)} {baseCurrency}
-      </p>
-      {parts.other !== "0" ? (
-        <p>
-          {t("timeline.tooltipOther")}: {formatSigned(locale, parts.other)} {baseCurrency}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-function WealthChart({
-  points,
-  mode,
-  range,
-  hover,
-  onHover,
-  label,
-}: {
-  points: WealthPoint[];
-  mode: HistoryMode;
-  range: HistoryRange;
-  hover: number | null;
-  onHover: (index: number | null) => void;
-  label: string;
-}) {
-  const width = 760;
-  const height = 280;
-  const padX = 78;
-  const padY = 24;
-  const { locale } = useI18n();
-  const series = mode === "pillars" ? stackedSeries(points) : lineSeries(points);
-  const max = chartCeiling(points, mode);
-  const min = chartFloor(points, mode);
-  const span = max - min || 1;
-  const positions = useMemo(() => timePositions(points), [points]);
-  const xAt = (index: number) => padX + positions[index] * (width - padX * 2);
-  const yAt = (value: number) => padY + (1 - (value - min) / span) * (height - padY * 2);
   const totals = points.map((point) => Number(point.totalNetWorth));
-  const hoverPoint = hover !== null ? { x: xAt(hover), y: yAt(totals[hover] ?? 0) } : null;
-  const ticks = [0, 0.25, 0.5, 0.75, 1];
-  const runs = completenessRuns(points);
-  const stackTops = points.map(pillarStackTop);
+  const marks = points.flatMap((point, index) => (point.isMonthlyCheckin ? [index] : []));
+  const legend: ChartLegendItem[] = [{ label: t("summary.totalWealth"), color: "var(--color-pine)", kind: "line" }];
   const showOther = mode === "pillars" && hasOtherLayer(points);
+  const bands: ChartBand[] = [];
+  const lines: ChartLine[] = [];
+  if (mode === "pillars") {
+    const layers = pillarLayers(points);
+    bands.push(
+      { key: "free", ...layers.free, color: FREE_COLOR },
+      { key: "pillar3a", ...layers.pillar3a, color: PILLAR3A_COLOR },
+      { key: "pillar2", ...layers.pillar2, color: PILLAR2_COLOR },
+    );
+    legend.push(
+      { label: t("timeline.tooltipFree"), color: FREE_COLOR, kind: "area" },
+      { label: t("timeline.tooltip3a"), color: PILLAR3A_COLOR, kind: "area" },
+      { label: t("timeline.tooltip2"), color: PILLAR2_COLOR, kind: "area" },
+    );
+    if (showOther) {
+      const tops = layers.pillar2.upper;
+      bands.push(
+        { key: "other", lower: tops, upper: tops.map((top, index) => Math.max(top, totals[index])), color: OTHER_COLOR },
+        { key: "debt", lower: tops.map((top, index) => Math.min(top, totals[index])), upper: tops, color: DEBT_COLOR },
+      );
+      legend.push({ label: t("timeline.tooltipOther"), color: OTHER_COLOR, kind: "area" });
+    }
+  } else {
+    lines.push(
+      { key: "without2", values: points.map((point) => Number(withoutPillar2(point))), color: PILLAR3A_COLOR },
+      { key: "without23a", values: points.map((point) => Number(withoutPillar2And3a(point))), color: PILLAR2_COLOR },
+    );
+    legend.push(
+      { label: t("summary.withoutPillar2"), color: PILLAR3A_COLOR, kind: "line" },
+      { label: t("summary.withoutPillar23a"), color: PILLAR2_COLOR, kind: "line" },
+    );
+  }
+  if (marks.length > 0) {
+    legend.push({ label: t("timeline.legendMonthly"), color: "var(--color-pine)", kind: "mark" });
+  }
+  const amount = (value: string) => `${formatMoney(locale, value)} ${baseCurrency}`;
 
   return (
-    <svg
-      viewBox={`0 0 ${width} ${height}`}
-      className="block h-56 w-full sm:h-72"
-      role="img"
-      aria-label={label}
-      {...scrubHandlers(points.length, { viewWidth: width, viewHeight: height, padX }, onHover, positions)}
-    >
-      {ticks.map((tick) => {
-        const value = min + (1 - tick) * span;
-        const y = padY + tick * (height - padY * 2);
-        return (
-          <g key={tick}>
-            <line x1={padX} x2={width - padX} y1={y} y2={y} stroke="var(--color-line)" strokeWidth="1" />
-            <text x={8} y={y + 4} fill="var(--color-muted)" fontSize="16">
-              {formatAmount(locale, String(Math.round(value)), 0)}
-            </text>
-          </g>
-        );
-      })}
-      {mode === "pillars"
-        ? stackedPaths(points, series, xAt, yAt).map((path) => (
-            <path key={path.color} d={path.d} fill={path.color} opacity="0.88" />
-          ))
-        : series.flatMap((item) => {
-            return runs.map((run) => (
-              <path
-                key={`${item.color}-${run.from}`}
-                d={linePath(item.values, xAt, yAt, run.from, run.to)}
-                fill="none"
-                stroke={item.color}
-                strokeWidth="2.4"
-                strokeDasharray={run.complete ? undefined : "5 6"}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-              />
-            ));
-          })}
-      {showOther ? (
-        <>
-          <path
-            d={bandPath(
-              stackTops,
-              stackTops.map((top, index) => Math.max(top, totals[index])),
-              xAt,
-              yAt,
-            )}
-            fill={OTHER_COLOR}
-            opacity="0.88"
-          />
-          <path
-            d={bandPath(
-              stackTops.map((top, index) => Math.min(top, totals[index])),
-              stackTops,
-              xAt,
-              yAt,
-            )}
-            fill={DEBT_COLOR}
-            opacity="0.4"
-          />
-          <path
-            d={linePath(totals, xAt, yAt)}
-            fill="none"
-            stroke="var(--color-ink)"
-            strokeWidth="1.6"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-          />
-        </>
-      ) : null}
-      {mode === "pillars"
-        ? runs
-            .filter((run) => !run.complete)
-            .map((run) => (
-              <g key={run.from}>
-                <rect
-                  x={xAt(run.from)}
-                  y={padY}
-                  width={xAt(run.to) - xAt(run.from)}
-                  height={height - padY * 2}
-                  fill="var(--color-card)"
-                  opacity="0.55"
-                />
-                <path
-                  d={linePath(totals, xAt, yAt, run.from, run.to)}
-                  fill="none"
-                  stroke="var(--color-muted)"
-                  strokeWidth="1.8"
-                  strokeDasharray="5 6"
-                />
-              </g>
-            ))
-        : null}
-      {points.map((point, index) => (
-        <MonthlyCheckinMark key={`mark-${point.snapshotDate}`} point={point} x={xAt(index)} y={yAt(totals[index])} />
-      ))}
-      {timeTicks(points, 5).map((tick) => (
-        <text
-          key={tick.date}
-          x={padX + tick.position * (width - padX * 2)}
-          y={height - 6}
-          textAnchor="middle"
-          fill="var(--color-muted)"
-          fontSize="16"
-        >
-          {formatDepotAxisDate(
-            tick.date,
-            range === "all" ? "MAX" : range === "1y" ? "1Y" : range.toUpperCase(),
-            [{ date: points[0].snapshotDate }, { date: points[points.length - 1].snapshotDate }],
-          )}
-        </text>
-      ))}
-      {hoverPoint ? (
-        <>
-          <line x1={hoverPoint.x} x2={hoverPoint.x} y1={padY} y2={height - padY} stroke="var(--color-gold)" strokeDasharray="3 4" />
-          <circle cx={hoverPoint.x} cy={hoverPoint.y} r="4.5" fill={FREE_COLOR} />
-        </>
-      ) : null}
-    </svg>
+    <Chart
+      label={t("timeline.title")}
+      values={totals}
+      lines={lines}
+      bands={bands}
+      marks={marks}
+      {...dateAxis(locale, points.map((point) => point.snapshotDate))}
+      legend={legend}
+      reading={(index) => {
+        const point = points[index];
+        const parts = pillarBreakdown(point);
+        const rows = [
+          {
+            label: t(point.complete === false ? "timeline.tooltipKnown" : "timeline.tooltipTotal"),
+            value: amount(point.totalNetWorth),
+          },
+        ];
+        if (mode === "pillars") {
+          rows.push(
+            { label: t("timeline.tooltipFree"), value: amount(parts.free) },
+            { label: t("timeline.tooltip3a"), value: amount(parts.pillar3a) },
+            { label: t("timeline.tooltip2"), value: amount(parts.pillar2) },
+          );
+          if (showOther) {
+            rows.push({ label: t("timeline.tooltipOther"), value: `${formatSigned(locale, parts.other)} ${baseCurrency}` });
+          }
+        } else {
+          rows.push(
+            { label: t("summary.withoutPillar2"), value: amount(withoutPillar2(point)) },
+            { label: t("summary.withoutPillar23a"), value: amount(withoutPillar2And3a(point)) },
+          );
+        }
+        return {
+          title: formatDate(locale, point.snapshotDate),
+          badge: point.isMonthlyCheckin ? <MonthlyBadge /> : null,
+          rows,
+        };
+      }}
+    />
   );
-}
-
-/** The three pillar layers. The `other` layer is drawn on top of them, see `bandPath`. */
-function stackedSeries(points: WealthPoint[]) {
-  const parts = points.map(pillarBreakdown);
-  return [
-    { color: FREE_COLOR, values: parts.map((part) => Number(part.free)) },
-    { color: PILLAR3A_COLOR, values: parts.map((part) => Number(part.pillar3a)) },
-    { color: PILLAR2_COLOR, values: parts.map((part) => Number(part.pillar2)) },
-  ];
-}
-
-/** Closed outline of the area between two curves over the same points. */
-function bandPath(
-  lower: number[],
-  upper: number[],
-  xAt: (index: number) => number,
-  yAt: (value: number) => number,
-): string {
-  const up = linePath(upper, xAt, yAt);
-  const down = lower
-    .map((_, index) => {
-      const reverseIndex = lower.length - 1 - index;
-      return `L${xAt(reverseIndex)} ${yAt(lower[reverseIndex])}`;
-    })
-    .join(" ");
-  return `${up} ${down} Z`;
-}
-
-function lineSeries(points: WealthPoint[]) {
-  return [
-    { color: FREE_COLOR, values: points.map((point) => Number(point.totalNetWorth)) },
-    { color: PILLAR3A_COLOR, values: points.map((point) => Number(withoutPillar2(point))) },
-    { color: PILLAR2_COLOR, values: points.map((point) => Number(withoutPillar2And3a(point))) },
-  ];
-}
-
-function stackedPaths(
-  points: WealthPoint[],
-  series: { color: string; values: number[] }[],
-  xAt: (index: number) => number,
-  yAt: (value: number) => number,
-) {
-  const cumulative = points.map(() => 0);
-  return series.map((item) => {
-    const top = item.values.map((value, index) => {
-      cumulative[index] += value;
-      return cumulative[index];
-    });
-    const bottom = top.map((value, index) => value - item.values[index]);
-    const up = top.map((value, index) => `${index === 0 ? "M" : "L"}${xAt(index)} ${yAt(value)}`).join(" ");
-    const down = bottom
-      .map((_, index) => {
-        const reverseIndex = bottom.length - 1 - index;
-        return `L${xAt(reverseIndex)} ${yAt(bottom[reverseIndex])}`;
-      })
-      .join(" ");
-    return { color: item.color, d: `${up} ${down} Z` };
-  });
 }
 
 function ImportHistoryModal({

@@ -66,7 +66,7 @@ test.describe("dashboard smoke", () => {
     const { ensureLoggedIn } = await import("../auth");
     await ensureLoggedIn(page);
     await expect(page.getByText("Kinworth")).toBeVisible();
-    await expect(page.getByText("NETTOVERMÖGEN")).toBeVisible();
+    await expect(page.getByText("NETTOVERMÖGEN", { exact: true })).toBeVisible();
 
     const views = page.getByRole("group", { name: "Ansicht", exact: true });
     await expect(views.getByRole("button")).toHaveCount(5);
@@ -90,7 +90,7 @@ test.describe("dashboard smoke", () => {
     await page.getByRole("button", { name: /Sample Equity ETF/ }).click();
     await expect(page.getByText("IE00SYNTH001")).toBeVisible();
     await page.getByRole("button", { name: "← Vermögen" }).click();
-    await expect(page.getByText("NETTOVERMÖGEN")).toBeVisible();
+    await expect(page.getByText("NETTOVERMÖGEN", { exact: true })).toBeVisible();
 
     await page.getByRole("button", { name: /Verlauf & Monats-Update/ }).click();
     const depotSeries = page.getByRole("button", { name: "Depot-Verlauf" });

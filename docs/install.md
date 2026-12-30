@@ -109,7 +109,7 @@ kinworth.example.com {
 | “Too many failed attempts” | Five wrong passwords block further attempts for up to 15 minutes. |
 | The ledger is locked after a restart | This is by design, see [After a restart](#after-a-restart). |
 | A position has no price | Open the position and set a ticker or a price by hand. See [Prices](prices.md). |
-| Part of the chart is dashed | An amount is not known for those days. The note under the chart names it. |
+| The chart says **Total (incomplete)** for a day | An amount is not known for that day. The note under the chart names it. |
 | The server does not start | Read the log. Settings are checked at the start, and the message names the wrong one. |
 | The sign-in says “The local ledger could not be updated.”, and the log says “unsupported database schema version” | An older server does not open a newer ledger. See [Go back to an earlier version](backup.md#go-back-to-an-earlier-version). |
 | You need more detail in the log | Set `RUST_LOG=debug` and restart. |

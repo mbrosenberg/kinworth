@@ -1,3 +1,4 @@
+import { daysBetween } from "../chart";
 import { translate, type Locale, type MessageKey } from "./catalog";
 
 /** Round a canonical decimal string to a fixed number of fraction digits. */
@@ -110,4 +111,32 @@ export function formatDate(locale: Locale, isoDate: string): string {
     dateStyle: "medium",
     timeZone: "UTC",
   }).format(date);
+}
+
+const MONTHS: MessageKey[] = [
+  "projection.monthShort1",
+  "projection.monthShort2",
+  "projection.monthShort3",
+  "projection.monthShort4",
+  "projection.monthShort5",
+  "projection.monthShort6",
+  "projection.monthShort7",
+  "projection.monthShort8",
+  "projection.monthShort9",
+  "projection.monthShort10",
+  "projection.monthShort11",
+  "projection.monthShort12",
+];
+
+/** From this length on, the axis below a chart names months instead of days. */
+const MONTH_AXIS_DAYS = 120;
+
+/** Date below a chart that runs `from` one day `to` another. */
+export function formatAxisDate(locale: Locale, isoDate: string, from: string, to: string): string {
+  const [year, month, day] = isoDate.split("-");
+  const name = translate(locale, MONTHS[Number(month) - 1]);
+  if (daysBetween(from, to) >= MONTH_AXIS_DAYS) {
+    return `${name} ${year.slice(-2)}`;
+  }
+  return locale === "de" ? `${day}.${month}.` : `${Number(day)} ${name}`;
 }

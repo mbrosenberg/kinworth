@@ -4,7 +4,7 @@ import type { WealthGap, WealthPoint } from "../types";
 
 const SHOWN_GAPS = 4;
 
-/** Explains the dashed part of a wealth chart and names the amounts it lacks. */
+/** Says from when a wealth chart is complete and names the amounts it lacks before. */
 export function WealthGapsNote({ points, gaps }: { points: WealthPoint[]; gaps: WealthGap[] }) {
   const { t, locale } = useI18n();
   const from = points[0]?.snapshotDate;
@@ -23,7 +23,7 @@ export function WealthGapsNote({ points, gaps }: { points: WealthPoint[]; gaps: 
   }
   return (
     <p className="mt-3 text-xs text-muted">
-      {t("wealthGaps.dashed")} {t("wealthGaps.missing", { list: names.join(", ") })}{" "}
+      {t("wealthGaps.incomplete")} {t("wealthGaps.missing", { list: names.join(", ") })}{" "}
       {missing.some((gap) => gap.kind === "account") ? t("wealthGaps.fix") : null}
     </p>
   );
