@@ -5,10 +5,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::Utc;
-use kinworth_core::{NotificationKind, NotificationSettings};
+use kinworth_core::{AuditAction, NotificationKind, NotificationSettings};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::{admin_json, map_user_error};
+use crate::audit::{Changes, Client, Event};
 use crate::backup_admin::blocking;
 use crate::error::{ApiError, ApiResult};
 use crate::notify::{send, SendError, TEST_MESSAGE};
@@ -55,10 +56,12 @@ pub(crate) async fn get_admin_notifications(
 /// Store the receiver. An empty address removes it together with its token.
 pub(crate) async fn put_admin_notifications(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<ReceiverBody>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
+    let before = stored_receiver(&state)?;
     let receiver = if body.address.trim().is_empty() && !body.enabled {
         None
     } else {
@@ -68,7 +71,25 @@ pub(crate) async fn put_admin_notifications(
         kinworth_core::save_notification_settings(conn, receiver.as_ref()).map_err(map_user_error)
     })?;
     state.notifier.reset();
+    let changes = receiver_changes(&before, &receiver.unwrap_or_default());
+    if !changes.is_empty() {
+        Event::new(AuditAction::SettingsChanged)
+            .via(client)
+            .by(&actor)
+            .detail(changes.into_detail())
+            .record(&state);
+    }
     Ok(admin_json(receiver_view(&state)?))
+}
+
+/// The address can hold a secret, for example the name of an ntfy topic.
+fn receiver_changes(before: &NotificationSettings, after: &NotificationSettings) -> Changes {
+    let mut changes = Changes::default();
+    changes.value("notifications_enabled", before.enabled, after.enabled);
+    changes.field("notifications_kind", before.kind, after.kind);
+    changes.field("notifications_address", &before.address, &after.address);
+    changes.field("notifications_token", &before.token, &after.token);
+    changes
 }
 
 /// Send a test message to the receiver in the form, without storing it.

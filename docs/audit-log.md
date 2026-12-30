@@ -16,13 +16,14 @@ Kinworth records who signs in, who changes users or settings, and who downloads 
 | `recovery_key_used` | The recovery key set a new household password. It also signs the administrator in. |
 | `user_created`, `user_changed`, `user_deleted` | Users, also when SSO created or changed them |
 | `sso_provider_saved`, `sso_provider_removed` | The identity provider in the settings |
-| `settings_changed` | Automation, and the switch and the name of SSO |
+| `settings_changed` | Automation, automatic backups, notifications, and the switch and the name of SSO |
 | `openbao_enabled`, `openbao_disabled` | Change of the key management |
+| `backup_created` | A backup was written to the backup folder. Every night the server does this without a user. |
 | `backup_downloaded` | An administrator downloaded a backup |
 | `statement_imported`, `history_imported` | Import of a file |
 | `account_deleted` | An account was deleted, alone or with its institution |
 
-Every entry has the time in UTC, the user, and the result. It also has the address of the connection, unless the server or the identity provider caused it. Some have a target, such as the changed user, and a short detail. `outcome` is `success` or `failure`. Failures are recorded for sign-ins, the setup code, the recovery key, a change of the household password, and OpenBao. Other changes are only recorded when they worked.
+Every entry has the time in UTC, the user, and the result. It also has the address of the connection, unless the server or the identity provider caused it. Some have a target, such as the changed user, and a short detail. `outcome` is `success` or `failure`. Failures are recorded for sign-ins, the setup code, the recovery key, a change of the household password, OpenBao, and backups. Other changes are only recorded when they worked.
 
 - **Changed fields** are named. The role, the sign-in method, and simple settings also show the old and the new value. Secrets and email addresses are never shown.
 - **Ordinary entries** in the ledger, such as a balance or an expense, are not recorded.

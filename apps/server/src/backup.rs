@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, Utc};
-use kinworth_core::{BackupResult, BackupSettings, Error, Result};
+use kinworth_core::{AuditAction, BackupResult, BackupSettings, Error, Result};
 
+use crate::audit::Event;
 use crate::config::BackupConfig;
 use crate::openbao;
 use crate::problems::Problem;
@@ -114,7 +115,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Write one backup into the folder, then delete the ones that are too old.
 ///
 /// The outcome is kept for the settings page, also when nobody waits for it.
-pub(crate) fn run_backup(state: &AppState) -> Result<BackupFile> {
+/// `asked_by` adds the user to the audit event, and changes nothing for a run
+/// that the server starts by itself.
+pub(crate) fn run_backup(
+    state: &AppState,
+    asked_by: impl FnOnce(Event) -> Event,
+) -> Result<BackupFile> {
     let _writing = lock(&state.backup.writing);
     let dir = state.backup.dir();
     let outcome = write_to_folder(&state.vault, dir, Utc::now());
@@ -140,6 +146,11 @@ pub(crate) fn run_backup(state: &AppState) -> Result<BackupFile> {
         tracing::warn!("could not store the result of the backup: {err}");
     }
     note_backup_health(state);
+    let event = match &outcome {
+        Ok(file) => Event::new(AuditAction::BackupCreated).on(&file.name),
+        Err(_) => Event::failed(AuditAction::BackupCreated),
+    };
+    asked_by(event).record(state);
     outcome
 }
 
@@ -150,7 +161,7 @@ pub(crate) fn catch_up(state: &AppState) {
         || newest_is_older_than(state.backup.dir(), Duration::hours(26), Utc::now())
     {
         // The failure is logged and kept by the run itself.
-        let _ = run_backup(state);
+        let _ = run_backup(state, |event| event);
     } else {
         note_backup_health(state);
     }

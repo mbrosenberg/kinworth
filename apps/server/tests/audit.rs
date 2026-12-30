@@ -307,6 +307,41 @@ async fn admin_changes_name_the_fields_but_no_secrets() {
 }
 
 #[tokio::test]
+async fn backups_and_their_settings_are_recorded() {
+    server_log();
+    let (_dir, state) = setup_state();
+    let cookie = setup_admin(&state).await;
+    let settings = json!({ "enabled": true, "time": "03:30", "keep": 5 });
+    change(&state, "PUT", "/api/admin/backups", settings, &cookie).await;
+    let written = change(&state, "POST", "/api/admin/backups", json!({}), &cookie).await;
+    let name = written["backups"][0]["name"].as_str().unwrap();
+    let uri = format!("/api/admin/backups/{name}");
+    change(&state, "GET", &uri, json!({}), &cookie).await;
+    let receiver = json!({
+        "enabled": true,
+        "kind": "ntfy",
+        "address": "https://ntfy.example.com/secret-topic",
+        "token": "receiver-token"
+    });
+    change(&state, "PUT", "/api/admin/notifications", receiver, &cookie).await;
+    assert_eq!(
+        summary(&state, &cookie).await.split_off(1),
+        [
+            "admin settings_changed success - backup_time=02:15->03:30, backup_keep=14->5"
+                .to_string(),
+            format!("admin backup_created success {name} -"),
+            format!("admin backup_downloaded success {name} -"),
+            "admin settings_changed success - notifications_enabled=false->true, \
+             notifications_address, notifications_token"
+                .to_string(),
+        ]
+    );
+    let log = logged_text();
+    assert!(!log.contains("secret-topic"));
+    assert!(!log.contains("receiver-token"));
+}
+
+#[tokio::test]
 async fn ledger_names_are_stored_but_not_written_to_the_server_log() {
     server_log();
     let (_dir, state) = setup_state();

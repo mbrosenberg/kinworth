@@ -327,6 +327,7 @@ export const de = {
     settingsChanged: "Einstellungen geändert",
     openbaoEnabled: "OpenBao eingeschaltet",
     openbaoDisabled: "OpenBao ausgeschaltet",
+    backupCreated: "Backup geschrieben",
     backupDownloaded: "Backup heruntergeladen",
     statementImported: "Auszug importiert",
     historyImported: "Verlauf importiert",

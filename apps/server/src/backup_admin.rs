@@ -6,12 +6,13 @@ use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::SecondsFormat;
-use kinworth_core::{BackupResult, BackupSettings};
+use kinworth_core::{AuditAction, BackupResult, BackupSettings};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::admin::{admin_json, map_user_error};
+use crate::audit::{Changes, Client, Event};
 use crate::backup::{is_overdue, list_backups, parse_name, run_backup};
 use crate::error::{ApiError, ApiResult};
 use crate::routes::{no_store, require_admin, with_ledger, AppState};
@@ -58,10 +59,11 @@ pub(crate) async fn get_admin_backups(
 
 pub(crate) async fn put_admin_backups(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<BackupSettingsBody>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let settings = kinworth_core::validate_backup_settings(&BackupSettings {
         enabled: body.enabled,
         time: body.time,
@@ -69,26 +71,43 @@ pub(crate) async fn put_admin_backups(
     })
     .map_err(map_user_error)?;
     let view = blocking(move || {
-        with_ledger(&state, |conn| {
+        let changes = with_ledger(&state, |conn| {
             kinworth_core::save_backup_settings(conn, &settings).map_err(map_user_error)?;
+            let changes = settings_changes(&state.backup.settings(), &settings);
             // Still under the ledger lock, so two saves cannot swap their order here.
             state.backup.apply(settings);
-            Ok(())
+            Ok(changes)
         })?;
+        if !changes.is_empty() {
+            Event::new(AuditAction::SettingsChanged)
+                .via(client)
+                .by(&actor)
+                .detail(changes.into_detail())
+                .record(&state);
+        }
         Ok(backups_view(&state))
     })
     .await?;
     Ok(admin_json(view))
 }
 
+fn settings_changes(before: &BackupSettings, after: &BackupSettings) -> Changes {
+    let mut changes = Changes::default();
+    changes.value("backup_enabled", before.enabled, after.enabled);
+    changes.value("backup_time", &before.time, &after.time);
+    changes.value("backup_keep", before.keep, after.keep);
+    changes
+}
+
 /// Write a backup now. The answer says under `lastResult` whether it worked.
 pub(crate) async fn run_admin_backup(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let view = blocking(move || {
-        let outcome = run_backup(&state);
+        let outcome = run_backup(&state, |event| event.via(client).by(&actor));
         if outcome.is_err() && !state.vault.is_unlocked() {
             return Err(ApiError::locked("locked"));
         }
@@ -101,10 +120,11 @@ pub(crate) async fn run_admin_backup(
 /// Send one backup from the folder. Only names that the server gives are looked up.
 pub(crate) async fn download_backup(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let missing = || {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -125,6 +145,11 @@ pub(crate) async fn download_backup(
     if served.status() != StatusCode::OK {
         return Err(missing());
     }
+    Event::new(AuditAction::BackupDownloaded)
+        .via(client)
+        .by(&actor)
+        .on(&name)
+        .record(&state);
     let mut response = served.map(Body::new);
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""));
     if let Ok(value) = disposition {

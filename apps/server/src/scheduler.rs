@@ -234,7 +234,7 @@ pub fn spawn_daily_backup(state: AppState) {
                 Step::Run => {
                     run_blocking("daily backup", move || {
                         // The failure is logged and kept by the run itself.
-                        let _ = backup::run_backup(&state);
+                        let _ = backup::run_backup(&state, |event| event);
                         Ok(())
                     })
                     .await;
