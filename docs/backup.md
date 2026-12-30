@@ -52,13 +52,15 @@ sudo sh -c 'chown kinworth: /var/lib/kinworth/kinworth.*'
 sudo systemctl start kinworth
 ```
 
-With Docker:
+With Docker the image has no shell. Use a helper container that mounts the same volume:
 
 ```bash
 docker compose stop
-docker compose run --rm --user root --entrypoint sh \
-  --volume "$PWD/<backup folder>:/backup:ro" kinworth \
-  -c 'rm -f /data/kinworth.db-wal /data/kinworth.db-shm && cp /backup/kinworth.* /data/ && chown kinworth: /data/kinworth.*'
+docker run --rm --user root \
+  --volumes-from "$(docker compose ps -aq kinworth)" \
+  --volume "$PWD/<backup folder>:/backup:ro" \
+  debian:bookworm-slim \
+  sh -c 'rm -f /data/kinworth.db-wal /data/kinworth.db-shm && cp /backup/kinworth.* /data/ && chown 999:999 /data/kinworth.*'
 docker compose start
 ```
 
