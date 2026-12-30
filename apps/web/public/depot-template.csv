@@ -1,0 +1,6 @@
+date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,security name
+2024-01-15,Buy,CHF,100.00,10,1000.00,0.75,5.00,XX0000000001,1005.75,CHF,Example Switzerland ETF
+2024-02-01,Buy,USD,50.00,20,1000.00,1.50,5.00,XX0000000002,885.70,CHF,Example World ETF
+2024-06-28,Dividend,USD,8.00,,8.00,,,XX0000000002,7.20,CHF,Example World ETF
+2024-09-16,Sell,CHF,110.00,4,440.00,0.35,5.00,XX0000000001,-434.65,CHF,Example Switzerland ETF
+2024-12-31,Intr,CHF,1.20,,1.20,,,,1.20,CHF,Cash

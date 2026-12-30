@@ -1,0 +1,10 @@
+date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,security name
+02.01.2024,Buy,CHF,10.00,2,20.00,0.10,0.05,IE00SYNTH001,20.15,CHF,"Sample Equity ETF, Class A"
+2024-01-03,Buy,CHF,5.50,0.00018338,0.00100859,,,IE00SYNTH001,0.00090,CHF,"Sample Equity ETF, Class A"
+2024-01-04,Sell,CHF,11,1,11,,,IE00SYNTH001,-10.90,CHF,Sample Equity ETF
+03.02.2024,Dividend,USD,1.25,,1.25,,,IE00SYNTH001,1.10,CHF,Sample Equity ETF
+4.5.2024,Fx,EUR,0.95,100,95,,,,95.00,EUR,US Dollar
+2024-05-04,Fx,CHF,0.90,50,45,,,,45,CHF,US Dollar
+15.03.2024,Intr,CHF,0.02,,0.02,,,,0.02,CHF,Swiss franc
+2024-03-15,Intr,CHF,0.02,,0.02,,,,0.02,CHF,Swiss franc
+2024-06-01,Buy,CHF,8,1.50,12,,,IE00SYNTH002,12,CHF,Sample Bond Fund

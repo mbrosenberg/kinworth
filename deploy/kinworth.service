@@ -1,0 +1,28 @@
+[Unit]
+Description=Kinworth home-network server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kinworth
+Group=kinworth
+WorkingDirectory=/var/lib/kinworth
+Environment=KINWORTH_DB_PATH=/var/lib/kinworth/kinworth.db
+Environment=KINWORTH_BIND=0.0.0.0:8080
+Environment=KINWORTH_STATIC_DIR=/opt/kinworth/static
+# An upgrade replaces this file. Put your own settings, one NAME=value per line,
+# into the file below. They win over the values above.
+EnvironmentFile=-/etc/kinworth.env
+ExecStart=/usr/local/bin/kinworth-server
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/kinworth
+
+[Install]
+WantedBy=multi-user.target

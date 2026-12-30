@@ -1,0 +1,9 @@
+Kinworth
+Copyright 2026 The Kinworth contributors
+
+The server binary contains SQLCipher (BSD-3-Clause, Copyright ZETETIC LLC),
+SQLite (public domain), and OpenSSL (Apache-2.0). The dashboard bundles the
+Fraunces and Source Sans 3 fonts (SIL Open Font License 1.1).
+
+THIRD-PARTY-LICENSES.txt in a release tarball, and /usr/share/doc/kinworth
+in the container image, list every dependency with its license text.

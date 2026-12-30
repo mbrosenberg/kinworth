@@ -1,0 +1,17 @@
+[package]
+name = "kinworth-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Command-line harness for the Kinworth ledger and pricing cache"
+license.workspace = true
+
+[[bin]]
+name = "kinworth"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+kinworth-core = { path = "../kinworth-core" }
+rust_decimal = "1.36"

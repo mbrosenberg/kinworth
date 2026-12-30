@@ -1,0 +1,798 @@
+//! OpenBao / Vault HTTP API v1 client and on-disk auto-unlock configuration.
+//!
+//! The SQLCipher data-encryption key can be stored in KV v2 so the server can
+//! unlock on boot. OpenBao is then the only key manager: while it is sealed or
+//! unreachable, the ledger stays locked, and no password opens it. Tokens,
+//! AppRole secret IDs, and vault keys are never logged or returned.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use kinworth_core::{db_dir, restrict_db_permissions, restrict_permissions};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+/// File name of the OpenBao coordinates next to the ledger and key file.
+pub const OPENBAO_FILE_NAME: &str = "kinworth.openbao.json";
+/// Default KV v2 mount.
+pub const DEFAULT_MOUNT: &str = "secret";
+/// Default KV v2 secret path that holds the vault key.
+pub const DEFAULT_SECRET_PATH: &str = "kinworth/vault-key";
+/// HTTP timeout for every OpenBao request.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+const ENV_ADDR: &str = "KINWORTH_OPENBAO_ADDR";
+const ENV_ROLE_ID: &str = "KINWORTH_OPENBAO_ROLE_ID";
+const ENV_SECRET_ID: &str = "KINWORTH_OPENBAO_SECRET_ID";
+const ENV_TOKEN: &str = "KINWORTH_OPENBAO_TOKEN";
+const ENV_MOUNT: &str = "KINWORTH_OPENBAO_MOUNT";
+const ENV_SECRET_PATH: &str = "KINWORTH_OPENBAO_SECRET_PATH";
+
+/// Authentication method used against OpenBao.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Approle,
+    Token,
+}
+
+impl AuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approle => "approle",
+            Self::Token => "token",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, OpenBaoError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "approle" => Ok(Self::Approle),
+            "token" => Ok(Self::Token),
+            _ => Err(OpenBaoError::InvalidConfig(
+                "auth_mode must be approle or token".to_string(),
+            )),
+        }
+    }
+}
+
+/// Server-side OpenBao settings. Secret fields stay in this struct only.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OpenBaoConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default = "default_mount")]
+    pub mount: String,
+    #[serde(default = "default_secret_path")]
+    pub secret_path: String,
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: AuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl Default for OpenBaoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: String::new(),
+            mount: default_mount(),
+            secret_path: default_secret_path(),
+            auth_mode: AuthMode::Approle,
+            role_id: None,
+            secret_id: None,
+            token: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for OpenBaoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenBaoConfig")
+            .field("enabled", &self.enabled)
+            .field("address", &self.address)
+            .field("mount", &self.mount)
+            .field("secret_path", &self.secret_path)
+            .field("auth_mode", &self.auth_mode)
+            .field("role_id", &self.role_id.as_ref().map(|_| "set"))
+            .field("secret_id", &self.secret_id.as_ref().map(|_| "redacted"))
+            .field("token", &self.token.as_ref().map(|_| "redacted"))
+            .finish()
+    }
+}
+
+impl OpenBaoConfig {
+    /// True when a secret is stored for the active auth mode.
+    pub fn has_secret(&self) -> bool {
+        match self.auth_mode {
+            AuthMode::Approle => nonempty(self.secret_id.as_deref()).is_some(),
+            AuthMode::Token => nonempty(self.token.as_deref()).is_some(),
+        }
+    }
+
+    /// True when auto-unlock can be attempted.
+    pub fn is_ready(&self) -> bool {
+        self.enabled
+            && !self.address.trim().is_empty()
+            && match self.auth_mode {
+                AuthMode::Approle => {
+                    nonempty(self.role_id.as_deref()).is_some()
+                        && nonempty(self.secret_id.as_deref()).is_some()
+                }
+                AuthMode::Token => nonempty(self.token.as_deref()).is_some(),
+            }
+    }
+}
+
+fn default_mount() -> String {
+    DEFAULT_MOUNT.to_string()
+}
+
+fn default_secret_path() -> String {
+    DEFAULT_SECRET_PATH.to_string()
+}
+
+fn default_auth_mode() -> AuthMode {
+    AuthMode::Approle
+}
+
+/// Process flags for OpenBao auto-unlock.
+pub struct OpenBaoRuntime {
+    auto_unlocked: AtomicBool,
+    write_lock: Mutex<()>,
+}
+
+impl Default for OpenBaoRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenBaoRuntime {
+    pub fn new() -> Self {
+        Self {
+            auto_unlocked: AtomicBool::new(false),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn auto_unlocked_on_boot(&self) -> bool {
+        self.auto_unlocked.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_auto_unlocked(&self) {
+        self.auto_unlocked.store(true, Ordering::SeqCst);
+    }
+
+    pub fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Health snapshot from `GET /v1/sys/health`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthStatus {
+    pub initialized: bool,
+    pub sealed: bool,
+    pub standby: bool,
+    pub status_code: u16,
+}
+
+/// Classified OpenBao failure. Display never includes tokens or keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenBaoError {
+    InvalidConfig(String),
+    Unreachable,
+    Sealed,
+    NotInitialized,
+    AuthFailed,
+    NotFound,
+    Unexpected(String),
+}
+
+impl OpenBaoError {
+    /// Stable outcome label for redacted logs.
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            Self::Sealed => "openbao_sealed",
+            Self::AuthFailed => "openbao_auth_failed",
+            Self::InvalidConfig(_)
+            | Self::Unreachable
+            | Self::NotInitialized
+            | Self::NotFound
+            | Self::Unexpected(_) => "openbao_unavailable",
+        }
+    }
+
+    /// Safe operator-facing message with no secret material.
+    pub fn message(&self) -> String {
+        match self {
+            Self::InvalidConfig(detail) => detail.clone(),
+            Self::Unreachable => "OpenBao is unreachable".to_string(),
+            Self::Sealed => "OpenBao is sealed".to_string(),
+            Self::NotInitialized => "OpenBao is not initialized".to_string(),
+            Self::AuthFailed => "OpenBao authentication failed".to_string(),
+            Self::NotFound => "OpenBao secret was not found".to_string(),
+            Self::Unexpected(detail) => detail.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for OpenBaoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+/// Minimal OpenBao HTTP client.
+#[derive(Clone)]
+pub struct OpenBaoClient {
+    address: String,
+    mount: String,
+    secret_path: String,
+    auth_mode: AuthMode,
+    role_id: Option<String>,
+    secret_id: Option<String>,
+    token: Option<String>,
+}
+
+impl std::fmt::Debug for OpenBaoClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenBaoClient")
+            .field("address", &self.address)
+            .field("mount", &self.mount)
+            .field("secret_path", &self.secret_path)
+            .field("auth_mode", &self.auth_mode)
+            .field("role_id", &self.role_id.as_ref().map(|_| "set"))
+            .field("secret_id", &self.secret_id.as_ref().map(|_| "redacted"))
+            .field("token", &self.token.as_ref().map(|_| "redacted"))
+            .finish()
+    }
+}
+
+impl OpenBaoClient {
+    /// Build a client from validated configuration.
+    pub fn from_config(config: &OpenBaoConfig) -> Result<Self, OpenBaoError> {
+        let address = validate_address(&config.address)?;
+        let mount = validate_path_segment(&config.mount, "mount")?;
+        let secret_path = validate_secret_path(&config.secret_path)?;
+        Ok(Self {
+            address,
+            mount,
+            secret_path,
+            auth_mode: config.auth_mode,
+            role_id: nonempty(config.role_id.as_deref()).map(str::to_string),
+            secret_id: nonempty(config.secret_id.as_deref()).map(str::to_string),
+            token: nonempty(config.token.as_deref()).map(str::to_string),
+        })
+    }
+
+    /// Probe `GET /v1/sys/health` and map OpenBao status codes.
+    pub fn health(&self) -> Result<HealthStatus, OpenBaoError> {
+        let url = format!("{}/v1/sys/health", self.address);
+        let (status, body) = send(agent().get(&url).call())?;
+        parse_health(status, &body)
+    }
+
+    /// Authenticate and confirm the resulting client token works.
+    pub fn authenticate(&self) -> Result<Zeroizing<String>, OpenBaoError> {
+        let token = self.client_token()?;
+        self.lookup_self(&token)?;
+        Ok(token)
+    }
+
+    /// Read the encoded vault key from KV v2.
+    pub fn read_vault_key(&self) -> Result<Zeroizing<String>, OpenBaoError> {
+        let token = self.client_token()?;
+        let url = format!(
+            "{}/v1/{}/data/{}",
+            self.address, self.mount, self.secret_path
+        );
+        let (status, body) = send(
+            agent()
+                .get(&url)
+                .header("X-Vault-Token", token.as_str())
+                .call(),
+        )?;
+        if status == 404 {
+            return Err(OpenBaoError::NotFound);
+        }
+        if status == 403 {
+            return Err(OpenBaoError::AuthFailed);
+        }
+        if !(200..300).contains(&status) {
+            return Err(OpenBaoError::Unexpected(format!(
+                "OpenBao KV read failed with HTTP {status}"
+            )));
+        }
+        let parsed: Value = serde_json::from_str(&body).map_err(|_| {
+            OpenBaoError::Unexpected("OpenBao KV read returned invalid JSON".to_string())
+        })?;
+        let encoded = parsed
+            .pointer("/data/data/vault_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                OpenBaoError::Unexpected("OpenBao secret is missing vault_key".to_string())
+            })?;
+        Ok(Zeroizing::new(encoded.to_string()))
+    }
+
+    /// Write the encoded vault key to KV v2.
+    pub fn write_vault_key(&self, encoded_dek: &str) -> Result<(), OpenBaoError> {
+        let token = self.client_token()?;
+        let url = format!(
+            "{}/v1/{}/data/{}",
+            self.address, self.mount, self.secret_path
+        );
+        let payload = json!({
+            "data": {
+                "vault_key": encoded_dek,
+                "version": 1
+            }
+        });
+        let (status, _) = send(
+            agent()
+                .post(&url)
+                .header("X-Vault-Token", token.as_str())
+                .header("Content-Type", "application/json")
+                .send(payload.to_string()),
+        )?;
+        if status == 403 {
+            return Err(OpenBaoError::AuthFailed);
+        }
+        if !(200..300).contains(&status) {
+            return Err(OpenBaoError::Unexpected(format!(
+                "OpenBao KV write failed with HTTP {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Permanently delete every version of the vault-key secret.
+    pub fn delete_vault_key(&self) -> Result<(), OpenBaoError> {
+        let token = self.client_token()?;
+        let url = format!(
+            "{}/v1/{}/metadata/{}",
+            self.address, self.mount, self.secret_path
+        );
+        let (status, _) = send(
+            agent()
+                .delete(&url)
+                .header("X-Vault-Token", token.as_str())
+                .call(),
+        )?;
+        if status == 404 {
+            return Ok(());
+        }
+        if status == 403 {
+            return Err(OpenBaoError::AuthFailed);
+        }
+        if !(200..300).contains(&status) {
+            return Err(OpenBaoError::Unexpected(format!(
+                "OpenBao KV delete failed with HTTP {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn client_token(&self) -> Result<Zeroizing<String>, OpenBaoError> {
+        match self.auth_mode {
+            AuthMode::Token => {
+                let token = self.token.as_deref().ok_or(OpenBaoError::AuthFailed)?;
+                Ok(Zeroizing::new(token.to_string()))
+            }
+            AuthMode::Approle => self.approle_login(),
+        }
+    }
+
+    fn approle_login(&self) -> Result<Zeroizing<String>, OpenBaoError> {
+        let role_id = self.role_id.as_deref().ok_or(OpenBaoError::AuthFailed)?;
+        let secret_id = self.secret_id.as_deref().ok_or(OpenBaoError::AuthFailed)?;
+        let url = format!("{}/v1/auth/approle/login", self.address);
+        let payload = json!({
+            "role_id": role_id,
+            "secret_id": secret_id
+        });
+        let (status, body) = send(
+            agent()
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .send(payload.to_string()),
+        )?;
+        if status == 400 || status == 403 {
+            return Err(OpenBaoError::AuthFailed);
+        }
+        if !(200..300).contains(&status) {
+            return Err(OpenBaoError::Unexpected(format!(
+                "OpenBao AppRole login failed with HTTP {status}"
+            )));
+        }
+        let parsed: Value = serde_json::from_str(&body).map_err(|_| {
+            OpenBaoError::Unexpected("OpenBao AppRole login returned invalid JSON".to_string())
+        })?;
+        let token = parsed
+            .pointer("/auth/client_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(OpenBaoError::AuthFailed)?;
+        Ok(Zeroizing::new(token.to_string()))
+    }
+
+    fn lookup_self(&self, token: &str) -> Result<(), OpenBaoError> {
+        let url = format!("{}/v1/auth/token/lookup-self", self.address);
+        let (status, _) = send(agent().get(&url).header("X-Vault-Token", token).call())?;
+        if status == 403 {
+            return Err(OpenBaoError::AuthFailed);
+        }
+        if !(200..300).contains(&status) {
+            return Err(OpenBaoError::Unexpected(format!(
+                "OpenBao token lookup failed with HTTP {status}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Path of `kinworth.openbao.json` next to the ledger.
+pub fn config_path(db_path: &Path) -> PathBuf {
+    db_dir(db_path).join(OPENBAO_FILE_NAME)
+}
+
+/// Load file configuration and apply optional environment overrides.
+pub fn load_config(db_path: &Path) -> OpenBaoConfig {
+    let mut config = read_config_file(db_path).unwrap_or_default();
+    apply_env_overrides(&mut config);
+    config
+}
+
+/// True when OpenBao address and credentials are present in the environment.
+pub fn env_configured() -> bool {
+    env_nonempty(ENV_ADDR).is_some() && credentials_present_in_env()
+}
+
+/// True when OpenBao is the active vault key manager.
+///
+/// Existing databases that already enabled auto-unlock stay in this mode.
+/// Environment variables can supply credentials, but they do not re-enable KMS
+/// after an administrator switched back to local-password mode.
+pub fn kms_mode_active(db_path: &Path) -> bool {
+    let Some(saved) = read_config_file(db_path) else {
+        return false;
+    };
+    if !saved.enabled {
+        return false;
+    }
+    load_config(db_path).is_ready()
+}
+
+/// Vault key-management mode exposed to health and admin views.
+pub fn vault_key_mode(db_path: &Path) -> &'static str {
+    if kms_mode_active(db_path) {
+        "openbao_kms"
+    } else {
+        "local_password"
+    }
+}
+
+/// Persist configuration with owner-only permissions.
+pub fn save_config(db_path: &Path, config: &OpenBaoConfig) -> Result<(), OpenBaoError> {
+    validate_address(&config.address)?;
+    validate_path_segment(&config.mount, "mount")?;
+    validate_secret_path(&config.secret_path)?;
+    let path = config_path(db_path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|_| {
+                OpenBaoError::Unexpected(
+                    "failed to create the OpenBao config directory".to_string(),
+                )
+            })?;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    let payload = serde_json::to_vec_pretty(config).map_err(|_| {
+        OpenBaoError::Unexpected("failed to serialize OpenBao configuration".to_string())
+    })?;
+    write_restricted(&tmp, &payload)?;
+    fs::rename(&tmp, &path).map_err(|_| {
+        let _ = fs::remove_file(&tmp);
+        OpenBaoError::Unexpected("failed to store OpenBao configuration".to_string())
+    })?;
+    restrict_permissions(&path).map_err(|_| {
+        OpenBaoError::Unexpected("failed to restrict OpenBao configuration permissions".to_string())
+    })?;
+    restrict_db_permissions(&path).map_err(|_| {
+        OpenBaoError::Unexpected("failed to restrict OpenBao configuration permissions".to_string())
+    })?;
+    Ok(())
+}
+
+/// The saved settings for a backup, without the credentials.
+pub fn config_without_credentials(db_path: &Path) -> Result<Vec<u8>, OpenBaoError> {
+    let mut config = load_config(db_path);
+    config.secret_id = None;
+    config.token = None;
+    serde_json::to_vec_pretty(&config).map_err(|_| {
+        OpenBaoError::Unexpected("failed to serialize OpenBao configuration".to_string())
+    })
+}
+
+/// Remove the on-disk OpenBao configuration.
+pub fn remove_config(db_path: &Path) -> Result<(), OpenBaoError> {
+    let path = config_path(db_path);
+    if path.exists() {
+        fs::remove_file(&path).map_err(|_| {
+            OpenBaoError::Unexpected("failed to remove OpenBao configuration".to_string())
+        })?;
+    }
+    Ok(())
+}
+
+/// Encode a 32-byte SQLCipher DEK as standard base64.
+pub fn encode_dek(dek: &[u8]) -> Result<Zeroizing<String>, OpenBaoError> {
+    if dek.len() != 32 {
+        return Err(OpenBaoError::Unexpected(
+            "vault key must be 32 bytes".to_string(),
+        ));
+    }
+    Ok(Zeroizing::new(BASE64.encode(dek)))
+}
+
+/// Decode a base64 or hex vault key into 32 raw bytes.
+pub fn decode_dek(encoded: &str) -> Result<Zeroizing<Vec<u8>>, OpenBaoError> {
+    let trimmed = encoded.trim();
+    if trimmed.len() == 64 && trimmed.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        let bytes = hex::decode(trimmed)
+            .map_err(|_| OpenBaoError::Unexpected("vault key is not valid hex".to_string()))?;
+        if bytes.len() == 32 {
+            return Ok(Zeroizing::new(bytes));
+        }
+    }
+    let bytes = BASE64.decode(trimmed).map_err(|_| {
+        OpenBaoError::Unexpected("vault key is not valid base64 or hex".to_string())
+    })?;
+    if bytes.len() != 32 {
+        return Err(OpenBaoError::Unexpected(
+            "vault key must decode to 32 bytes".to_string(),
+        ));
+    }
+    Ok(Zeroizing::new(bytes))
+}
+
+/// Write the vault key and read it back, so a key is never relied on before
+/// it is known to be readable.
+pub fn store_vault_key(client: &OpenBaoClient, dek: &[u8]) -> Result<(), OpenBaoError> {
+    client.write_vault_key(encode_dek(dek)?.as_str())?;
+    if dek_eq(dek, &decode_dek(&client.read_vault_key()?)?) {
+        Ok(())
+    } else {
+        Err(OpenBaoError::Unexpected(
+            "OpenBao read-back did not match the vault key".to_string(),
+        ))
+    }
+}
+
+/// Constant-time equality for decoded vault keys.
+fn dek_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+fn read_config_file(db_path: &Path) -> Option<OpenBaoConfig> {
+    let path = config_path(db_path);
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn apply_env_overrides(config: &mut OpenBaoConfig) {
+    if let Some(value) = env_nonempty(ENV_ADDR) {
+        config.address = value;
+    }
+    if let Some(value) = env_nonempty(ENV_MOUNT) {
+        config.mount = value;
+    }
+    if let Some(value) = env_nonempty(ENV_SECRET_PATH) {
+        config.secret_path = value;
+    }
+    if let Some(value) = env_nonempty(ENV_ROLE_ID) {
+        config.role_id = Some(value);
+        if env_nonempty(ENV_TOKEN).is_none() {
+            config.auth_mode = AuthMode::Approle;
+        }
+    }
+    if let Some(value) = env_nonempty(ENV_SECRET_ID) {
+        config.secret_id = Some(value);
+    }
+    if let Some(value) = env_nonempty(ENV_TOKEN) {
+        config.token = Some(value);
+        if env_nonempty(ENV_ROLE_ID).is_none() {
+            config.auth_mode = AuthMode::Token;
+        }
+    }
+}
+
+fn credentials_present_in_env() -> bool {
+    env_nonempty(ENV_TOKEN).is_some()
+        || (env_nonempty(ENV_ROLE_ID).is_some() && env_nonempty(ENV_SECRET_ID).is_some())
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn write_restricted(path: &Path, bytes: &[u8]) -> Result<(), OpenBaoError> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|_| {
+            OpenBaoError::Unexpected("failed to write OpenBao configuration".to_string())
+        })?;
+    restrict_permissions(path).map_err(|_| {
+        OpenBaoError::Unexpected("failed to restrict OpenBao configuration permissions".to_string())
+    })?;
+    file.write_all(bytes).map_err(|_| {
+        OpenBaoError::Unexpected("failed to write OpenBao configuration".to_string())
+    })?;
+    file.sync_all().map_err(|_| {
+        OpenBaoError::Unexpected("failed to write OpenBao configuration".to_string())
+    })?;
+    drop(file);
+    let _ = File::open(path);
+    Ok(())
+}
+
+fn validate_address(raw: &str) -> Result<String, OpenBaoError> {
+    let value = raw.trim().trim_end_matches('/');
+    if !(value.starts_with("https://") || value.starts_with("http://")) {
+        return Err(OpenBaoError::InvalidConfig(
+            "OpenBao address must be an http(s) URL".to_string(),
+        ));
+    }
+    let scheme_len = if value.starts_with("https://") { 8 } else { 7 };
+    if value.len() <= scheme_len {
+        return Err(OpenBaoError::InvalidConfig(
+            "OpenBao address must be an http(s) URL".to_string(),
+        ));
+    }
+    if value.contains('@') || value.contains(' ') {
+        return Err(OpenBaoError::InvalidConfig(
+            "OpenBao address must not include credentials or spaces".to_string(),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn validate_path_segment(raw: &str, name: &str) -> Result<String, OpenBaoError> {
+    let value = raw.trim().trim_matches('/');
+    if value.is_empty()
+        || value.contains("..")
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '/')
+    {
+        return Err(OpenBaoError::InvalidConfig(format!(
+            "OpenBao {name} contains invalid characters"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+fn validate_secret_path(raw: &str) -> Result<String, OpenBaoError> {
+    validate_path_segment(raw, "secret path")
+}
+
+fn parse_health(status: u16, body: &str) -> Result<HealthStatus, OpenBaoError> {
+    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let initialized = parsed
+        .get("initialized")
+        .and_then(Value::as_bool)
+        .unwrap_or(status != 501);
+    let sealed = parsed
+        .get("sealed")
+        .and_then(Value::as_bool)
+        .unwrap_or(status == 503);
+    let standby = parsed
+        .get("standby")
+        .and_then(Value::as_bool)
+        .unwrap_or(status == 429);
+    match status {
+        200 | 429 | 472 | 473 => Ok(HealthStatus {
+            initialized: true,
+            sealed: false,
+            standby: standby || status == 429 || status == 473,
+            status_code: status,
+        }),
+        501 => Err(OpenBaoError::NotInitialized),
+        503 => Err(OpenBaoError::Sealed),
+        _ if sealed => Err(OpenBaoError::Sealed),
+        _ if !initialized => Err(OpenBaoError::NotInitialized),
+        _ => Err(OpenBaoError::Unexpected(format!(
+            "OpenBao health check failed with HTTP {status}"
+        ))),
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .user_agent("kinworth-server")
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .into()
+}
+
+fn send(
+    request: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<(u16, String), OpenBaoError> {
+    let mut response = request.map_err(|_| OpenBaoError::Unreachable)?;
+    let body = response.body_mut().read_to_string().unwrap_or_default();
+    Ok((response.status().as_u16(), body))
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_http_addresses() {
+        let err = validate_address("openbao:8200").unwrap_err();
+        assert!(matches!(err, OpenBaoError::InvalidConfig(_)));
+        assert!(validate_address("http://openbao:8200").is_ok());
+        assert!(validate_address("https://bao.example:8200/").is_ok());
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let config = OpenBaoConfig {
+            enabled: true,
+            address: "http://127.0.0.1:8200".to_string(),
+            secret_id: Some("super-secret".to_string()),
+            token: Some("s.token".to_string()),
+            ..OpenBaoConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("super-secret"));
+        assert!(!rendered.contains("s.token"));
+    }
+
+    #[test]
+    fn round_trips_base64_and_hex_keys() {
+        let dek = [7u8; 32];
+        let encoded = encode_dek(&dek).unwrap();
+        assert_eq!(&*decode_dek(&encoded).unwrap(), &dek);
+        assert_eq!(&*decode_dek(&hex::encode(dek)).unwrap(), &dek);
+    }
+}

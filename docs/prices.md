@@ -1,0 +1,50 @@
+# Prices and history
+
+All totals are in CHF. Every amount keeps its own currency and is converted with the latest known exchange rate.
+
+## Sources
+
+All sources are free and need no key.
+
+| What | Sources, in this order |
+| --- | --- |
+| Exchange rates | Frankfurter (ECB reference rates), then the ECB itself |
+| Ticker for an ISIN | OpenFIGI, then a search at Yahoo Finance |
+| Securities | Yahoo Finance, Finanz und Wirtschaft, Swiss Fund Data, Onvista |
+| Crypto | CoinGecko, Kraken, Binance, Yahoo Finance |
+| Daily closes for the depot history | Yahoo Finance, Frankfurter |
+
+Several of these are public web interfaces that were not made for this purpose. They can change or stop at any time, and their terms of use apply to you. A price from the fallback sources is used only when it is at most 45 days old.
+
+## What leaves your server
+
+A request contains the ISIN, ticker, coin, or currency pair that is needed, and it comes from your IP address. Amounts, quantities, names, and accounts are never sent. The server contacts nothing else, apart from your own identity provider or OpenBao if you set them up.
+
+Requests happen when you choose **Update prices** or **Load / update historical prices**, before the daily snapshot, and at the interval you set. If the server missed a snapshot, it catches up right after the ledger is unlocked. To stay offline, turn off the snapshot and the interval under **Settings → Automation**, and do not use the two buttons.
+
+## Missing and manual prices
+
+If a price is missing, the position says so. The totals leave the position out, and the wealth view says how many are missing. Open the position to:
+
+- set another **ticker**, which stays until you change it, or
+- enter a **price** by hand. It wins over every automatic price until you remove it.
+
+If a fund got a new ISIN, link the old one to the new one in the same place.
+
+If an exchange rate for a debt is missing, the net worth stays empty, because it would be too high otherwise.
+
+## The wealth chart
+
+The chart starts on the first day an amount is known and ends with today. It is computed from what you entered, so a balance you add for an earlier date changes the past as well.
+
+- **Depots** are replayed from their transactions with daily closes. A day without a close lies on a straight line between the known prices around it.
+- **Bank accounts** hold a balance until the next one. Add older ones under **Earlier balances** in the account, and enter 0 for a time when the account was empty or not open yet.
+- **Pillar 2** holds the yearly value until the next year.
+- **Crypto, property, and debt** have no dated values. They come from the daily snapshots, so their past starts with the first snapshot.
+
+Days on which an amount is not known are drawn dashed, and the note under the chart names what is missing. A change over a period compares only complete days.
+
+## Gains
+
+- The cost of a position is the average purchase price in CHF at the time of each trade.
+- Crypto has one average purchase price without a date. It is converted at today's exchange rate, so the gain leaves out currency effects.

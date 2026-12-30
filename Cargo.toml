@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kinworth-core",
+    "crates/kinworth-app",
+    "crates/kinworth-cli",
+    "apps/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# The key derivation is slow on purpose. Without this the tests spend most of
+# their time in it.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

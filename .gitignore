@@ -1,0 +1,20 @@
+/target/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.before-upgrade*
+*.encrypting.tmp
+*.pre-encryption-*.bak
+*.key.json
+*.openbao.json
+
+# Personal broker exports and populated ledgers stay out of git.
+*.csv
+!**/fixtures/*.csv
+!apps/web/public/depot-template.csv
+
+node_modules/
+dist/

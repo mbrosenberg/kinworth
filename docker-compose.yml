@@ -1,0 +1,33 @@
+services:
+  kinworth:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - kinworth-data:/data
+    environment:
+      KINWORTH_DB_PATH: /data/kinworth.db
+      KINWORTH_BIND: 0.0.0.0:8080
+      KINWORTH_STATIC_DIR: /usr/share/kinworth/static
+      KINWORTH_REFRESH_INTERVAL_HOURS: "24"
+      KINWORTH_SNAPSHOT_ENABLED: "true"
+      KINWORTH_SNAPSHOT_TIME: "22:30"
+      KINWORTH_SNAPSHOT_TZ: "Europe/Zurich"
+      # Optional OIDC SSO. Leave unset to keep password login only.
+      # The public issuer must be reachable from the browser. When the
+      # container reaches the IdP on an internal Docker network, set the
+      # internal issuer as well.
+      # KINWORTH_OIDC_ISSUER_URL: "https://idp.example.com"
+      # KINWORTH_OIDC_INTERNAL_ISSUER_URL: "http://dex:5556"
+      # KINWORTH_OIDC_CLIENT_ID: "kinworth"
+      # KINWORTH_OIDC_CLIENT_SECRET: "change-me"
+      # KINWORTH_OIDC_PROVIDER_NAME: "SSO"
+      # KINWORTH_OIDC_ALLOWED_SUBJECTS: "user-1"
+      # KINWORTH_OIDC_ALLOWED_EMAILS: "person@example.com"
+      # KINWORTH_OIDC_ADMIN_GROUPS: "kinworth-admins"
+      # KINWORTH_OIDC_MEMBER_GROUPS: "kinworth-users"
+      # KINWORTH_OIDC_SCOPES: "openid profile email groups"
+    restart: unless-stopped
+
+volumes:
+  kinworth-data:

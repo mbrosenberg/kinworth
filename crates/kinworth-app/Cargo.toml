@@ -1,0 +1,13 @@
+[package]
+name = "kinworth-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Shared dashboard views and ledger commands for Kinworth"
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+kinworth-core = { path = "../kinworth-core" }
+rust_decimal = "1.36"
+serde = { version = "1", features = ["derive"] }

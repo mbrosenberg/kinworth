@@ -1,0 +1,1179 @@
+//! OIDC login tests against a local mock identity provider.
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, Json, Router};
+use common::{setup_state_with_oidc, TEST_PASSWORD};
+use http_body_util::BodyExt;
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+use kinworth_server::{app, AppState, OidcConfig};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+const CLIENT_ID: &str = "kinworth";
+const CLIENT_SECRET: &str = "oidc-client-secret";
+const ALLOWED_SUB: &str = "allowed-subject";
+const ALLOWED_EMAIL: &str = "allowed@example.com";
+const ADMIN_GROUP: &str = "kinworth-admins";
+const MEMBER_GROUP: &str = "kinworth-users";
+const RSA_PRIVATE_PEM: &str = include_str!("oidc_test_rsa.pem");
+const RSA_N: &str = "m1O-EqpqDQuBDY_rFeFB6zwDQQ6iNeR5zUZ_VSeCst27k7otIQpPsyV8x-KhjQzpOlhfeJzIefjLNi4JBxukr4AGOTffxKfCbihU6FFuIvcpoVH_OnX8Nh0fLK6WlwIie6x8fiJi0kWeJI3tG9wh0u0Qi6SSZgSwSi_LNaoD2PsYPa21iuUjC4U6uvH3Q8M4pCJroG8k9APpoy3QGyacgFCTTnG2DdadelabFnggXtEv_NhUsO8-_BmjHPJ-a5lySDQvp8L7O1_nw314UDc2GjdsGF5gRhHkaK1HqCklanfBGNQMUmLReiOE1Uga9_88T69M18qs8JO5JKG6KLsKXw";
+const RSA_E: &str = "AQAB";
+
+#[derive(Clone)]
+struct MockIdp {
+    issuer: String,
+    subject: String,
+    email: String,
+    email_verified: bool,
+    name: String,
+    preferred_username: String,
+    groups: Arc<Mutex<Vec<String>>>,
+    codes: Arc<Mutex<HashMap<String, IssuedCode>>>,
+    issuer_suffix: Arc<Mutex<String>>,
+}
+
+#[derive(Clone)]
+struct IssuedCode {
+    nonce: String,
+    challenge: String,
+    redirect_uri: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthorizeQuery {
+    redirect_uri: String,
+    state: String,
+    nonce: String,
+    code_challenge: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenForm {
+    code: String,
+    redirect_uri: String,
+    client_id: String,
+    client_secret: String,
+    code_verifier: String,
+}
+
+fn oidc_config(issuer: &str, subjects: &str, emails: &str) -> OidcConfig {
+    OidcConfig::parse(
+        Some(issuer),
+        None,
+        Some(CLIENT_ID),
+        Some(CLIENT_SECRET),
+        Some("Example IdP"),
+        Some(subjects),
+        Some(emails),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn oidc_group_config(issuer: &str, admin_groups: &str, member_groups: &str) -> OidcConfig {
+    OidcConfig::parse(
+        Some(issuer),
+        None,
+        Some(CLIENT_ID),
+        Some(CLIENT_SECRET),
+        Some("Example IdP"),
+        None,
+        None,
+        Some(admin_groups),
+        Some(member_groups),
+        None,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+async fn start_mock_idp(subject: &str, email: &str, email_verified: bool) -> (String, MockIdp) {
+    start_mock_idp_with_groups(subject, email, email_verified, Vec::new()).await
+}
+
+async fn start_mock_idp_with_groups(
+    subject: &str,
+    email: &str,
+    email_verified: bool,
+    groups: Vec<String>,
+) -> (String, MockIdp) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let idp = MockIdp {
+        issuer: issuer.clone(),
+        subject: subject.to_string(),
+        email: email.to_string(),
+        email_verified,
+        name: "Example User".to_string(),
+        preferred_username: "example.user".to_string(),
+        groups: Arc::new(Mutex::new(groups)),
+        codes: Arc::new(Mutex::new(HashMap::new())),
+        issuer_suffix: Arc::default(),
+    };
+    let app = Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/jwks", get(jwks))
+        .route("/authorize", get(authorize))
+        .route("/token", post(token))
+        .route("/userinfo", get(userinfo))
+        .with_state(idp.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (issuer, idp)
+}
+
+async fn discovery(State(idp): State<MockIdp>) -> Json<Value> {
+    Json(json!({
+        "issuer": idp.issuer,
+        "authorization_endpoint": format!("{}/authorize", idp.issuer),
+        "token_endpoint": format!("{}/token", idp.issuer),
+        "userinfo_endpoint": format!("{}/userinfo", idp.issuer),
+        "jwks_uri": format!("{}/jwks", idp.issuer),
+    }))
+}
+
+async fn jwks() -> Json<Value> {
+    Json(json!({
+        "keys": [{
+            "kty": "RSA",
+            "kid": "test-key",
+            "alg": "RS256",
+            "use": "sig",
+            "n": RSA_N,
+            "e": RSA_E,
+        }]
+    }))
+}
+
+async fn authorize(State(idp): State<MockIdp>, Query(query): Query<AuthorizeQuery>) -> Response {
+    let code = format!("code-{}", query.state);
+    idp.codes.lock().unwrap().insert(
+        code.clone(),
+        IssuedCode {
+            nonce: query.nonce,
+            challenge: query.code_challenge,
+            redirect_uri: query.redirect_uri.clone(),
+        },
+    );
+    let location = format!("{}?code={}&state={}", query.redirect_uri, code, query.state);
+    Redirect::temporary(&location).into_response()
+}
+
+async fn token(State(idp): State<MockIdp>, Form(form): Form<TokenForm>) -> Response {
+    if form.client_id != CLIENT_ID || form.client_secret != CLIENT_SECRET {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let issued = idp.codes.lock().unwrap().remove(&form.code);
+    let Some(issued) = issued else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if issued.redirect_uri != form.redirect_uri {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let challenge = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        Sha256::digest(form.code_verifier.as_bytes()),
+    );
+    if challenge != issued.challenge {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("test-key".to_string());
+    let groups = idp.groups.lock().unwrap().clone();
+    let claims = json!({
+        "iss": format!("{}{}", idp.issuer, idp.issuer_suffix.lock().unwrap()),
+        "aud": CLIENT_ID,
+        "sub": idp.subject,
+        "email": idp.email,
+        "email_verified": idp.email_verified,
+        "name": idp.name,
+        "preferred_username": idp.preferred_username,
+        "groups": groups,
+        "nonce": issued.nonce,
+        "iat": now,
+        "exp": now + 300,
+    });
+    let id_token = encode(
+        &header,
+        &claims,
+        &EncodingKey::from_rsa_pem(RSA_PRIVATE_PEM.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    Json(json!({
+        "access_token": "access-token",
+        "token_type": "Bearer",
+        "id_token": id_token,
+    }))
+    .into_response()
+}
+
+async fn userinfo(State(idp): State<MockIdp>, headers: HeaderMap) -> Response {
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        == Some("Bearer access-token");
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let groups = idp.groups.lock().unwrap().clone();
+    Json(json!({
+        "sub": idp.subject,
+        "email": idp.email,
+        "email_verified": idp.email_verified,
+        "name": idp.name,
+        "preferred_username": idp.preferred_username,
+        "groups": groups,
+    }))
+    .into_response()
+}
+
+struct HttpResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+}
+
+impl HttpResponse {
+    fn location(&self) -> String {
+        self.headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_string))
+            .collect()
+    }
+
+    fn cookie_header(&self) -> String {
+        self.set_cookies()
+            .iter()
+            .filter_map(|cookie| cookie.split(';').next().map(str::to_string))
+            .filter(|cookie| !cookie.ends_with('='))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn cache_control(&self) -> &str {
+        self.headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+    }
+}
+
+async fn request(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    cookie: Option<&str>,
+) -> HttpResponse {
+    let mut builder = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:8080");
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let request = builder
+        .body(match body {
+            Some(value) => axum::body::Body::from(serde_json::to_vec(&value).unwrap()),
+            None => axum::body::Body::empty(),
+        })
+        .unwrap();
+    let response = app(state).oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    HttpResponse {
+        status,
+        headers,
+        body: json,
+    }
+}
+
+async fn setup_unlock_and_logout(state: &AppState) {
+    let setup = request(
+        state.clone(),
+        "POST",
+        "/api/auth/setup",
+        Some(json!({
+            "setupCode": state.vault.setup_code(),
+            "password": TEST_PASSWORD,
+            "passwordConfirm": TEST_PASSWORD
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(setup.status, StatusCode::OK, "{}", setup.body);
+    let cookie = setup.cookie_header();
+    let logout = request(
+        state.clone(),
+        "POST",
+        "/api/auth/logout",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+}
+
+async fn follow_idp_redirect(location: &str) -> String {
+    let location = location.to_string();
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(None)
+            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .build()
+            .into();
+        let response = agent
+            .get(&location)
+            .call()
+            .unwrap_or_else(|err| panic!("mock IdP authorize failed: {err}"));
+        response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_else(|| panic!("mock IdP did not redirect, status {}", response.status()))
+            .to_string()
+    })
+    .await
+    .unwrap()
+}
+
+fn callback_path(location: &str) -> String {
+    let url = location
+        .strip_prefix("http://127.0.0.1:8080")
+        .unwrap_or(location);
+    url.to_string()
+}
+
+#[tokio::test]
+async fn oidc_status_reports_provider_when_enabled() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    let status = request(state, "GET", "/api/auth/status", None, None).await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.body["oidcEnabled"], true);
+    assert_eq!(status.body["oidcProviderName"], "Example IdP");
+}
+
+#[tokio::test]
+async fn oidc_status_is_disabled_by_default() {
+    let (_dir, state) = setup_state_with_oidc(None);
+    let status = request(state.clone(), "GET", "/api/auth/status", None, None).await;
+    assert_eq!(status.body["oidcEnabled"], false);
+    assert!(status.body["oidcProviderName"].is_null());
+    let start = request(state, "GET", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn oidc_start_redirects_when_vault_is_locked() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    state.vault.lock().unwrap();
+    let start = request(state, "GET", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::FOUND);
+    assert_eq!(start.location(), "/?oidc_error=vault_locked");
+}
+
+#[tokio::test]
+async fn oidc_authorization_code_flow_issues_a_session() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::FOUND, "{}", start.location());
+    assert_eq!(start.cache_control(), "no-store");
+    assert!(start.location().starts_with(&format!("{issuer}/authorize")));
+    assert!(start.location().contains("code_challenge_method=S256"));
+    assert!(start.location().contains("groups"));
+    let oidc_cookie = start.cookie_header();
+    assert!(oidc_cookie.contains("kinworth_oidc_state="));
+    let start_cookie = start
+        .set_cookies()
+        .into_iter()
+        .find(|cookie| cookie.starts_with("kinworth_oidc_state="))
+        .expect("oidc state cookie");
+    assert!(start_cookie.contains("HttpOnly"));
+    assert!(start_cookie.contains("SameSite=Lax"));
+    assert!(start_cookie.contains("Path=/"));
+    assert!(start_cookie.contains("Max-Age=600"));
+    assert!(!start_cookie.contains("Secure"));
+
+    let callback = callback_path(&follow_idp_redirect(&start.location()).await);
+    let finish = request(state.clone(), "GET", &callback, None, Some(&oidc_cookie)).await;
+    assert_eq!(finish.status, StatusCode::FOUND, "{}", finish.location());
+    assert_eq!(finish.cache_control(), "no-store");
+    assert_eq!(finish.location(), "/");
+    let session = finish
+        .set_cookies()
+        .into_iter()
+        .find(|cookie| cookie.starts_with("kinworth_session="))
+        .expect("session cookie");
+    assert!(session.contains("HttpOnly"));
+    let session_cookie = session.split(';').next().unwrap();
+
+    let portfolio = request(
+        state.clone(),
+        "GET",
+        "/api/portfolio",
+        None,
+        Some(session_cookie),
+    )
+    .await;
+    assert_eq!(portfolio.status, StatusCode::OK);
+
+    let reused = request(state, "GET", &callback, None, Some(&oidc_cookie)).await;
+    assert_eq!(reused.status, StatusCode::FOUND);
+    assert_eq!(reused.location(), "/?oidc_error=invalid_state");
+}
+
+#[tokio::test]
+async fn oidc_rejects_unauthorized_subject_and_email() {
+    let (issuer, _) = start_mock_idp("other-subject", "other@example.com", true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    let callback = callback_path(&follow_idp_redirect(&start.location()).await);
+    let finish = request(state, "GET", &callback, None, Some(&start.cookie_header())).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+}
+
+#[tokio::test]
+async fn oidc_callback_rejects_mismatched_state_cookie() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    let callback = callback_path(&follow_idp_redirect(&start.location()).await);
+    let finish = request(
+        state,
+        "GET",
+        &callback,
+        None,
+        Some("kinworth_oidc_state=wrong"),
+    )
+    .await;
+    assert_eq!(finish.location(), "/?oidc_error=invalid_state");
+}
+
+#[tokio::test]
+async fn oidc_post_start_returns_authorization_url_and_completes_login() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+
+    let start = request(state.clone(), "POST", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    assert_eq!(start.cache_control(), "no-store");
+    let authorization_url = start.body["authorizationUrl"]
+        .as_str()
+        .expect("authorizationUrl");
+    assert!(authorization_url.starts_with(&format!("{issuer}/authorize")));
+    assert!(authorization_url.contains("code_challenge_method=S256"));
+    let oidc_cookie = start.cookie_header();
+    assert!(oidc_cookie.contains("kinworth_oidc_state="));
+    let start_cookie = start
+        .set_cookies()
+        .into_iter()
+        .find(|cookie| cookie.starts_with("kinworth_oidc_state="))
+        .expect("oidc state cookie");
+    assert!(start_cookie.contains("HttpOnly"));
+    assert!(start_cookie.contains("SameSite=Lax"));
+    assert!(start_cookie.contains("Path=/"));
+    assert!(start_cookie.contains("Max-Age=600"));
+    assert!(!start_cookie.contains("Secure"));
+
+    let callback = callback_path(&follow_idp_redirect(authorization_url).await);
+    let finish = request(state.clone(), "GET", &callback, None, Some(&oidc_cookie)).await;
+    assert_eq!(finish.status, StatusCode::FOUND, "{}", finish.location());
+    assert_eq!(finish.cache_control(), "no-store");
+    assert_eq!(finish.location(), "/");
+    let session = finish
+        .set_cookies()
+        .into_iter()
+        .find(|cookie| cookie.starts_with("kinworth_session="))
+        .expect("session cookie");
+    let session_cookie = session.split(';').next().unwrap();
+    let portfolio = request(state, "GET", "/api/portfolio", None, Some(session_cookie)).await;
+    assert_eq!(portfolio.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn oidc_post_start_returns_json_when_vault_is_locked() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    state.vault.lock().unwrap();
+    let start = request(state, "POST", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::LOCKED);
+    assert_eq!(start.cache_control(), "no-store");
+    assert_eq!(start.body["code"], "vault_locked");
+}
+
+#[tokio::test]
+async fn auth_health_and_oidc_responses_are_not_cached() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    std::fs::create_dir_all(dir.path().join("static")).unwrap();
+    std::fs::write(
+        dir.path().join("static").join("index.html"),
+        "<!doctype html><title>Kinworth</title>",
+    )
+    .unwrap();
+
+    let health = request(state.clone(), "GET", "/api/health", None, None).await;
+    assert_eq!(health.status, StatusCode::OK);
+    assert_eq!(health.cache_control(), "no-store");
+
+    let status = request(state.clone(), "GET", "/api/auth/status", None, None).await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.cache_control(), "no-store");
+
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::FOUND);
+    assert_eq!(start.cache_control(), "no-store");
+
+    let post = request(state.clone(), "POST", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(post.status, StatusCode::OK, "{}", post.body);
+    assert_eq!(post.cache_control(), "no-store");
+
+    let callback = request(
+        state.clone(),
+        "GET",
+        "/api/auth/oidc/callback?error=access_denied",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(callback.status, StatusCode::FOUND);
+    assert_eq!(callback.cache_control(), "no-store");
+    assert_eq!(callback.location(), "/?oidc_error=provider");
+
+    let index = request(state, "GET", "/", None, None).await;
+    assert_eq!(index.status, StatusCode::OK);
+    assert_eq!(index.cache_control(), "no-store");
+}
+
+#[tokio::test]
+async fn password_login_still_works_when_oidc_is_enabled() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    state.vault.lock().unwrap();
+    state.sessions.clear_all();
+
+    let denied = request(
+        state.clone(),
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": "wrong-password" })),
+        None,
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
+
+    let login = request(
+        state.clone(),
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": TEST_PASSWORD })),
+        None,
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.body);
+    assert_eq!(login.body["authenticated"], true);
+    assert_eq!(login.body["oidcEnabled"], true);
+    let cookie = login.cookie_header();
+    let portfolio = request(state, "GET", "/api/portfolio", None, Some(&cookie)).await;
+    assert_eq!(portfolio.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn oidc_login_provisions_and_matches_the_users_table() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    let callback = callback_path(&follow_idp_redirect(&start.location()).await);
+    let finish = request(
+        state.clone(),
+        "GET",
+        &callback,
+        None,
+        Some(&start.cookie_header()),
+    )
+    .await;
+    assert_eq!(finish.location(), "/");
+    let session = finish
+        .set_cookies()
+        .into_iter()
+        .find(|cookie| cookie.starts_with("kinworth_session="))
+        .expect("session cookie");
+    let session_cookie = session.split(';').next().unwrap();
+
+    let status = request(
+        state.clone(),
+        "GET",
+        "/api/auth/status",
+        None,
+        Some(session_cookie),
+    )
+    .await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.body["user"]["role"], "admin");
+    assert_eq!(status.body["user"]["authMode"], "oidc");
+
+    let users = request(
+        state.clone(),
+        "GET",
+        "/api/admin/users",
+        None,
+        Some(session_cookie),
+    )
+    .await;
+    assert_eq!(users.status, StatusCode::OK, "{}", users.body);
+    let rows = users.body["users"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["oidcSubject"] == ALLOWED_SUB));
+
+    let logout = request(
+        state.clone(),
+        "POST",
+        "/api/auth/logout",
+        None,
+        Some(session_cookie),
+    )
+    .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    let callback = callback_path(&follow_idp_redirect(&start.location()).await);
+    let finish = request(state, "GET", &callback, None, Some(&start.cookie_header())).await;
+    assert_eq!(finish.location(), "/");
+}
+
+async fn complete_oidc_login(state: &AppState) -> HttpResponse {
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::FOUND, "{}", start.location());
+    let callback = callback_path(&follow_idp_redirect(&start.location()).await);
+    request(
+        state.clone(),
+        "GET",
+        &callback,
+        None,
+        Some(&start.cookie_header()),
+    )
+    .await
+}
+
+fn session_cookie(response: &HttpResponse) -> String {
+    response
+        .set_cookies()
+        .into_iter()
+        .find(|cookie| cookie.starts_with("kinworth_session="))
+        .expect("session cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn password_login(state: &AppState) -> String {
+    let login = request(
+        state.clone(),
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": TEST_PASSWORD })),
+        None,
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.body);
+    login.cookie_header()
+}
+
+async fn session_role(state: &AppState, cookie: &str) -> String {
+    let status = request(state.clone(), "GET", "/api/auth/status", None, Some(cookie)).await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    status.body["user"]["role"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+#[tokio::test]
+async fn oidc_group_mapping_provisions_admin_and_member_roles() {
+    let (issuer, _) = start_mock_idp_with_groups(
+        "admin-subject",
+        "admin-user@example.com",
+        true,
+        vec![ADMIN_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let cookie = session_cookie(&finish);
+    assert_eq!(session_role(&state, &cookie).await, "admin");
+    let users = request(state, "GET", "/api/admin/users", None, Some(&cookie)).await;
+    assert_eq!(users.status, StatusCode::OK, "{}", users.body);
+    let rows = users.body["users"].as_array().unwrap();
+    let provisioned = rows
+        .iter()
+        .find(|row| row["oidcSubject"] == "admin-subject")
+        .expect("provisioned admin");
+    assert_eq!(provisioned["role"], "admin");
+    assert_eq!(provisioned["authMode"], "oidc");
+    assert_eq!(provisioned["username"], "example.user");
+    assert_eq!(provisioned["displayName"], "Example User");
+
+    let (issuer, _) = start_mock_idp_with_groups(
+        "member-subject",
+        "member-user@example.com",
+        true,
+        vec![MEMBER_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let cookie = session_cookie(&finish);
+    assert_eq!(session_role(&state, &cookie).await, "member");
+    let admin = request(state, "GET", "/api/admin/users", None, Some(&cookie)).await;
+    assert_eq!(admin.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn oidc_group_mapping_prefers_admin_when_user_is_in_both_groups() {
+    let (issuer, _) = start_mock_idp_with_groups(
+        "both-subject",
+        "both-user@example.com",
+        true,
+        vec![MEMBER_GROUP.to_string(), ADMIN_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    assert_eq!(
+        session_role(&state, &session_cookie(&finish)).await,
+        "admin"
+    );
+}
+
+#[tokio::test]
+async fn oidc_group_mapping_rejects_users_outside_configured_groups() {
+    let (issuer, idp) = start_mock_idp_with_groups(
+        "outsider-subject",
+        "outsider@example.com",
+        true,
+        vec!["other-group".to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+
+    *idp.groups.lock().unwrap() = vec![MEMBER_GROUP.to_string()];
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let cookie = session_cookie(&finish);
+    assert_eq!(session_role(&state, &cookie).await, "member");
+    let logout = request(
+        state.clone(),
+        "POST",
+        "/api/auth/logout",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+
+    idp.groups.lock().unwrap().clear();
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+}
+
+#[tokio::test]
+async fn oidc_group_mapping_syncs_roles_and_protects_the_last_admin() {
+    let (issuer, idp) = start_mock_idp_with_groups(
+        "sync-subject",
+        "sync-user@example.com",
+        true,
+        vec![MEMBER_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let cookie = session_cookie(&finish);
+    assert_eq!(session_role(&state, &cookie).await, "member");
+    request(
+        state.clone(),
+        "POST",
+        "/api/auth/logout",
+        None,
+        Some(&cookie),
+    )
+    .await;
+
+    *idp.groups.lock().unwrap() = vec![ADMIN_GROUP.to_string()];
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let cookie = session_cookie(&finish);
+    assert_eq!(session_role(&state, &cookie).await, "admin");
+
+    let users = request(
+        state.clone(),
+        "GET",
+        "/api/admin/users",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    let rows = users.body["users"].as_array().unwrap();
+    let bootstrap = rows
+        .iter()
+        .find(|row| row["username"] == "admin")
+        .expect("bootstrap admin");
+    assert_eq!(bootstrap["authMode"], "local");
+    let bootstrap_id = bootstrap["id"].as_str().unwrap().to_string();
+    let deactivated = request(
+        state.clone(),
+        "PATCH",
+        &format!("/api/admin/users/{bootstrap_id}"),
+        Some(json!({ "isActive": false })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(deactivated.status, StatusCode::OK, "{}", deactivated.body);
+
+    request(
+        state.clone(),
+        "POST",
+        "/api/auth/logout",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    *idp.groups.lock().unwrap() = vec![MEMBER_GROUP.to_string()];
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let cookie = session_cookie(&finish);
+    assert_eq!(session_role(&state, &cookie).await, "admin");
+
+    let admin_cookie = cookie;
+    let users = request(
+        state.clone(),
+        "GET",
+        "/api/admin/users",
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    let rows = users.body["users"].as_array().unwrap();
+    let bootstrap = rows
+        .iter()
+        .find(|row| row["username"] == "admin")
+        .expect("bootstrap admin");
+    let bootstrap_id = bootstrap["id"].as_str().unwrap();
+    let reactivated = request(
+        state.clone(),
+        "PATCH",
+        &format!("/api/admin/users/{bootstrap_id}"),
+        Some(json!({ "isActive": true })),
+        Some(&admin_cookie),
+    )
+    .await;
+    assert_eq!(reactivated.status, StatusCode::OK, "{}", reactivated.body);
+    request(
+        state.clone(),
+        "POST",
+        "/api/auth/logout",
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    assert_eq!(
+        session_role(&state, &session_cookie(&finish)).await,
+        "member"
+    );
+}
+
+#[tokio::test]
+async fn oidc_group_mapping_rejects_inactive_users_and_leaves_local_accounts() {
+    let (issuer, _) = start_mock_idp_with_groups(
+        "inactive-subject",
+        "inactive-user@example.com",
+        true,
+        vec![MEMBER_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let member_cookie = session_cookie(&finish);
+    request(
+        state.clone(),
+        "POST",
+        "/api/auth/logout",
+        None,
+        Some(&member_cookie),
+    )
+    .await;
+
+    let admin_cookie = password_login(&state).await;
+    let users = request(
+        state.clone(),
+        "GET",
+        "/api/admin/users",
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    let rows = users.body["users"].as_array().unwrap();
+    let bootstrap = rows
+        .iter()
+        .find(|row| row["username"] == "admin")
+        .expect("bootstrap admin");
+    assert_eq!(bootstrap["role"], "admin");
+    assert_eq!(bootstrap["authMode"], "local");
+    assert_eq!(bootstrap["isBreakGlass"], true);
+    let oidc_user = rows
+        .iter()
+        .find(|row| row["oidcSubject"] == "inactive-subject")
+        .expect("oidc member");
+    let oidc_id = oidc_user["id"].as_str().unwrap().to_string();
+    let deactivated = request(
+        state.clone(),
+        "PATCH",
+        &format!("/api/admin/users/{oidc_id}"),
+        Some(json!({ "isActive": false })),
+        Some(&admin_cookie),
+    )
+    .await;
+    assert_eq!(deactivated.status, StatusCode::OK, "{}", deactivated.body);
+    request(
+        state.clone(),
+        "POST",
+        "/api/auth/logout",
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+}
+
+#[tokio::test]
+async fn oidc_group_mapping_settings_are_visible_to_admins() {
+    let (issuer, _) = start_mock_idp_with_groups(
+        "settings-subject",
+        "settings-user@example.com",
+        true,
+        vec![ADMIN_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    let cookie = session_cookie(&finish);
+    let settings = request(state, "GET", "/api/admin/settings", None, Some(&cookie)).await;
+    assert_eq!(settings.status, StatusCode::OK, "{}", settings.body);
+    assert_eq!(settings.body["oidcGroupMapping"], true);
+    assert_eq!(settings.body["oidcAdminGroups"], json!([ADMIN_GROUP]));
+    assert_eq!(settings.body["oidcMemberGroups"], json!([MEMBER_GROUP]));
+}
+
+#[tokio::test]
+async fn oidc_legacy_allowlist_still_provisions_without_group_mapping() {
+    let (issuer, _) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    assert_eq!(
+        session_role(&state, &session_cookie(&finish)).await,
+        "admin"
+    );
+}
+
+/// Give the bootstrap administrator an SSO address and return their cookie.
+async fn link_admin_to_email(state: &AppState, email: &str) -> String {
+    let cookie = password_login(state).await;
+    let users = request(
+        state.clone(),
+        "GET",
+        "/api/admin/users",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    let id = users.body["users"][0]["id"].as_str().unwrap().to_string();
+    let linked = request(
+        state.clone(),
+        "PATCH",
+        &format!("/api/admin/users/{id}"),
+        Some(json!({ "authMode": "both", "oidcEmail": email })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(linked.status, StatusCode::OK, "{}", linked.body);
+    cookie
+}
+
+#[tokio::test]
+async fn an_unverified_email_does_not_open_someone_elses_account() {
+    let (issuer, _) = start_mock_idp("attacker", "owner@example.com", false).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    link_admin_to_email(&state, "owner@example.com").await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+}
+
+#[tokio::test]
+async fn a_verified_email_is_bound_to_the_first_subject() {
+    let (issuer, _) = start_mock_idp("first-subject", "owner@example.com", true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    let cookie = link_admin_to_email(&state, "owner@example.com").await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+    let users = request(
+        state.clone(),
+        "GET",
+        "/api/admin/users",
+        None,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(users.body["users"][0]["oidcSubject"], "first-subject");
+
+    let (other_issuer, _) = start_mock_idp("second-subject", "owner@example.com", true).await;
+    let mut state = state;
+    state.oidc = Some(oidc_config(&other_issuer, ALLOWED_SUB, ALLOWED_EMAIL));
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+}
+
+#[tokio::test]
+async fn a_deactivated_allowlisted_member_does_not_return_as_admin() {
+    let (issuer, _) = start_mock_idp("member-subject", ALLOWED_EMAIL, true).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    let cookie = password_login(&state).await;
+    let created = request(
+        state.clone(),
+        "POST",
+        "/api/admin/users",
+        Some(json!({
+            "username": "member",
+            "displayName": "Member",
+            "role": "member",
+            "authMode": "oidc",
+            "oidcEmail": ALLOWED_EMAIL
+        })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().unwrap();
+    let deactivated = request(
+        state.clone(),
+        "PATCH",
+        &format!("/api/admin/users/{id}"),
+        Some(json!({ "isActive": false })),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(deactivated.status, StatusCode::OK, "{}", deactivated.body);
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/?oidc_error=unauthorized");
+    let users = request(state, "GET", "/api/admin/users", None, Some(&cookie)).await;
+    assert_eq!(users.body["users"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_issuer_that_ends_with_a_slash_is_accepted() {
+    let (issuer, idp) = start_mock_idp(ALLOWED_SUB, ALLOWED_EMAIL, true).await;
+    *idp.issuer_suffix.lock().unwrap() = "/".to_string();
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_config(&issuer, ALLOWED_SUB, ALLOWED_EMAIL)));
+    setup_unlock_and_logout(&state).await;
+    let finish = complete_oidc_login(&state).await;
+    assert_eq!(finish.location(), "/");
+}

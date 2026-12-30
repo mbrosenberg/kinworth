@@ -1,0 +1,117 @@
+//! Home-network HTTP server for the Kinworth ledger.
+
+#![forbid(unsafe_code)]
+
+mod admin;
+mod auth;
+mod config;
+mod error;
+mod healthcheck;
+mod oidc;
+pub(crate) mod openbao;
+mod routes;
+mod scheduler;
+mod vault;
+
+pub use routes::{refresh_market, refresh_market_with};
+pub use scheduler::{duration_until_next, spawn_daily_snapshot, spawn_refresh};
+
+use std::sync::Arc;
+
+pub use auth::{LoginAttempt, LoginLimiter, SessionStore, LOGIN_MAX_FAILURES};
+pub use config::{Cli, Config, OidcConfig, RuntimeSettings, SnapshotSchedule};
+pub use healthcheck::run_healthcheck;
+pub use oidc::OidcPendingStore;
+pub use openbao::{env_configured, kms_mode_active, vault_key_mode, OpenBaoRuntime};
+pub use routes::{app, AppState};
+pub use vault::{Vault, VaultState, VaultStatus};
+
+/// Build shared server state from a resolved configuration.
+///
+/// The ledger stays closed until setup or login unwraps the master key,
+/// unless `KINWORTH_INSECURE_NO_AUTH=1` is set for offline tests.
+pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Error> {
+    let mut vault = Vault::open(config.db_path.clone(), config.insecure_no_auth)?;
+    if let Some(code) = config.setup_code.as_deref() {
+        vault = vault.with_setup_code(code);
+    }
+    if vault.is_unlocked() {
+        if let Ok(refresh) = vault.refresh_ledger() {
+            if let Ok(conn) = refresh.lock() {
+                kinworth_core::set_snapshot_timezone(&conn, &config.snapshot.timezone)?;
+            }
+        }
+    }
+    let state = AppState {
+        vault: Arc::new(vault),
+        sessions: Arc::new(auth::SessionStore::default()),
+        login_limiter: Arc::new(auth::LoginLimiter::default()),
+        static_dir: config.static_dir.clone(),
+        snapshot: config.snapshot.clone(),
+        oidc: config.oidc.clone(),
+        oidc_pending: Arc::new(oidc::OidcPendingStore::default()),
+        runtime: Arc::new(std::sync::Mutex::new(RuntimeSettings::from_config(config))),
+        openbao: Arc::new(OpenBaoRuntime::new()),
+    };
+    if state.vault.is_unlocked() {
+        routes::ensure_runtime_ready(&state, None);
+    }
+    Ok(state)
+}
+
+/// Fetch the SQLCipher DEK from OpenBao and unlock the vault when configured.
+///
+/// Failures leave the vault locked. In OpenBao KMS mode the household password
+/// is not accepted as a fallback.
+pub async fn try_auto_unlock(state: &AppState) {
+    if state.vault.insecure() || state.vault.status().state != VaultState::Locked {
+        return;
+    }
+    let db_path = state.vault.db_path().to_path_buf();
+    let timezone = state.snapshot.timezone.clone();
+    if !openbao::kms_mode_active(&db_path) {
+        return;
+    }
+    let config = openbao::load_config(&db_path);
+    if !config.is_ready() {
+        return;
+    }
+    let result = tokio::task::spawn_blocking({
+        let config = config.clone();
+        move || {
+            let client = openbao::OpenBaoClient::from_config(&config)?;
+            match client.health() {
+                Ok(_) => {}
+                Err(err) => return Err(err),
+            }
+            let encoded = client.read_vault_key()?;
+            let dek = openbao::decode_dek(&encoded)?;
+            Ok::<_, openbao::OpenBaoError>(dek)
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(dek)) => match state.vault.unlock_with_dek_tz(&dek, &timezone) {
+            Ok(()) => {
+                state.openbao.mark_auto_unlocked();
+                routes::ensure_runtime_ready(state, None);
+                tracing::info!("vault auto-unlocked via OpenBao");
+            }
+            Err(err) => tracing::warn!(
+                "OpenBao returned a key, but the ledger did not open; vault remains locked: {err}"
+            ),
+        },
+        Ok(Err(err)) => {
+            tracing::warn!(
+                outcome = err.outcome(),
+                "OpenBao auto-unlock failed; vault remains locked"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                outcome = "openbao_unavailable",
+                "OpenBao auto-unlock failed; vault remains locked"
+            );
+        }
+    }
+}

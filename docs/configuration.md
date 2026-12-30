@@ -1,0 +1,75 @@
+# Configuration
+
+Every setting is an environment variable, and most also have a flag. `kinworth-server --help` prints those. `RUST_LOG`, the OpenBao settings, and the settings of the backup script are variables only.
+
+- **Docker:** `environment` in `docker-compose.yml`
+- **Service:** `/etc/kinworth.env`, one `NAME=value` per line
+
+## Server
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `KINWORTH_DB_PATH` | `./kinworth.db` | Ledger file. The key file and the OpenBao settings are kept next to it. |
+| `KINWORTH_BIND` | `0.0.0.0:8080` | Address and port |
+| `KINWORTH_STATIC_DIR` | `apps/web/dist` | Folder with the built dashboard |
+| `KINWORTH_SETUP_CODE` | random | Code for the first setup, at least 8 letters or digits. A random code is written to the log. |
+| `RUST_LOG` | `info` | Detail of the log, for example `debug` |
+| `KINWORTH_INSECURE_NO_AUTH` | `false` | Opens an unencrypted ledger without any sign-in. For automated tests only. |
+
+The container image and the service file already set the first three.
+
+## Automation
+
+These variables set the **starting values**. Once the ledger has been opened for the first time, the values under **Settings → Automation** count, and a later change of the variable has no effect.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `KINWORTH_REFRESH_INTERVAL_HOURS` | `0` | Hours between two price updates, at most 168. With `0`, prices are only updated right before the daily snapshot. `docker-compose.yml` sets 24. |
+| `KINWORTH_SNAPSHOT_ENABLED` | `true` | Store the net worth once a day |
+| `KINWORTH_SNAPSHOT_TIME` | `22:30` | Time of the snapshot |
+| `KINWORTH_SNAPSHOT_TZ` | `Europe/Zurich` | Time zone of the snapshot and of its date |
+
+To stay fully offline, set the hours to 0 and turn the daily snapshot off.
+
+## Single sign-on
+
+[Sign-in](sign-in.md#single-sign-on) explains how these work together. They are read at every start, except for the name and the switch in the settings, which are starting values like the ones above.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `KINWORTH_OIDC_ISSUER_URL` | unset | Address of the identity provider. Unset keeps single sign-on off. |
+| `KINWORTH_OIDC_INTERNAL_ISSUER_URL` | issuer | Address the server uses, when it differs from the one the browser uses |
+| `KINWORTH_OIDC_CLIENT_ID` | unset | Required |
+| `KINWORTH_OIDC_CLIENT_SECRET` | unset | Required |
+| `KINWORTH_OIDC_PROVIDER_NAME` | `SSO` | Name on the button, at most 40 characters |
+| `KINWORTH_OIDC_ADMIN_GROUPS` | unset | Groups that become administrators, separated by commas |
+| `KINWORTH_OIDC_MEMBER_GROUPS` | unset | Groups that become members |
+| `KINWORTH_OIDC_ALLOWED_SUBJECTS` | unset | Allowed `sub` values, when no groups are used |
+| `KINWORTH_OIDC_ALLOWED_EMAILS` | unset | Allowed verified email addresses, when no groups are used |
+| `KINWORTH_OIDC_SCOPES` | `openid profile email groups` | Requested scopes |
+
+## OpenBao
+
+[OpenBao](openbao.md) explains the setup. A variable wins over the value stored in the settings.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `KINWORTH_OPENBAO_ADDR` | unset | Address of OpenBao |
+| `KINWORTH_OPENBAO_ROLE_ID` | unset | AppRole role ID |
+| `KINWORTH_OPENBAO_SECRET_ID` | unset | AppRole secret ID |
+| `KINWORTH_OPENBAO_TOKEN` | unset | Token, instead of an AppRole |
+| `KINWORTH_OPENBAO_MOUNT` | `secret` | Mount of the KV version 2 engine |
+| `KINWORTH_OPENBAO_SECRET_PATH` | `kinworth/vault-key` | Path of the key |
+
+## Backup script
+
+The script does not read `/etc/kinworth.env`. Set these in front of the command or in the crontab, together with `KINWORTH_DB_PATH` if your ledger is somewhere else.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `KINWORTH_BACKUP_DIR` | `/var/lib/kinworth/backups` | Folder for the copies |
+| `KINWORTH_BACKUP_KEEP` | `14` | Number of copies to keep |
+
+## Fixed limits
+
+A password has at least 10 characters. Five wrong passwords block further attempts for up to 15 minutes. A session lasts 30 days, or until the server restarts. An import file may have up to 8 MiB.

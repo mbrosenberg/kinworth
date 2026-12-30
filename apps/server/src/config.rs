@@ -1,0 +1,540 @@
+//! Runtime configuration from environment variables and CLI flags.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Parser;
+use kinworth_core::{MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS};
+
+const DEFAULT_DB_PATH: &str = "./kinworth.db";
+const DEFAULT_BIND: &str = "0.0.0.0:8080";
+const DEFAULT_STATIC_DIR: &str = "apps/web/dist";
+
+/// Command-line flags. Each flag falls back to the matching environment variable.
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "kinworth-server",
+    about = "Kinworth home-network server",
+    version
+)]
+pub struct Cli {
+    /// SQLite ledger path.
+    #[arg(long, env = "KINWORTH_DB_PATH", default_value = DEFAULT_DB_PATH)]
+    pub db_path: PathBuf,
+    /// Address the HTTP server binds to.
+    #[arg(long, env = "KINWORTH_BIND", default_value = DEFAULT_BIND)]
+    pub bind: String,
+    /// Directory that holds the built React app.
+    #[arg(long, env = "KINWORTH_STATIC_DIR", default_value = DEFAULT_STATIC_DIR)]
+    pub static_dir: PathBuf,
+    /// Code the first visitor enters to set the server up. Random and logged when unset.
+    #[arg(long, env = "KINWORTH_SETUP_CODE", hide_env_values = true)]
+    pub setup_code: Option<String>,
+    /// Ask a running server on this machine for its health, then exit.
+    #[arg(long)]
+    pub healthcheck: bool,
+    /// Hours between background price and FX refreshes, at most 168. Unset or 0 leaves
+    /// only the refresh before the daily snapshot. First start only: later the value
+    /// from the settings page counts.
+    #[arg(long, env = "KINWORTH_REFRESH_INTERVAL_HOURS")]
+    pub refresh_interval_hours: Option<u64>,
+    /// Daily auto-snapshot. Defaults to enabled. Set false or 0 to disable.
+    #[arg(long, env = "KINWORTH_SNAPSHOT_ENABLED", default_value = "true")]
+    pub snapshot_enabled: String,
+    /// Local clock time for the daily snapshot, `HH:MM`.
+    #[arg(long, env = "KINWORTH_SNAPSHOT_TIME", default_value = "22:30")]
+    pub snapshot_time: String,
+    /// Time zone used for the daily snapshot clock.
+    #[arg(long, env = "KINWORTH_SNAPSHOT_TZ", default_value = "Europe/Zurich")]
+    pub snapshot_tz: String,
+    /// Open a plaintext ledger with no login. For offline tests only.
+    #[arg(long, env = "KINWORTH_INSECURE_NO_AUTH", default_value = "false")]
+    pub insecure_no_auth: String,
+    /// Public OIDC issuer URL. Unset disables SSO.
+    #[arg(long, env = "KINWORTH_OIDC_ISSUER_URL")]
+    pub oidc_issuer_url: Option<String>,
+    /// Optional server-to-server issuer URL used inside Docker networks.
+    #[arg(long, env = "KINWORTH_OIDC_INTERNAL_ISSUER_URL")]
+    pub oidc_internal_issuer_url: Option<String>,
+    /// OIDC client identifier. Required when SSO is enabled.
+    #[arg(long, env = "KINWORTH_OIDC_CLIENT_ID")]
+    pub oidc_client_id: Option<String>,
+    /// OIDC client secret. Required when SSO is enabled.
+    #[arg(long, env = "KINWORTH_OIDC_CLIENT_SECRET")]
+    pub oidc_client_secret: Option<String>,
+    /// Display name for the SSO button. Defaults to `SSO`.
+    #[arg(long, env = "KINWORTH_OIDC_PROVIDER_NAME")]
+    pub oidc_provider_name: Option<String>,
+    /// Comma-separated allowlist of OIDC `sub` values.
+    #[arg(long, env = "KINWORTH_OIDC_ALLOWED_SUBJECTS")]
+    pub oidc_allowed_subjects: Option<String>,
+    /// Comma-separated allowlist of emails, matched case-insensitively.
+    #[arg(long, env = "KINWORTH_OIDC_ALLOWED_EMAILS")]
+    pub oidc_allowed_emails: Option<String>,
+    /// Comma-separated OIDC groups that map to the admin role.
+    #[arg(long, env = "KINWORTH_OIDC_ADMIN_GROUPS")]
+    pub oidc_admin_groups: Option<String>,
+    /// Comma-separated OIDC groups that map to the member role.
+    #[arg(long, env = "KINWORTH_OIDC_MEMBER_GROUPS")]
+    pub oidc_member_groups: Option<String>,
+    /// OIDC scopes. Defaults to `openid profile email groups`.
+    #[arg(long, env = "KINWORTH_OIDC_SCOPES")]
+    pub oidc_scopes: Option<String>,
+}
+
+/// Optional OpenID Connect settings. SSO stays off unless an issuer URL is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcConfig {
+    pub issuer_url: String,
+    pub internal_issuer_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub provider_name: String,
+    pub allowed_subjects: Vec<String>,
+    pub allowed_emails: Vec<String>,
+    pub admin_groups: Vec<String>,
+    pub member_groups: Vec<String>,
+    pub scopes: String,
+}
+
+impl OidcConfig {
+    /// True when at least one admin or member group is configured.
+    pub fn group_mapping_enabled(&self) -> bool {
+        !self.admin_groups.is_empty() || !self.member_groups.is_empty()
+    }
+
+    /// Parse optional OIDC settings. Returns `Ok(None)` when the issuer is unset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse(
+        issuer_url: Option<&str>,
+        internal_issuer_url: Option<&str>,
+        client_id: Option<&str>,
+        client_secret: Option<&str>,
+        provider_name: Option<&str>,
+        allowed_subjects: Option<&str>,
+        allowed_emails: Option<&str>,
+        admin_groups: Option<&str>,
+        member_groups: Option<&str>,
+        scopes: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let Some(issuer_url) = nonempty(issuer_url) else {
+            return Ok(None);
+        };
+        let issuer_url = normalize_issuer_url(issuer_url, "KINWORTH_OIDC_ISSUER_URL")?;
+        let internal_issuer_url = match nonempty(internal_issuer_url) {
+            Some(value) => normalize_issuer_url(value, "KINWORTH_OIDC_INTERNAL_ISSUER_URL")?,
+            None => issuer_url.clone(),
+        };
+        let client_id = nonempty(client_id).ok_or_else(|| {
+            "OIDC is enabled (KINWORTH_OIDC_ISSUER_URL is set) but KINWORTH_OIDC_CLIENT_ID is missing"
+                .to_string()
+        })?;
+        let client_secret = nonempty(client_secret).ok_or_else(|| {
+            "OIDC is enabled (KINWORTH_OIDC_ISSUER_URL is set) but KINWORTH_OIDC_CLIENT_SECRET is missing"
+                .to_string()
+        })?;
+        let allowed_subjects = split_csv(allowed_subjects);
+        let allowed_emails = split_csv(allowed_emails)
+            .into_iter()
+            .map(|email| email.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let admin_groups = split_csv(admin_groups);
+        let member_groups = split_csv(member_groups);
+        let group_mapping = !admin_groups.is_empty() || !member_groups.is_empty();
+        if allowed_subjects.is_empty() && allowed_emails.is_empty() && !group_mapping {
+            return Err(
+                "OIDC is enabled but neither group mapping (KINWORTH_OIDC_ADMIN_GROUPS or KINWORTH_OIDC_MEMBER_GROUPS) nor an allowlist (KINWORTH_OIDC_ALLOWED_SUBJECTS or KINWORTH_OIDC_ALLOWED_EMAILS) is set"
+                    .to_string(),
+            );
+        }
+        let provider_name = nonempty(provider_name).unwrap_or("SSO").to_string();
+        let scopes = resolve_scopes(scopes, group_mapping);
+        Ok(Some(Self {
+            issuer_url,
+            internal_issuer_url,
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+            provider_name,
+            allowed_subjects,
+            allowed_emails,
+            admin_groups,
+            member_groups,
+            scopes,
+        }))
+    }
+}
+
+/// Daily auto-snapshot schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotSchedule {
+    pub enabled: bool,
+    pub time: String,
+    pub timezone: String,
+}
+
+/// Live settings that the admin console can change without a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    pub snapshot: SnapshotSchedule,
+    pub refresh_interval_hours: u64,
+    pub oidc_enabled: bool,
+    pub oidc_provider_name: String,
+}
+
+impl RuntimeSettings {
+    pub fn from_config(config: &Config) -> Self {
+        let refresh_interval_hours = config
+            .refresh_interval
+            .map(|interval| interval.as_secs() / 3600)
+            .unwrap_or(0);
+        Self {
+            snapshot: config.snapshot.clone(),
+            refresh_interval_hours,
+            oidc_enabled: config.oidc.is_some(),
+            oidc_provider_name: config
+                .oidc
+                .as_ref()
+                .map(|oidc| oidc.provider_name.clone())
+                .unwrap_or_else(|| "SSO".to_string()),
+        }
+    }
+
+    pub fn defaults(&self) -> kinworth_core::AppSettingsDefaults {
+        kinworth_core::AppSettingsDefaults {
+            oidc_enabled: self.oidc_enabled,
+            oidc_provider_name: self.oidc_provider_name.clone(),
+            refresh_interval_hours: self.refresh_interval_hours as u32,
+            snapshot_enabled: self.snapshot.enabled,
+            snapshot_time: self.snapshot.time.clone(),
+            snapshot_tz: self.snapshot.timezone.clone(),
+        }
+    }
+
+    pub fn apply_stored(&mut self, stored: &kinworth_core::AppSettings) {
+        self.oidc_enabled = stored.oidc_enabled;
+        self.oidc_provider_name = stored.oidc_provider_name.clone();
+        self.refresh_interval_hours = u64::from(stored.refresh_interval_hours);
+        self.snapshot.enabled = stored.snapshot_enabled;
+        self.snapshot.time = stored.snapshot_time.clone();
+        self.snapshot.timezone = stored.snapshot_tz.clone();
+    }
+}
+
+const MIN_SETUP_CODE_LENGTH: usize = 8;
+
+/// Resolved server settings.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub db_path: PathBuf,
+    pub bind: SocketAddr,
+    pub static_dir: PathBuf,
+    pub setup_code: Option<String>,
+    pub refresh_interval: Option<Duration>,
+    pub snapshot: SnapshotSchedule,
+    pub insecure_no_auth: bool,
+    pub oidc: Option<OidcConfig>,
+}
+
+impl Config {
+    pub fn from_cli(cli: Cli) -> Result<Self, String> {
+        let bind = cli
+            .bind
+            .parse()
+            .map_err(|err| format!("invalid KINWORTH_BIND: {err}"))?;
+        let refresh_interval = match cli.refresh_interval_hours {
+            Some(0) | None => None,
+            Some(hours) => Some(Duration::from_secs(hours.saturating_mul(3600))),
+        };
+        let snapshot = SnapshotSchedule {
+            enabled: parse_enabled(&cli.snapshot_enabled),
+            time: parse_snapshot_time(&cli.snapshot_time)?,
+            timezone: parse_snapshot_tz(&cli.snapshot_tz)?,
+        };
+        let setup_code = cli
+            .setup_code
+            .map(|code| code.trim().to_string())
+            .filter(|code| !code.is_empty());
+        if setup_code.as_deref().is_some_and(|code| {
+            code.chars().filter(char::is_ascii_alphanumeric).count() < MIN_SETUP_CODE_LENGTH
+        }) {
+            return Err(format!(
+                "KINWORTH_SETUP_CODE needs at least {MIN_SETUP_CODE_LENGTH} letters or digits"
+            ));
+        }
+        let oidc = OidcConfig::parse(
+            cli.oidc_issuer_url.as_deref(),
+            cli.oidc_internal_issuer_url.as_deref(),
+            cli.oidc_client_id.as_deref(),
+            cli.oidc_client_secret.as_deref(),
+            cli.oidc_provider_name.as_deref(),
+            cli.oidc_allowed_subjects.as_deref(),
+            cli.oidc_allowed_emails.as_deref(),
+            cli.oidc_admin_groups.as_deref(),
+            cli.oidc_member_groups.as_deref(),
+            cli.oidc_scopes.as_deref(),
+        )?;
+        let config = Self {
+            db_path: cli.db_path,
+            bind,
+            static_dir: cli.static_dir,
+            setup_code,
+            refresh_interval,
+            snapshot,
+            insecure_no_auth: parse_flag(&cli.insecure_no_auth),
+            oidc,
+        };
+        // The first unlock stores these values. A value that the ledger refuses
+        // would keep it from opening, so it has to stop the start instead.
+        if cli
+            .refresh_interval_hours
+            .is_some_and(|hours| hours > MAX_REFRESH_HOURS)
+        {
+            return Err(format!(
+                "KINWORTH_REFRESH_INTERVAL_HOURS must be between 0 and {MAX_REFRESH_HOURS}"
+            ));
+        }
+        if config
+            .oidc
+            .as_ref()
+            .is_some_and(|oidc| oidc.provider_name.chars().count() > MAX_PROVIDER_NAME_CHARS)
+        {
+            return Err(format!(
+                "KINWORTH_OIDC_PROVIDER_NAME must have at most {MAX_PROVIDER_NAME_CHARS} characters"
+            ));
+        }
+        Ok(config)
+    }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn resolve_scopes(raw: Option<&str>, group_mapping: bool) -> String {
+    let mut scopes = nonempty(raw)
+        .unwrap_or("openid profile email groups")
+        .to_string();
+    if group_mapping && !scope_contains(&scopes, "groups") {
+        if !scopes.is_empty() {
+            scopes.push(' ');
+        }
+        scopes.push_str("groups");
+    }
+    scopes
+}
+
+fn scope_contains(scopes: &str, wanted: &str) -> bool {
+    scopes
+        .split_whitespace()
+        .any(|scope| scope.eq_ignore_ascii_case(wanted))
+}
+
+fn split_csv(value: Option<&str>) -> Vec<String> {
+    nonempty(value)
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_issuer_url(raw: &str, name: &str) -> Result<String, String> {
+    let value = raw.trim().trim_end_matches('/');
+    if !(value.starts_with("https://") || value.starts_with("http://")) {
+        return Err(format!("invalid {name} '{raw}': expected an http(s) URL"));
+    }
+    let scheme_len = if value.starts_with("https://") { 8 } else { 7 };
+    if value.len() <= scheme_len {
+        return Err(format!("invalid {name} '{raw}': expected an http(s) URL"));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_enabled(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn parse_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn parse_snapshot_time(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    let (hour, minute) = value
+        .split_once(':')
+        .ok_or_else(|| format!("invalid KINWORTH_SNAPSHOT_TIME '{value}'"))?;
+    let hour: u32 = hour
+        .parse()
+        .map_err(|_| format!("invalid KINWORTH_SNAPSHOT_TIME '{value}'"))?;
+    let minute: u32 = minute
+        .parse()
+        .map_err(|_| format!("invalid KINWORTH_SNAPSHOT_TIME '{value}'"))?;
+    if hour > 23 || minute > 59 {
+        return Err(format!("invalid KINWORTH_SNAPSHOT_TIME '{value}'"));
+    }
+    Ok(format!("{hour:02}:{minute:02}"))
+}
+
+fn parse_snapshot_tz(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    value
+        .parse::<chrono_tz::Tz>()
+        .map(|tz| tz.name().to_string())
+        .map_err(|_| format!("invalid KINWORTH_SNAPSHOT_TZ '{value}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_values_that_the_ledger_would_not_open_with() {
+        let config = |args: &[&str]| {
+            Config::from_cli(Cli::parse_from([&["kinworth-server"], args].concat()))
+        };
+        assert!(config(&["--refresh-interval-hours", "168"]).is_ok());
+        let err = config(&["--refresh-interval-hours", "169"]).unwrap_err();
+        assert!(err.contains("between 0 and 168"), "{err}");
+        let long_name = "x".repeat(41);
+        let sso = |name: &str| {
+            config(&[
+                "--oidc-issuer-url=https://idp.example.com",
+                "--oidc-client-id=id",
+                "--oidc-client-secret=secret",
+                "--oidc-allowed-subjects=sub",
+                &format!("--oidc-provider-name={name}"),
+            ])
+        };
+        assert!(sso("Example IdP").is_ok());
+        assert!(sso(&long_name).is_err());
+    }
+
+    #[test]
+    fn oidc_stays_off_when_issuer_is_unset() {
+        let parsed =
+            OidcConfig::parse(None, None, None, None, None, None, None, None, None, None).unwrap();
+        assert!(parsed.is_none());
+        let parsed = OidcConfig::parse(
+            Some("  "),
+            None,
+            Some("id"),
+            Some("secret"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn oidc_rejects_missing_secret_or_allowlist() {
+        let missing_secret = OidcConfig::parse(
+            Some("https://idp.example.com"),
+            None,
+            Some("kinworth"),
+            None,
+            None,
+            Some("user-1"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(missing_secret.contains("KINWORTH_OIDC_CLIENT_SECRET"));
+
+        let missing_id = OidcConfig::parse(
+            Some("https://idp.example.com"),
+            None,
+            None,
+            Some("secret"),
+            None,
+            Some("user-1"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(missing_id.contains("KINWORTH_OIDC_CLIENT_ID"));
+
+        let missing_allowlist = OidcConfig::parse(
+            Some("https://idp.example.com"),
+            None,
+            Some("kinworth"),
+            Some("secret"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(missing_allowlist.contains("KINWORTH_OIDC_ALLOWED_SUBJECTS"));
+        assert!(missing_allowlist.contains("KINWORTH_OIDC_ADMIN_GROUPS"));
+    }
+
+    #[test]
+    fn oidc_accepts_a_complete_allowlisted_configuration() {
+        let parsed = OidcConfig::parse(
+            Some("https://idp.example.com/"),
+            Some("http://dex:5556/"),
+            Some("kinworth"),
+            Some("secret"),
+            None,
+            Some(" user-1, user-2 "),
+            Some("user.one@example.com"),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("oidc enabled");
+        assert_eq!(parsed.issuer_url, "https://idp.example.com");
+        assert_eq!(parsed.internal_issuer_url, "http://dex:5556");
+        assert_eq!(parsed.provider_name, "SSO");
+        assert_eq!(parsed.scopes, "openid profile email groups");
+        assert_eq!(parsed.allowed_subjects, vec!["user-1", "user-2"]);
+        assert_eq!(parsed.allowed_emails, vec!["user.one@example.com"]);
+        assert!(!parsed.group_mapping_enabled());
+    }
+
+    #[test]
+    fn oidc_accepts_group_mapping_without_an_allowlist() {
+        let parsed = OidcConfig::parse(
+            Some("https://idp.example.com"),
+            None,
+            Some("kinworth"),
+            Some("secret"),
+            None,
+            None,
+            None,
+            Some(" kinworth-admins "),
+            Some("kinworth-users"),
+            Some("openid profile email"),
+        )
+        .unwrap()
+        .expect("oidc enabled");
+        assert!(parsed.group_mapping_enabled());
+        assert_eq!(parsed.admin_groups, vec!["kinworth-admins"]);
+        assert_eq!(parsed.member_groups, vec!["kinworth-users"]);
+        assert!(parsed.allowed_subjects.is_empty());
+        assert!(parsed.allowed_emails.is_empty());
+        assert_eq!(parsed.scopes, "openid profile email groups");
+    }
+}

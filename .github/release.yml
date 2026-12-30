@@ -1,0 +1,15 @@
+# Groups the generated release notes by label.
+changelog:
+  categories:
+    - title: Needs action when upgrading
+      labels: [breaking change]
+    - title: Security
+      labels: [security]
+    - title: New
+      labels: [enhancement, importer, translation]
+    - title: Fixed
+      labels: [bug, prices]
+    - title: Dependencies
+      labels: [dependencies]
+    - title: Other changes
+      labels: ["*"]

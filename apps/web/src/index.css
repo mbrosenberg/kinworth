@@ -1,0 +1,218 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Source Sans 3 Variable", "Source Sans 3", "Segoe UI", sans-serif;
+  --font-serif: "Fraunces Variable", Fraunces, Georgia, serif;
+  --color-paper: #f8fafc;
+  --color-ink: #0f172a;
+  --color-muted: #64748b;
+  --color-line: #e2e8f0;
+  --color-line-strong: #cbd5e1;
+  --color-card: #ffffff;
+  --color-sand: #f1f5f9;
+  --color-pine: #059669;
+  --color-pine-fill: #059669;
+  --color-pine-hover: #047857;
+  --color-pine-soft: #ecfdf5;
+  --color-clay: #be123c;
+  --color-clay-soft: #fff1f2;
+  --color-gold: #b45309;
+  --color-gold-soft: #fffbeb;
+  --color-anl: #0284c7;
+  --color-geb: #4f46e5;
+  --color-tax: #6366f1;
+  --color-tax-soft: #eef2ff;
+  --color-prop: #d97706;
+  --color-cash: #059669;
+  --color-scrim: rgb(15 23 42 / 0.4);
+}
+
+html.dark {
+  --color-paper: #0a0d12;
+  --color-ink: #f1f5f9;
+  --color-muted: #94a3b8;
+  --color-line: #1e2633;
+  --color-line-strong: #2a3547;
+  --color-card: #11161f;
+  --color-sand: #161d29;
+  --color-pine: #34d399;
+  --color-pine-fill: #34d399;
+  --color-pine-hover: #10b981;
+  --color-pine-soft: #0f2a22;
+  --color-clay: #fb7185;
+  --color-clay-soft: #3f1d24;
+  --color-gold: #fbbf24;
+  --color-gold-soft: #3a2e12;
+  --color-anl: #38bdf8;
+  --color-geb: #818cf8;
+  --color-tax: #818cf8;
+  --color-tax-soft: #1e1b4b;
+  --color-prop: #fbbf24;
+  --color-cash: #34d399;
+  --color-scrim: rgb(2 6 12 / 0.72);
+}
+
+html {
+  background: var(--color-paper);
+  overflow-x: hidden;
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
+  background-color: var(--color-paper);
+  background-image: radial-gradient(
+    ellipse 70% 34% at 50% -10%,
+    rgba(52, 211, 153, 0.07),
+    transparent 58%
+  );
+  background-attachment: fixed;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  background: var(--color-paper);
+}
+
+html.dark body {
+  background: transparent;
+}
+
+body,
+button,
+input,
+select,
+textarea {
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: #d1fae5;
+}
+
+html.dark ::selection {
+  background: #134e3a;
+}
+
+button.border-line:hover,
+a.border-line:hover,
+input:hover,
+select:hover,
+textarea:hover {
+  border-color: var(--color-line-strong);
+}
+
+.bg-pine-fill:hover {
+  background-color: var(--color-pine-hover);
+}
+
+html.dark .bg-pine-fill {
+  color: #042f24;
+}
+
+html.dark .bg-clay.text-white {
+  color: #1f0a0c;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-pine);
+  outline-offset: 2px;
+}
+
+input,
+select,
+textarea {
+  color: var(--color-ink);
+  background-color: var(--color-card);
+}
+
+.view-swap {
+  animation: rise 240ms ease;
+}
+
+.drawer-sheet {
+  animation: sheet-in 240ms ease;
+}
+
+.undo-toast {
+  animation: rise 180ms ease;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sheet-in {
+  from {
+    opacity: 0.7;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-swap,
+  .drawer-sheet,
+  .undo-toast {
+    animation: none;
+  }
+}
+
+@media (max-width: 767px) {
+  html body button,
+  html body select,
+  html body textarea,
+  html body input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]) {
+    min-height: 44px;
+  }
+
+  html body button {
+    min-width: 44px;
+  }
+
+  html body input,
+  html body select,
+  html body textarea {
+    font-size: 16px;
+  }
+}
+
+.sr-only {
+  position: absolute;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.empty-mark {
+  width: 3.25rem;
+  height: 3.25rem;
+  border-radius: 1rem;
+  background:
+    linear-gradient(var(--color-pine), var(--color-pine)) 0.7rem 1.55rem / 0.45rem 1rem no-repeat,
+    linear-gradient(var(--color-gold), var(--color-gold)) 1.4rem 1.1rem / 0.45rem 1.45rem no-repeat,
+    linear-gradient(var(--color-pine), var(--color-pine)) 2.1rem 0.7rem / 0.45rem 1.85rem no-repeat,
+    var(--color-pine-soft);
+}
