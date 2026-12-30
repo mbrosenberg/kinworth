@@ -223,7 +223,12 @@ pub(crate) fn report_problems(state: &AppState) -> Result<(), String> {
 
 fn deliver(state: &AppState) -> Result<(), String> {
     let now = Utc::now();
-    if state.problems.news(now).is_none() || !state.notifier.may_try(Instant::now()) {
+    if state.problems.news(now).is_none() {
+        // What did not arrive was solved meanwhile, so nothing is pending.
+        state.notifier.reset();
+        return Ok(());
+    }
+    if !state.notifier.may_try(Instant::now()) {
         return Ok(());
     }
     let settings = with_ledger_core(state, kinworth_core::load_notification_settings)
@@ -245,7 +250,7 @@ fn deliver(state: &AppState) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BackupConfig, Config, SnapshotSchedule};
+    use crate::open_test_state as open_state;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -297,26 +302,6 @@ mod tests {
             status,
             requests,
         }
-    }
-
-    fn open_state(dir: &std::path::Path) -> AppState {
-        let db_path = dir.join("ledger.db");
-        crate::state_from_config(&Config {
-            backup: BackupConfig::beside(&db_path),
-            db_path,
-            bind: "127.0.0.1:0".parse().unwrap(),
-            static_dir: dir.join("static"),
-            setup_code: None,
-            refresh_interval: None,
-            snapshot: SnapshotSchedule {
-                enabled: true,
-                time: "22:30".to_string(),
-                timezone: "Europe/Zurich".to_string(),
-            },
-            insecure_no_auth: true,
-            oidc: None,
-        })
-        .unwrap()
     }
 
     fn settings(kind: NotificationKind, address: &str) -> NotificationSettings {
@@ -449,6 +434,52 @@ mod tests {
         state.problems.set(Problem::BackupFailed, false);
         report_problems(&state).unwrap();
         assert!(receiver.requests.recv().unwrap().contains("works again"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_is_forgotten_once_nothing_waits_or_the_receiver_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = open_state(dir.path());
+        let receiver = start_receiver(500);
+        let stored = settings(NotificationKind::Ntfy, &receiver.address);
+        store(&state, &stored);
+        let fail = || {
+            state.problems.set(Problem::BackupFailed, true);
+            report_problems(&state).unwrap_err();
+            receiver.requests.recv().unwrap();
+            assert!(state.notifier.is_failing());
+        };
+        fail();
+        state.problems.set(Problem::BackupFailed, false);
+        report_problems(&state).unwrap();
+        assert!(!state.notifier.is_failing(), "solved before it was sent");
+
+        let test = |address: String| {
+            let body = json!({ "kind": "ntfy", "address": address, "token": stored.token });
+            let request = axum::http::Request::post("/api/admin/notifications/test")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            tower::ServiceExt::oneshot(crate::app(state.clone()), request)
+        };
+        fail();
+        assert!(test(receiver.address.clone())
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert!(state.notifier.is_failing(), "the test failed as well");
+        receiver.requests.recv().unwrap();
+
+        receiver.status.store(200, Ordering::SeqCst);
+        let other = start_receiver(200);
+        test(other.address.clone()).await.unwrap();
+        assert!(state.notifier.is_failing(), "another receiver says nothing");
+        test(receiver.address.clone()).await.unwrap();
+        assert!(!state.notifier.is_failing());
+        receiver.requests.recv().unwrap();
+        report_problems(&state).unwrap();
+        assert!(receiver.requests.recv().unwrap().contains("backup failed"));
     }
 
     #[test]

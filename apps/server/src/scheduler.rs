@@ -7,7 +7,7 @@ use chrono_tz::Tz;
 use kinworth_app::{CommandError, RefreshView};
 use kinworth_core::{
     household_snapshot_before, household_snapshot_exists, ledger_has_snapshot_data,
-    record_snapshot_if_complete, Connection,
+    record_snapshot_if_complete, snapshot_enabled_at, Connection,
 };
 use tracing::{error, info};
 
@@ -195,15 +195,19 @@ pub fn spawn_daily_backup(state: AppState) {
         tokio::time::sleep(STARTUP_DELAY).await;
         let mut clock = BackupClock::default();
         loop {
-            let settings = state.backup.settings();
-            if !settings.enabled {
+            let settings = if state.vault.is_unlocked() {
+                state.backup.schedule()
+            } else {
+                None
+            };
+            if settings.as_ref().is_some_and(|settings| !settings.enabled) {
                 backup::forget_problems(&state);
             }
-            if !settings.enabled || !state.vault.is_unlocked() {
+            let Some(settings) = settings.filter(|settings| settings.enabled) else {
                 clock = BackupClock::default();
                 tokio::time::sleep(TICK).await;
                 continue;
-            }
+            };
             let schedule = SnapshotSchedule {
                 enabled: true,
                 time: settings.time,
@@ -301,21 +305,28 @@ fn note_snapshot(
 /// True when the day of the last scheduled run has no snapshot.
 ///
 /// Yesterday only counts when there is an older one. Otherwise the ledger was
-/// still empty then.
+/// still empty then. Nothing counts from before the daily snapshot was switched on.
 fn last_snapshot_is_missing(
     conn: &Connection,
     schedule: &SnapshotSchedule,
     now: DateTime<Utc>,
 ) -> Result<bool, String> {
-    let now = now.with_timezone(&parse_tz(&schedule.timezone)?);
+    let tz = parse_tz(&schedule.timezone)?;
+    let scheduled = parse_time(&schedule.time)?;
+    let now = now.with_timezone(&tz);
     let today = now.date_naive();
-    let ran_today = now.time() >= parse_time(&schedule.time)?;
+    let ran_today = now.time() >= scheduled;
     let due = if ran_today {
         today
     } else {
         today - ChronoDuration::days(1)
     };
+    let due_at = resolve_local_datetime(tz, due.and_time(scheduled));
     let missing = || -> kinworth_core::Result<bool> {
+        let enabled_at = snapshot_enabled_at(conn)?;
+        if enabled_at.is_some_and(|enabled| due_at.is_some_and(|due| due < enabled)) {
+            return Ok(false);
+        }
         Ok(ledger_has_snapshot_data(conn)?
             && !household_snapshot_exists(conn, due)?
             && (ran_today || household_snapshot_before(conn, due)?))
@@ -535,6 +546,46 @@ mod tests {
         assert!(missing(4, 12), "the third was missed");
         record(4);
         assert!(!missing(4, 23));
+    }
+
+    #[test]
+    fn only_a_day_with_a_scheduled_snapshot_can_miss_it() {
+        let conn = kinworth_core::open_in_memory().unwrap();
+        let tz: Tz = "Europe/Zurich".parse().unwrap();
+        let schedule = schedule();
+        let missing = |day, hour| {
+            let now = tz.with_ymd_and_hms(2024, 6, day, hour, 0, 0).unwrap();
+            last_snapshot_is_missing(&conn, &schedule, now.with_timezone(&Utc)).unwrap()
+        };
+        let csv = "date,free_assets,pillar_3a,pillar_2,note\n2024-05-31,100,,,\n";
+        kinworth_core::import_history_csv(&conn, csv).unwrap();
+        assert!(!missing(2, 12), "the history is imported");
+
+        kinworth_core::create_manual_item(
+            &conn,
+            kinworth_core::ManualItemInput {
+                name: "Sample".to_string(),
+                category: kinworth_core::CATEGORY_OTHER_ASSET.to_string(),
+                is_liability: None,
+                amount: 100.into(),
+                currency: "CHF".to_string(),
+                owner_id: None,
+                notes: None,
+                institution: None,
+            },
+        )
+        .unwrap();
+        let first = chrono::NaiveDate::from_ymd_opt(2024, 6, 1).unwrap();
+        kinworth_core::record_net_worth_snapshot_on(&conn, first).unwrap();
+        assert!(missing(3, 12));
+        conn.execute(
+            "INSERT INTO app_settings (key, value)
+             VALUES ('snapshot_enabled_at', '2024-06-03T08:00:00Z')",
+            [],
+        )
+        .unwrap();
+        assert!(!missing(3, 12), "it was off on the second");
+        assert!(missing(3, 23) && missing(4, 12));
     }
 
     #[test]

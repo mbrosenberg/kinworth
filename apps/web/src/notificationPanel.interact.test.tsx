@@ -87,6 +87,23 @@ describe("notification settings", () => {
     ]);
   });
 
+  it("drops the warning after a successful test and keeps what was entered", async () => {
+    const host = await renderPanel(
+      [{ ...stored, failing: true }],
+      [{ ok: false, status: "unreachable" }],
+      [{ ok: true, status: "sent" }],
+      [stored],
+    );
+    await type(host, "#notification-token", "tk_new");
+    await click(button(host, de.notifications.test));
+    assert.ok(host.textContent?.includes(de.notifications.failing));
+    await click(button(host, de.notifications.test));
+    assert.ok(host.textContent?.includes(de.notifications.testSent));
+    assert.equal(host.textContent?.includes(de.notifications.failing), false);
+    assert.equal((host.querySelector("#notification-token") as HTMLInputElement).value, "tk_new");
+    assert.equal(calls.length, 4);
+  });
+
   it("explains a refused address and removes the token on request", async () => {
     const host = await renderPanel(
       [{ ...stored, failing: true }],

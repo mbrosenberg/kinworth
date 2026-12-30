@@ -326,13 +326,15 @@ pub fn household_snapshot_exists(conn: &Connection, snapshot_date: NaiveDate) ->
     Ok(found.is_some())
 }
 
-/// True when any household snapshot is older than `date`.
+/// True when a household snapshot was recorded for a day before `date`.
+///
+/// Imported ones do not count. They can be older than the ledger.
 pub fn household_snapshot_before(conn: &Connection, date: NaiveDate) -> Result<bool> {
     ensure_snapshot_history_columns(conn)?;
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM net_worth_snapshots
-         WHERE snapshot_date < ?1 AND owner_id IS NULL)",
-        params![date.to_string()],
+         WHERE snapshot_date < ?1 AND owner_id IS NULL AND source <> ?2)",
+        params![date.to_string(), SNAPSHOT_SOURCE_IMPORT],
         |row| row.get(0),
     )
     .map_err(Error::from)

@@ -79,7 +79,17 @@ pub(crate) async fn test_admin_notifications(
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
     let receiver = receiver_from(&state, body)?;
+    let stored = stored_receiver(&state)?;
+    let is_stored = stored
+        == NotificationSettings {
+            enabled: stored.enabled,
+            ..receiver.clone()
+        };
     let sent = blocking(move || Ok(send(&receiver, &TEST_MESSAGE, Utc::now()))).await?;
+    if sent.is_ok() && is_stored {
+        // The receiver works again, so a message that waits can go out now.
+        state.notifier.reset();
+    }
     let (status, http_status) = match sent {
         Ok(()) => ("sent", None),
         Err(SendError::Rejected(code)) => ("rejected", Some(code)),

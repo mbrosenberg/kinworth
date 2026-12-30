@@ -31,6 +31,8 @@ struct BackupsView {
     timezone: String,
     keep: u32,
     folder: String,
+    /// False without a login, because the ledger itself is not encrypted then.
+    encrypted: bool,
     last_result: Option<BackupResult>,
     /// There are backups, but none from the last 48 hours.
     overdue: bool,
@@ -147,6 +149,7 @@ fn backups_view(state: &AppState) -> BackupsView {
         timezone: state.runtime_snapshot().timezone,
         keep: settings.keep,
         folder: dir.display().to_string(),
+        encrypted: !state.vault.insecure(),
         last_result: state.backup.last_result(),
         overdue: is_overdue(dir),
         backups: files

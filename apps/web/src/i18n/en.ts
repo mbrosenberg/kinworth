@@ -337,6 +337,7 @@ export const en: Messages = {
   backups: {
     title: "Backups",
     intro: "Automatic backups are encrypted and go to {folder}. Unless you set another folder, this is the same disk as the ledger. So keep a backup on another device as well.",
+    introPlaintext: "This server runs in the test mode without a sign-in. The ledger and the automatic backups in {folder} are not encrypted. Anyone who can open the files sees all data. Delete these backups if you encrypt the ledger later.",
     enabled: "Write a backup automatically every day",
     time: "Time ({timezone})",
     keep: "Backups to keep",

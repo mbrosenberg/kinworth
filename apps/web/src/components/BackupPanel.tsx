@@ -76,7 +76,9 @@ export function BackupPanel() {
       {view ? (
         <>
           <BackupState view={view} />
-          <p className="break-words text-sm text-muted">{t("backups.intro", { folder: view.folder })}</p>
+          <p className="break-words text-sm text-muted">
+            {t(view.encrypted ? "backups.intro" : "backups.introPlaintext", { folder: view.folder })}
+          </p>
           <form
             className="flex flex-col gap-4"
             onSubmit={(event) => {

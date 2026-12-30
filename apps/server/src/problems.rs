@@ -47,6 +47,8 @@ struct Log {
 #[derive(Default)]
 struct Inner {
     log: Log,
+    /// A price refresh worked since the start, so older failures no longer count.
+    refreshed: bool,
     /// The log as the ledger holds it. Nothing until it was read.
     stored: Option<Log>,
 }
@@ -74,7 +76,9 @@ impl Problems {
     /// Count price refreshes that failed in a row.
     pub(crate) fn refresh_finished(&self, ok: bool) {
         let failed = {
-            let log = &mut self.inner().log;
+            let mut inner = self.inner();
+            inner.refreshed |= ok;
+            let log = &mut inner.log;
             log.failed_refreshes = if ok { 0 } else { log.failed_refreshes + 1 };
             log.failed_refreshes
         };
@@ -129,7 +133,14 @@ impl Problems {
                 .or_insert_with(|| before.clone());
             entry.reported_at = entry.reported_at.or(before.reported_at);
         }
-        inner.log.failed_refreshes += stored.failed_refreshes;
+        if !inner.refreshed {
+            inner.log.failed_refreshes += stored.failed_refreshes;
+            // A failure since the start continues the ones from before.
+            let failed = inner.log.failed_refreshes;
+            if let Some(entry) = inner.log.entries.get_mut(&Problem::PricesFailed) {
+                entry.lasts = failed >= REFRESHES_UNTIL_PROBLEM;
+            }
+        }
         inner.stored = Some(stored);
     }
 
@@ -213,6 +224,47 @@ mod tests {
         assert_eq!(report(&problems, noon()), [(prices, News::Started)]);
         problems.refresh_finished(true);
         assert_eq!(report(&problems, noon()), [(prices, News::Solved)]);
+    }
+
+    /// The log of an outage, as the ledger holds it at the next start.
+    fn log_with_failed_refreshes(count: u32) -> String {
+        let before = Problems::default();
+        before.load(None);
+        for _ in 0..count {
+            before.refresh_finished(false);
+        }
+        report(&before, noon());
+        let mut stored = String::new();
+        before
+            .save(|raw| {
+                stored = raw.to_string();
+                Ok(())
+            })
+            .unwrap();
+        stored
+    }
+
+    #[test]
+    fn failures_from_before_a_restart_only_count_until_a_refresh_works() {
+        let prices = Problem::PricesFailed;
+        let after = Problems::default();
+        after.refresh_finished(true);
+        after.load(Some(&log_with_failed_refreshes(3)));
+        assert_eq!(report(&after, noon()), [(prices, News::Solved)]);
+        after.refresh_finished(false);
+        assert_eq!(report(&after, noon()), [], "a single failure");
+
+        let after = Problems::default();
+        after.refresh_finished(false);
+        after.load(Some(&log_with_failed_refreshes(3)));
+        assert_eq!(report(&after, noon()), [], "still the same outage");
+        after.refresh_finished(true);
+        assert_eq!(report(&after, noon()), [(prices, News::Solved)]);
+
+        let after = Problems::default();
+        after.refresh_finished(false);
+        after.load(Some(&log_with_failed_refreshes(2)));
+        assert_eq!(report(&after, noon()), [(prices, News::Started)]);
     }
 
     #[test]

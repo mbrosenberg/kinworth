@@ -534,6 +534,8 @@ export interface AdminBackupSettings {
 export interface AdminBackups extends AdminBackupSettings {
   timezone: string;
   folder: string;
+  /** False in the test mode without a login, where the ledger is readable as well. */
+  encrypted: boolean;
   lastResult: { ok: boolean; at: string; detail: string | null } | null;
   /** There are backups, but none from the last 48 hours. */
   overdue: boolean;

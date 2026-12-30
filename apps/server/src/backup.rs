@@ -17,8 +17,14 @@ const NAME_START: &str = "kinworth-backup-";
 const NAME_END: &str = ".tar";
 const NAME_STAMP: &str = "%Y%m%dT%H%M%SZ";
 
-/// Name of an archive until it is complete. A crash leaves at most this one behind.
+/// Name of an archive until it is complete. A crash leaves at most this one in
+/// the backup folder.
 const PARTIAL_NAME: &str = ".kinworth-backup.partial";
+
+/// Start of the folder next to the ledger that holds its copy while an archive is
+/// written. A few random letters and digits follow.
+const WORK_START: &str = ".kinworth-backup-";
+const WORK_RANDOM: usize = 6;
 
 /// One finished archive in the backup folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +45,8 @@ pub struct BackupRuntime {
 
 struct Live {
     settings: BackupSettings,
+    /// False while `settings` are only the starting values.
+    from_ledger: bool,
     last_result: Option<BackupResult>,
 }
 
@@ -50,6 +58,7 @@ impl BackupRuntime {
             writing: Mutex::new(()),
             live: Mutex::new(Live {
                 settings: config.defaults.clone(),
+                from_ledger: false,
                 last_result: None,
             }),
         }
@@ -61,6 +70,7 @@ impl BackupRuntime {
         let stored = kinworth_core::load_backup_result(conn)?;
         let mut live = lock(&self.live);
         live.settings = settings;
+        live.from_ledger = true;
         live.last_result = live.last_result.take().or(stored);
         Ok(())
     }
@@ -73,12 +83,25 @@ impl BackupRuntime {
         lock(&self.live).settings.clone()
     }
 
+    /// Settings for the automatic backups. Nothing until they were read from the
+    /// ledger, which may say something else than the starting values.
+    pub(crate) fn schedule(&self) -> Option<BackupSettings> {
+        let live = lock(&self.live);
+        live.from_ledger.then(|| live.settings.clone())
+    }
+
     pub(crate) fn apply(&self, settings: BackupSettings) {
-        lock(&self.live).settings = settings;
+        let mut live = lock(&self.live);
+        live.settings = settings;
+        live.from_ledger = true;
     }
 
     pub(crate) fn last_result(&self) -> Option<BackupResult> {
         lock(&self.live).last_result.clone()
+    }
+
+    fn last_failed(&self) -> bool {
+        self.last_result().is_some_and(|last| !last.ok)
     }
 }
 
@@ -121,9 +144,11 @@ pub(crate) fn run_backup(state: &AppState) -> Result<BackupFile> {
 }
 
 /// Write a backup when the newest one is older than a day, because the server
-/// was down, locked, or could not write.
+/// was down or locked, or when the last run failed.
 pub(crate) fn catch_up(state: &AppState) {
-    if newest_is_older_than(state.backup.dir(), Duration::hours(26), Utc::now()) {
+    if state.backup.last_failed()
+        || newest_is_older_than(state.backup.dir(), Duration::hours(26), Utc::now())
+    {
         // The failure is logged and kept by the run itself.
         let _ = run_backup(state);
     } else {
@@ -142,8 +167,9 @@ fn note_backup_health(state: &AppState) {
     if !state.backup.settings().enabled {
         return forget_problems(state);
     }
-    let failed = state.backup.last_result().is_some_and(|last| !last.ok);
-    state.problems.set(Problem::BackupFailed, failed);
+    state
+        .problems
+        .set(Problem::BackupFailed, state.backup.last_failed());
     state
         .problems
         .set(Problem::BackupOverdue, is_overdue(state.backup.dir()));
@@ -314,6 +340,32 @@ fn check_archive(path: &Path, required: &[PathBuf]) -> Result<()> {
     }
 }
 
+/// Remove copies of the ledger that a crash or a power failure left next to it.
+///
+/// Only for the start of the server, when no archive is being written yet.
+pub(crate) fn remove_leftovers(db_path: &Path) {
+    let Ok(entries) = std::fs::read_dir(kinworth_core::db_dir(db_path)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // This does not follow links.
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_dir || !entry.file_name().to_str().is_some_and(is_work_dir) {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => tracing::info!("removed the rest of an interrupted backup"),
+            Err(err) => tracing::warn!("could not remove an interrupted backup: {err}"),
+        }
+    }
+}
+
+fn is_work_dir(name: &str) -> bool {
+    name.strip_prefix(WORK_START).is_some_and(|random| {
+        random.len() == WORK_RANDOM && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
 /// Write one archive with everything a restore needs, except for what OpenBao holds.
 ///
 /// The key file only holds the wrapped key. The OpenBao settings go in without
@@ -322,7 +374,8 @@ pub(crate) fn write_archive<W: Write>(vault: &Vault, out: W) -> Result<W> {
     let db_path = vault.db_path();
     // Created with mode 0700 next to the ledger and removed on drop, also after an error.
     let dir = tempfile::Builder::new()
-        .prefix(".kinworth-backup-")
+        .prefix(WORK_START)
+        .rand_bytes(WORK_RANDOM)
         .tempdir_in(kinworth_core::db_dir(db_path))?;
     let copy = dir.path().join("ledger.db");
     vault.backup_to(&copy)?;
@@ -478,6 +531,83 @@ mod tests {
         assert!(newest_is_older_than(dir.path(), old, at(4)));
         assert!(newest_is_older_than(dir.path(), old, at(1)));
         assert!(is_overdue(dir.path()));
+    }
+
+    #[test]
+    fn the_schedule_waits_for_the_settings_in_the_ledger() {
+        let conn = kinworth_core::open_in_memory().unwrap();
+        let off = BackupSettings {
+            enabled: false,
+            ..BackupSettings::default()
+        };
+        kinworth_core::save_backup_settings(&conn, &off).unwrap();
+        let runtime = BackupRuntime::new(&BackupConfig::beside(Path::new("ledger.db")));
+        assert!(runtime.settings().enabled);
+        assert_eq!(runtime.schedule(), None);
+        runtime.load(&conn).unwrap();
+        assert_eq!(runtime.schedule(), Some(off));
+    }
+
+    #[test]
+    fn a_failed_backup_is_tried_again_although_there_is_a_recent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::open_test_state(dir.path());
+        let written = || list_backups(state.backup.dir()).unwrap().len();
+        catch_up(&state);
+        assert_eq!(written(), 1);
+        catch_up(&state);
+        assert_eq!(written(), 1, "the newest one is recent");
+
+        lock(&state.backup.live).last_result = Some(BackupResult {
+            ok: false,
+            at: "2024-06-01T00:15:00Z".to_string(),
+            detail: None,
+        });
+        catch_up(&state);
+        assert_eq!(written(), 2);
+        catch_up(&state);
+        assert_eq!(written(), 2, "the last one was successful");
+    }
+
+    #[test]
+    fn a_start_removes_interrupted_backups_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in [".kinworth-backup-a1B2c3", ".kinworth-backup-old", "backups"] {
+            std::fs::create_dir(path(name)).unwrap();
+            std::fs::write(path(name).join("ledger.db"), "x").unwrap();
+        }
+        std::fs::write(path(".kinworth-backup-d4E5f6"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(path("backups"), path(".kinworth-backup-g7H8i9")).unwrap();
+
+        crate::open_test_state(dir.path());
+        assert!(!path(".kinworth-backup-a1B2c3").exists());
+        assert!(path(".kinworth-backup-old/ledger.db").exists());
+        assert!(path(".kinworth-backup-d4E5f6").exists());
+        assert!(path("backups/ledger.db").exists());
+        #[cfg(unix)]
+        assert!(path(".kinworth-backup-g7H8i9").is_symlink());
+
+        // What the archive uses today has to match what the start looks for.
+        let vault = Vault::open(path("ledger.db"), true).unwrap();
+        struct SeesWorkDir<'a>(&'a Path, bool);
+        impl Write for SeesWorkDir<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1 |= names(self.0)
+                    .iter()
+                    .any(|name| is_work_dir(name) && self.0.join(name).join("ledger.db").is_file());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(
+            write_archive(&vault, SeesWorkDir(dir.path(), false))
+                .unwrap()
+                .1
+        );
     }
 
     #[test]

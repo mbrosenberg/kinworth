@@ -50,6 +50,7 @@ pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Err
     if let Some(code) = config.setup_code.as_deref() {
         vault = vault.with_setup_code(code);
     }
+    backup::remove_leftovers(&config.db_path);
     if vault.is_unlocked() {
         if let Ok(refresh) = vault.refresh_ledger() {
             if let Ok(conn) = refresh.lock() {
@@ -160,4 +161,26 @@ fn requested_by(event: audit::Event, client: Option<audit::Client>) -> audit::Ev
         Some(client) => event.via(client).by_claimed(None),
         None => event,
     }
+}
+
+/// State of a server without a login on a new ledger in `dir`.
+#[cfg(test)]
+pub(crate) fn open_test_state(dir: &std::path::Path) -> AppState {
+    let db_path = dir.join("ledger.db");
+    state_from_config(&Config {
+        backup: BackupConfig::beside(&db_path),
+        db_path,
+        bind: "127.0.0.1:0".parse().unwrap(),
+        static_dir: dir.join("static"),
+        setup_code: None,
+        refresh_interval: None,
+        snapshot: SnapshotSchedule {
+            enabled: true,
+            time: "22:30".to_string(),
+            timezone: "Europe/Zurich".to_string(),
+        },
+        insecure_no_auth: true,
+        oidc: None,
+    })
+    .unwrap()
 }

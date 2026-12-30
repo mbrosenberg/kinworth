@@ -335,6 +335,7 @@ export const de = {
   backups: {
     title: "Backups",
     intro: "Automatische Backups sind verschlüsselt und liegen in {folder}. Ohne eigene Einstellung ist das derselbe Datenträger wie beim Buch. Bewahren Sie deshalb auch auf einem anderen Gerät ein Backup auf.",
+    introPlaintext: "Dieser Server läuft im Testmodus ohne Anmeldung. Das Buch und die automatischen Backups in {folder} sind nicht verschlüsselt. Wer die Dateien öffnen kann, sieht alle Daten. Löschen Sie diese Backups, wenn Sie das Buch später verschlüsseln.",
     enabled: "Jeden Tag automatisch ein Backup schreiben",
     time: "Uhrzeit ({timezone})",
     keep: "Anzahl Backups, die bleiben",

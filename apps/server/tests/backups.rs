@@ -9,7 +9,8 @@ use kinworth_server::AppState;
 use serde_json::{json, Value};
 
 use common::{
-    json_request, member_session, raw_request, setup_admin, setup_state, started_in, TEST_PASSWORD,
+    insecure_state, json_request, member_session, raw_request, setup_admin, setup_state,
+    started_in, TEST_PASSWORD,
 };
 
 async fn backups(state: &AppState, method: &str, body: Option<Value>, cookie: &str) -> Value {
@@ -40,6 +41,7 @@ async fn a_backup_is_written_listed_downloaded_and_restored() {
     assert_eq!(before["keep"], 14);
     assert_eq!(before["lastResult"], Value::Null);
     assert_eq!(before["overdue"], false);
+    assert_eq!(before["encrypted"], true);
     assert_eq!(before["backups"], json!([]));
 
     let after = backups(&state, "POST", None, &cookie).await;
@@ -89,6 +91,13 @@ async fn a_backup_is_written_listed_downloaded_and_restored() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn without_a_login_the_view_says_that_the_backups_are_not_encrypted() {
+    let (_dir, state) = insecure_state();
+    let view = backups(&state, "GET", None, "").await;
+    assert_eq!(view["encrypted"], false);
 }
 
 #[tokio::test]

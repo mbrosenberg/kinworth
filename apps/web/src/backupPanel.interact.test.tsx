@@ -19,6 +19,7 @@ const view: AdminBackups = {
   keep: 14,
   timezone: "Europe/Zurich",
   folder: "/data/backups",
+  encrypted: true,
   lastResult: { ok: true, at: "2024-06-01T00:15:02Z", detail: null },
   overdue: false,
   backups: [{ name: NAME, at: "2024-06-01T00:15:00Z", size: 2_400_000 }],
@@ -110,6 +111,15 @@ describe("backup settings", () => {
     assert.equal(alerts(host), "");
     const none = await renderPanel({ ...view, lastResult: null, backups: [] });
     assert.ok(none.textContent?.includes(de.backups.none));
+  });
+
+  it("does not call the backups of an unencrypted ledger encrypted", async () => {
+    const intro = (text: string) => text.replace("{folder}", view.folder);
+    const encrypted = await renderPanel(view);
+    assert.ok(encrypted.textContent?.includes(intro(de.backups.intro)));
+    const plaintext = await renderPanel({ ...view, encrypted: false });
+    assert.ok(plaintext.textContent?.includes(intro(de.backups.introPlaintext)));
+    assert.equal(plaintext.textContent?.includes(intro(de.backups.intro)), false);
   });
 });
 

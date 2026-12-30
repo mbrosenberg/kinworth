@@ -3,9 +3,11 @@
 //! Environment variables seed missing keys. Later writes from the admin
 //! console become the live values.
 
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::db_util::timestamp;
 use crate::error::{Error, Result};
 
 const APP_SETTINGS_SCHEMA: &str = "
@@ -22,6 +24,9 @@ pub const KEY_REFRESH_INTERVAL_HOURS: &str = "refresh_interval_hours";
 pub const KEY_SNAPSHOT_ENABLED: &str = "snapshot_enabled";
 pub const KEY_SNAPSHOT_TIME: &str = "snapshot_time";
 pub const KEY_SNAPSHOT_TZ: &str = "snapshot_tz";
+
+/// When an administrator last switched the daily snapshot on.
+const KEY_SNAPSHOT_ENABLED_AT: &str = "snapshot_enabled_at";
 
 /// Identity provider entered in the settings, as JSON.
 pub const KEY_OIDC_CLIENT: &str = "oidc_client";
@@ -121,6 +126,9 @@ pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<Ap
         KEY_REFRESH_INTERVAL_HOURS,
         &validated.refresh_interval_hours.to_string(),
     )?;
+    if validated.snapshot_enabled && read_bool(conn, KEY_SNAPSHOT_ENABLED)? == Some(false) {
+        upsert(conn, KEY_SNAPSHOT_ENABLED_AT, &timestamp())?;
+    }
     upsert(
         conn,
         KEY_SNAPSHOT_ENABLED,
@@ -129,6 +137,12 @@ pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<Ap
     upsert(conn, KEY_SNAPSHOT_TIME, &validated.snapshot_time)?;
     upsert(conn, KEY_SNAPSHOT_TZ, &validated.snapshot_tz)?;
     Ok(validated)
+}
+
+/// When the daily snapshot was switched on, or nothing if it was never off.
+pub fn snapshot_enabled_at(conn: &Connection) -> Result<Option<DateTime<Utc>>> {
+    ensure_app_settings_table(conn)?;
+    Ok(read_text(conn, KEY_SNAPSHOT_ENABLED_AT)?.and_then(|value| value.parse().ok()))
 }
 
 /// The identity provider entered in the settings, if there is one.
@@ -349,6 +363,26 @@ mod tests {
         let reloaded = load_or_seed_app_settings(&conn, &defaults()).unwrap();
         assert_eq!(reloaded.refresh_interval_hours, 6);
         assert_eq!(reloaded.oidc_provider_name, "Example IdP");
+    }
+
+    #[test]
+    fn remembers_when_the_daily_snapshot_was_switched_on() {
+        let conn = open_in_memory().unwrap();
+        let mut settings = load_or_seed_app_settings(&conn, &defaults()).unwrap();
+        save_app_settings(&conn, &settings).unwrap();
+        settings.snapshot_enabled = false;
+        save_app_settings(&conn, &settings).unwrap();
+        assert_eq!(snapshot_enabled_at(&conn).unwrap(), None, "never off");
+
+        settings.snapshot_enabled = true;
+        save_app_settings(&conn, &settings).unwrap();
+        let enabled_at = snapshot_enabled_at(&conn).unwrap().unwrap();
+        assert!((Utc::now() - enabled_at).num_seconds() < 60);
+
+        upsert(&conn, KEY_SNAPSHOT_ENABLED_AT, "2024-06-01T10:00:00Z").unwrap();
+        save_app_settings(&conn, &settings).unwrap();
+        let kept = snapshot_enabled_at(&conn).unwrap().unwrap();
+        assert_eq!(kept.to_rfc3339(), "2024-06-01T10:00:00+00:00", "was on");
     }
 
     #[test]

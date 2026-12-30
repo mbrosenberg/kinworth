@@ -535,7 +535,6 @@ pub(crate) fn ensure_runtime_ready(state: &AppState, password: Option<&str>) {
             runtime.apply_stored(&stored);
             runtime.oidc_client = stored_provider(conn);
         }
-        state.backup.load(conn)?;
         if let Some(config) = &state.oidc_env {
             if kinworth_core::link_users_to_issuer(conn, &config.issuer_url)? {
                 tracing::warn!(
@@ -547,6 +546,10 @@ pub(crate) fn ensure_runtime_ready(state: &AppState, password: Option<&str>) {
     });
     if let Err(err) = seeded {
         tracing::error!("could not prepare users and settings: {err}");
+    }
+    // Without this there are no automatic backups, so nothing above may prevent it.
+    if let Err(err) = with_ledger_core(state, |conn| state.backup.load(conn)) {
+        tracing::error!("could not read the backup settings: {err}");
     }
     store_waiting(state);
 }

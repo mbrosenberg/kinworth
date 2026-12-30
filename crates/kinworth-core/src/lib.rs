@@ -59,10 +59,10 @@ pub use accounts::{
 };
 pub use app_settings::{
     ensure_app_settings_table, link_users_to_issuer, load_oidc_client, load_or_seed_app_settings,
-    save_app_settings, save_oidc_client, validate_app_settings, AppSettings, AppSettingsDefaults,
-    OidcClientSettings, KEY_OIDC_CLIENT, KEY_OIDC_ENABLED, KEY_OIDC_PROVIDER_NAME,
-    KEY_REFRESH_INTERVAL_HOURS, KEY_SNAPSHOT_ENABLED, KEY_SNAPSHOT_TIME, KEY_SNAPSHOT_TZ,
-    MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS,
+    save_app_settings, save_oidc_client, snapshot_enabled_at, validate_app_settings, AppSettings,
+    AppSettingsDefaults, OidcClientSettings, KEY_OIDC_CLIENT, KEY_OIDC_ENABLED,
+    KEY_OIDC_PROVIDER_NAME, KEY_REFRESH_INTERVAL_HOURS, KEY_SNAPSHOT_ENABLED, KEY_SNAPSHOT_TIME,
+    KEY_SNAPSHOT_TZ, MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS,
 };
 pub use audit::{
     append_audit_events, list_audit_log, AuditAction, AuditEntry, AuditEvent, AuditOutcome,

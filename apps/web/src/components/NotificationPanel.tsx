@@ -104,6 +104,10 @@ export function NotificationPanel() {
   const test = () =>
     run(async () => {
       const answer = await testAdminNotifications(input());
+      if (answer.ok && stored?.failing) {
+        // Only the warning can be out of date. What is in the form stays.
+        setStored(await loadAdminNotifications());
+      }
       return { ok: answer.ok, text: t(TEST_RESULTS[answer.status], { status: String(answer.httpStatus ?? "") }) };
     });
 
