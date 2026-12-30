@@ -10,7 +10,12 @@ use crate::error::{Error, Result};
 
 /// Current time as the ledger stores it.
 pub(crate) fn timestamp() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    format_timestamp(Utc::now())
+}
+
+/// A time as the ledger stores it. Texts in this form sort by time.
+pub(crate) fn format_timestamp(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool> {

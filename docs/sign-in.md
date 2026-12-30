@@ -21,6 +21,8 @@ Every person can have a user with a password of their own. Administrators add th
 
 Everyone who can sign in sees the whole household. The person filter is a view and not a permission.
 
+The [audit log](audit-log.md) shows administrators who signed in and who changed a user.
+
 After a restart the ledger is locked. A user with a password can only sign in once somebody has unlocked it with the household password.
 
 ## Single sign-on

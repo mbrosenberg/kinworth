@@ -4,8 +4,10 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kinworth_core::AuditAction;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{Client, Event};
 use crate::auth::{
     clear_session_cookie, cookie_secure, session_token, set_session_cookie, LoginAttempt,
 };
@@ -132,6 +134,7 @@ fn session_response_for(
 
 pub(super) async fn setup(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<SetupBody>,
 ) -> ApiResult<Response> {
@@ -165,12 +168,20 @@ pub(super) async fn setup(
             "the setup is already complete",
         ));
     }
-    let attempt = begin_attempt(&state, HOUSEHOLD)?;
+    let guess = Guess {
+        account: HOUSEHOLD,
+        action: AuditAction::SetupCompleted,
+        method: "setup_code",
+        user: None,
+        client,
+    };
+    let attempt = begin_attempt(&state, &guess)?;
     if !state
         .vault
         .setup_code_matches(body.setup_code.as_deref().unwrap_or_default())
     {
-        return Err(reject_attempt(attempt, ApiError::invalid_setup_code()));
+        let error = ApiError::invalid_setup_code();
+        return Err(reject_attempt(&state, &guess, attempt, error));
     }
     attempt.succeeded();
     // Both modes store this password for the administrator. In OpenBao mode it
@@ -199,15 +210,14 @@ pub(super) async fn setup(
             )
         })??;
         ensure_runtime_ready(&state, Some(&password));
-        let user_id = bootstrap_session_user(&state, None)
-            .map(|user| user.id)
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "database",
-                    "the ledger is encrypted, but the administrator could not be created",
-                )
-            })?;
+        let user = bootstrap_session_user(&state, None).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database",
+                "the ledger is encrypted, but the administrator could not be created",
+            )
+        })?;
+        record_setup(&state, client, &user, mode);
         return Ok(session_response_for(
             &state,
             &headers,
@@ -216,7 +226,7 @@ pub(super) async fn setup(
                 state: VaultState::Unlocked,
                 authenticated: true,
             },
-            &user_id,
+            &user.id,
         ));
     }
     let recovery = tokio::task::spawn_blocking({
@@ -235,6 +245,7 @@ pub(super) async fn setup(
     .map_err(map_vault_error)?;
     ensure_runtime_ready(&state, Some(&password));
     let user_id = bootstrap_session_user(&state, None)
+        .inspect(|user| record_setup(&state, client, user, mode))
         .map(|user| user.id)
         .unwrap_or_default();
     Ok(session_response_for(
@@ -247,6 +258,14 @@ pub(super) async fn setup(
         },
         &user_id,
     ))
+}
+
+fn record_setup(state: &AppState, client: Client, user: &kinworth_core::User, mode: &str) {
+    Event::new(AuditAction::SetupCompleted)
+        .via(client)
+        .by(user)
+        .detail(format!("mode={mode}"))
+        .record(state);
 }
 
 fn openbao_gateway_error(err: crate::openbao::OpenBaoError) -> ApiError {
@@ -284,16 +303,57 @@ fn setup_openbao_kms(state: &AppState, timezone: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Reserve one guess for `account`, or refuse while the login is blocked.
-fn begin_attempt<'a>(state: &'a AppState, account: &str) -> ApiResult<LoginAttempt<'a>> {
-    state
-        .login_limiter
-        .attempt(account)
-        .ok_or_else(ApiError::too_many_attempts)
+/// A secret that somebody enters, as the login limiter and the audit log see it.
+struct Guess<'a> {
+    /// Username as typed, or [`HOUSEHOLD`].
+    account: &'a str,
+    /// What the right secret would do.
+    action: AuditAction,
+    method: &'static str,
+    /// The signed-in user, if there is one already.
+    user: Option<&'a kinworth_core::User>,
+    client: Client,
+}
+
+impl Guess<'_> {
+    fn record_failure(&self, state: &AppState, action: AuditAction, reason: &str) {
+        let event = Event::failed(action)
+            .via(self.client)
+            .detail(format!("method={}, reason={reason}", self.method));
+        match self.user {
+            Some(user) => event.by(user),
+            None => event.by_claimed(self.existing_username(state)),
+        }
+        .record(state);
+    }
+
+    /// The typed username, if it belongs to a user.
+    fn existing_username(&self, state: &AppState) -> Option<String> {
+        with_ledger_core(state, |conn| {
+            kinworth_core::find_user_by_username(conn, self.account)
+        })
+        .ok()
+        .flatten()
+        .map(|user| user.username)
+    }
+}
+
+/// Reserve one guess, or refuse while the login is blocked.
+fn begin_attempt<'a>(state: &'a AppState, guess: &Guess<'_>) -> ApiResult<LoginAttempt<'a>> {
+    state.login_limiter.attempt(guess.account).ok_or_else(|| {
+        guess.record_failure(state, AuditAction::SignInBlocked, "too_many_attempts");
+        ApiError::too_many_attempts()
+    })
 }
 
 /// Count a wrong secret. The guess that starts a lockout says so.
-fn reject_attempt(attempt: LoginAttempt<'_>, error: ApiError) -> ApiError {
+fn reject_attempt(
+    state: &AppState,
+    guess: &Guess<'_>,
+    attempt: LoginAttempt<'_>,
+    error: ApiError,
+) -> ApiError {
+    guess.record_failure(state, guess.action, &error.body.code);
     if attempt.failed() {
         ApiError::too_many_attempts()
     } else {
@@ -301,37 +361,40 @@ fn reject_attempt(attempt: LoginAttempt<'_>, error: ApiError) -> ApiError {
     }
 }
 
-/// Check a secret for `account` and count the result.
+/// Check a secret and count the result. A failure goes to the audit log.
 ///
 /// Call this inside the blocking task that does the check. A handler ends when
 /// its client hangs up, but the check goes on. Settled there, such a guess
 /// would never count.
 fn count_attempt<T>(
     state: &AppState,
-    account: &str,
+    guess: &Guess<'_>,
     check: impl FnOnce() -> kinworth_core::Result<T>,
 ) -> ApiResult<T> {
-    let attempt = begin_attempt(state, account)?;
-    match check() {
+    let attempt = begin_attempt(state, guess)?;
+    let error = match check() {
         Ok(value) => {
             attempt.succeeded();
-            Ok(value)
+            return Ok(value);
         }
         Err(
             err
             @ (kinworth_core::Error::InvalidPassword | kinworth_core::Error::InvalidRecoveryKey),
-        ) => Err(reject_attempt(attempt, map_vault_error(err))),
+        ) => return Err(reject_attempt(state, guess, attempt, map_vault_error(err))),
         Err(kinworth_core::Error::Encryption(detail))
             if crate::kms_mode_active(state.vault.db_path()) && detail.contains("OpenBao") =>
         {
-            Err(ApiError::openbao_locked())
+            ApiError::openbao_locked()
         }
-        Err(err) => Err(map_vault_error(err)),
-    }
+        Err(err) => map_vault_error(err),
+    };
+    guess.record_failure(state, guess.action, &error.body.code);
+    Err(error)
 }
 
 pub(super) async fn login(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
@@ -353,11 +416,34 @@ pub(super) async fn login(
     let locked = status.state == VaultState::Locked;
     let user = tokio::task::spawn_blocking({
         let state = state.clone();
-        move || {
+        move || -> ApiResult<_> {
             let username = username.as_deref();
-            count_attempt(&state, username.unwrap_or(HOUSEHOLD), || {
+            let method = if locked || username.is_none() {
+                "household_password"
+            } else {
+                "password"
+            };
+            let guess = Guess {
+                account: username.unwrap_or(HOUSEHOLD),
+                action: AuditAction::SignIn,
+                method,
+                user: None,
+                client,
+            };
+            let user = count_attempt(&state, &guess, || {
                 authenticate_login(&state, locked, username, &password, &timezone)
-            })
+            })?;
+            let event = |action| {
+                Event::new(action)
+                    .via(client)
+                    .by(&user)
+                    .detail(format!("method={method}"))
+            };
+            if locked {
+                event(AuditAction::LedgerUnlocked).record(&state);
+            }
+            event(AuditAction::SignIn).record(&state);
+            Ok(user)
         }
     })
     .await
@@ -409,6 +495,7 @@ fn authenticate_login(
 
 pub(super) async fn recover(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<RecoverBody>,
 ) -> ApiResult<Response> {
@@ -418,15 +505,27 @@ pub(super) async fn recover(
     if state.vault.status().state == VaultState::NeedsSetup {
         return Err(ApiError::setup_required());
     }
+    // Refused before the key is looked at, so it is no failed use of the key.
+    kinworth_core::validate_password(&body.new_password).map_err(map_vault_error)?;
     let timezone = state.snapshot.timezone.clone();
     let recovery_key = tokio::task::spawn_blocking({
         let state = state.clone();
         let recovery_key = body.recovery_key.clone();
         let new_password = body.new_password.clone();
-        move || {
-            count_attempt(&state, HOUSEHOLD, || {
+        move || -> ApiResult<_> {
+            let locked = !state.vault.is_unlocked();
+            let guess = Guess {
+                account: HOUSEHOLD,
+                action: AuditAction::RecoveryKeyUsed,
+                method: "recovery_key",
+                user: None,
+                client,
+            };
+            let recovery_key = count_attempt(&state, &guess, || {
                 state.vault.recover(&recovery_key, &new_password, &timezone)
-            })
+            })?;
+            record_recovery(&state, client, locked);
+            Ok(recovery_key)
         }
     })
     .await
@@ -454,22 +553,57 @@ pub(super) async fn recover(
     ))
 }
 
+/// The recovery key opens a session of the first administrator.
+fn record_recovery(state: &AppState, client: Client, was_locked: bool) {
+    let admin = with_ledger_core(state, kinworth_core::first_active_admin)
+        .ok()
+        .flatten();
+    let record = |action| {
+        let event = Event::new(action).via(client).detail("method=recovery_key");
+        match &admin {
+            Some(admin) => event.by(admin),
+            None => event.by_claimed(None),
+        }
+        .record(state);
+    };
+    if was_locked {
+        record(AuditAction::LedgerUnlocked);
+    }
+    record(AuditAction::RecoveryKeyUsed);
+}
+
 pub(super) async fn change_password(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<ChangePasswordBody>,
 ) -> ApiResult<StatusCode> {
     if crate::kms_mode_active(state.vault.db_path()) {
         return Err(ApiError::kms_mode());
     }
+    let user = current_user(&state, &headers)?;
+    kinworth_core::validate_password(&body.new_password).map_err(map_vault_error)?;
     tokio::task::spawn_blocking({
         let state = state.clone();
-        move || {
-            count_attempt(&state, HOUSEHOLD, || {
+        move || -> ApiResult<()> {
+            let guess = Guess {
+                account: HOUSEHOLD,
+                action: AuditAction::PasswordChanged,
+                method: "household_password",
+                user: Some(&user),
+                client,
+            };
+            count_attempt(&state, &guess, || {
                 state
                     .vault
                     .change_password(&body.current_password, &body.new_password)
-            })
+            })?;
+            Event::new(AuditAction::PasswordChanged)
+                .via(client)
+                .by(&user)
+                .detail("method=household_password")
+                .record(&state);
+            Ok(())
         }
     })
     .await
@@ -486,8 +620,18 @@ pub(super) async fn change_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(super) async fn logout(
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
     if let Some(token) = session_token(&headers) {
+        if let Ok(user) = current_user(&state, &headers) {
+            Event::new(AuditAction::SignOut)
+                .via(client)
+                .by(&user)
+                .record(&state);
+        }
         state.sessions.revoke(&token);
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -499,6 +643,7 @@ pub(super) async fn logout(State(state): State<AppState>, headers: HeaderMap) ->
 
 pub(super) async fn openbao_unlock(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     if !crate::kms_mode_active(state.vault.db_path()) {
@@ -508,7 +653,7 @@ pub(super) async fn openbao_unlock(
             "OpenBao unlock is only available in OpenBao KMS mode",
         ));
     }
-    crate::try_auto_unlock(&state).await;
+    crate::unlock_with_openbao(&state, Some(client)).await;
     if state.vault.status().state != VaultState::Unlocked {
         return Err(ApiError::openbao_locked());
     }
@@ -517,10 +662,20 @@ pub(super) async fn openbao_unlock(
     ))
 }
 
-pub(super) async fn lock_vault(State(state): State<AppState>) -> ApiResult<Response> {
+pub(super) async fn lock_vault(
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
     if crate::kms_mode_active(state.vault.db_path()) {
         return Err(ApiError::kms_mode());
     }
+    let user = current_user(&state, &headers)?;
+    // Before the lock, so it is stored in the ledger right away.
+    Event::new(AuditAction::LedgerLocked)
+        .via(client)
+        .by(&user)
+        .record(&state);
     state.sessions.clear_all();
     state.vault.lock().map_err(map_vault_error)?;
     // Its client secret comes from the ledger, so it leaves memory with the key.

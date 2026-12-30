@@ -7,12 +7,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
-use kinworth_core::OidcClientSettings;
+use kinworth_core::{AuditAction, OidcClientSettings};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::{admin_json, map_user_error, settings_view};
+use crate::audit::{Changes, Client, Event};
 use crate::auth::session_token;
-use crate::config::{OidcConfig, OidcConfigError};
+use crate::config::{OidcConfig, OidcConfigError, RuntimeSettings};
 use crate::error::{ApiError, ApiResult};
 use crate::oidc::{callback_redirect_uri, probe_provider, ProviderProbe};
 use crate::routes::{
@@ -52,11 +53,13 @@ struct ProbeView {
 /// Store the identity provider and use it at once.
 pub(crate) async fn put_admin_sso(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<SaveProviderBody>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     refuse_if_environment_wins(&state)?;
+    let before = state.runtime_settings();
     let config = provider_from(&state, body.provider)?;
     store(
         &state,
@@ -65,17 +68,30 @@ pub(crate) async fn put_admin_sso(
         body.enabled,
         &body.provider_name,
     )?;
+    let changes = provider_changes(&before, &state.runtime_settings());
+    if !changes.is_empty() {
+        Event::new(AuditAction::SsoProviderSaved)
+            .via(client)
+            .by(&actor)
+            .detail(changes.into_detail())
+            .record(&state);
+    }
     Ok(admin_json(settings_view(&state, &headers)))
 }
 
 /// Forget the identity provider together with its secret. The users stay.
 pub(crate) async fn delete_admin_sso(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     refuse_if_environment_wins(&state)?;
     store(&state, &headers, None, false, "SSO")?;
+    Event::new(AuditAction::SsoProviderRemoved)
+        .via(client)
+        .by(&actor)
+        .record(&state);
     Ok(admin_json(settings_view(&state, &headers)))
 }
 
@@ -111,6 +127,39 @@ pub(crate) async fn test_admin_sso(
         ),
     };
     Ok(admin_json(ProbeView { ok, status, detail }))
+}
+
+/// Names the changed fields. The addresses and lists stay out of the log, as
+/// the lists hold email addresses.
+fn provider_changes(before: &RuntimeSettings, after: &RuntimeSettings) -> Changes {
+    let stored = |runtime: &RuntimeSettings| {
+        let client = runtime.oidc_client.as_ref();
+        client.map(OidcConfig::to_settings).unwrap_or_default()
+    };
+    let mut changes = Changes::default();
+    changes.value("enabled", before.oidc_enabled, after.oidc_enabled);
+    changes.field(
+        "provider_name",
+        &before.oidc_provider_name,
+        &after.oidc_provider_name,
+    );
+    let (before, after) = (stored(before), stored(after));
+    changes.field("issuer_url", before.issuer_url, after.issuer_url);
+    changes.field(
+        "internal_issuer_url",
+        before.internal_issuer_url,
+        after.internal_issuer_url,
+    );
+    changes.field("client_id", before.client_id, after.client_id);
+    changes.field("client_secret", before.client_secret, after.client_secret);
+    changes.field("admin_groups", before.admin_groups, after.admin_groups);
+    changes.field("member_groups", before.member_groups, after.member_groups);
+    changes.field(
+        "allowed_emails",
+        before.allowed_emails,
+        after.allowed_emails,
+    );
+    changes
 }
 
 fn refuse_if_environment_wins(state: &AppState) -> ApiResult<()> {

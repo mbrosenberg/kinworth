@@ -8,11 +8,13 @@ use axum::Json;
 use chrono::Utc;
 use kinworth_core::{
     create_user, delete_user, list_users, save_app_settings, set_user_password, update_user,
-    validate_app_settings, AppSettings, UserCreate, UserUpdate,
+    validate_app_settings, AppSettings, AuditAction, UserCreate, UserUpdate,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{user_summary, Changes, Client, Event};
 use crate::auth::session_token;
+use crate::config::RuntimeSettings;
 use crate::error::{ApiError, ApiResult};
 use crate::oidc::callback_redirect_uri;
 use crate::openbao::{
@@ -107,10 +109,11 @@ pub(crate) async fn list_admin_users(
 
 pub(crate) async fn create_admin_user(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<CreateUserBody>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let user = with_ledger(&state, |conn| {
         create_user(
             conn,
@@ -127,17 +130,24 @@ pub(crate) async fn create_admin_user(
         )
         .map_err(map_user_error)
     })?;
+    Event::new(AuditAction::UserCreated)
+        .via(client)
+        .by(&actor)
+        .on(&user.username)
+        .detail(user_summary(&user))
+        .record(&state);
     Ok(admin_json_status(StatusCode::CREATED, user))
 }
 
 pub(crate) async fn patch_admin_user(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<UpdateUserBody>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
-    let (user, access_changed) = change_users(&state, |conn| {
+    let actor = require_admin(&state, &headers)?;
+    let (user, access_changed, changes) = change_users(&state, |conn| {
         let before = kinworth_core::get_user(conn, &id).map_err(map_user_error)?;
         let user = update_user(
             conn,
@@ -157,10 +167,19 @@ pub(crate) async fn patch_admin_user(
             || user.auth_mode != before.auth_mode
             || user.oidc_subject != before.oidc_subject
             || user.oidc_email != before.oidc_email;
-        Ok((user, access_changed))
+        let changes = Changes::of_user(&before, &user);
+        Ok((user, access_changed, changes))
     })?;
     if access_changed {
         revoke_sessions(&state, &headers, &id);
+    }
+    if !changes.is_empty() {
+        Event::new(AuditAction::UserChanged)
+            .via(client)
+            .by(&actor)
+            .on(&user.username)
+            .detail(changes.into_detail())
+            .record(&state);
     }
     Ok(admin_json(user))
 }
@@ -193,20 +212,27 @@ fn revoke_sessions(state: &AppState, headers: &HeaderMap, user_id: &str) {
 
 pub(crate) async fn set_admin_user_password(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<PasswordBody>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let user = with_ledger(&state, |conn| {
         set_user_password(conn, &id, &body.password).map_err(map_user_error)
     })?;
     revoke_sessions(&state, &headers, &id);
+    Event::new(AuditAction::PasswordReset)
+        .via(client)
+        .by(&actor)
+        .on(&user.username)
+        .record(&state);
     Ok(admin_json(user))
 }
 
 pub(crate) async fn delete_admin_user(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
@@ -218,10 +244,18 @@ pub(crate) async fn delete_admin_user(
             "the signed-in user cannot delete their own account",
         ));
     }
-    change_users(&state, |conn| {
-        delete_user(conn, &id).map_err(map_user_error)
+    let deleted = change_users(&state, |conn| {
+        let user = kinworth_core::get_user(conn, &id).map_err(map_user_error)?;
+        delete_user(conn, &id).map_err(map_user_error)?;
+        Ok(user)
     })?;
     revoke_sessions(&state, &headers, &id);
+    Event::new(AuditAction::UserDeleted)
+        .via(client)
+        .by(&actor)
+        .on(&deleted.username)
+        .detail(user_summary(&deleted))
+        .record(&state);
     let mut response = StatusCode::NO_CONTENT.into_response();
     no_store(&mut response);
     Ok(response)
@@ -237,11 +271,13 @@ pub(crate) async fn get_admin_settings(
 
 pub(crate) async fn put_admin_settings(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<SettingsBody>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let current = state.runtime_settings();
+    let before = current.clone();
     let incoming = AppSettings {
         oidc_enabled: body.oidc_enabled.unwrap_or(current.oidc_enabled),
         oidc_provider_name: body
@@ -275,19 +311,55 @@ pub(crate) async fn put_admin_settings(
             let _ = kinworth_core::set_snapshot_timezone(&conn, &validated.snapshot_tz);
         }
     }
+    let changes = settings_changes(&before, &state.runtime_settings());
+    if !changes.is_empty() {
+        Event::new(AuditAction::SettingsChanged)
+            .via(client)
+            .by(&actor)
+            .detail(changes.into_detail())
+            .record(&state);
+    }
     Ok(admin_json(settings_view(&state, &headers)))
+}
+
+fn settings_changes(before: &RuntimeSettings, after: &RuntimeSettings) -> Changes {
+    let mut changes = Changes::default();
+    changes.value("sso_enabled", before.oidc_enabled, after.oidc_enabled);
+    changes.field(
+        "sso_provider_name",
+        &before.oidc_provider_name,
+        &after.oidc_provider_name,
+    );
+    changes.value(
+        "refresh_interval_hours",
+        before.refresh_interval_hours,
+        after.refresh_interval_hours,
+    );
+    let (before, after) = (&before.snapshot, &after.snapshot);
+    changes.value("snapshot_enabled", before.enabled, after.enabled);
+    changes.value("snapshot_time", &before.time, &after.time);
+    changes.value("snapshot_tz", &before.timezone, &after.timezone);
+    changes
 }
 
 pub(crate) async fn download_admin_backup(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let stamp = backup_stamp(&state);
     let filename = format!("kinworth-backup-{stamp}.tar");
     let bytes = tokio::task::spawn_blocking({
         let state = state.clone();
-        move || write_backup(&state)
+        move || {
+            write_backup(&state).inspect(|_| {
+                Event::new(AuditAction::BackupDownloaded)
+                    .via(client)
+                    .by(&actor)
+                    .record(&state);
+            })
+        }
     })
     .await
     .map_err(|err| {
@@ -539,16 +611,24 @@ pub(crate) async fn test_admin_openbao(
 
 pub(crate) async fn enable_admin_openbao(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Json(body): Json<OpenBaoBody>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     if state.vault.status().state != VaultState::Unlocked {
         return Err(ApiError::locked(state_name_locked(&state)));
     }
     let view = tokio::task::spawn_blocking({
         let state = state.clone();
-        move || enable_openbao(&state, body)
+        move || {
+            enable_openbao(&state, body).inspect(|_| {
+                Event::new(AuditAction::OpenBaoEnabled)
+                    .via(client)
+                    .by(&actor)
+                    .record(&state);
+            })
+        }
     })
     .await
     .map_err(|err| {
@@ -563,14 +643,22 @@ pub(crate) async fn enable_admin_openbao(
 
 pub(crate) async fn disable_admin_openbao(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     body: Option<Json<OpenBaoDisableBody>>,
 ) -> ApiResult<Response> {
-    require_admin(&state, &headers)?;
+    let actor = require_admin(&state, &headers)?;
     let body = body.map(|Json(value)| value).unwrap_or_default();
     let view = tokio::task::spawn_blocking({
         let state = state.clone();
-        move || disable_openbao(&state, body)
+        move || {
+            disable_openbao(&state, body).inspect(|_| {
+                Event::new(AuditAction::OpenBaoDisabled)
+                    .via(client)
+                    .by(&actor)
+                    .record(&state);
+            })
+        }
     })
     .await
     .map_err(|err| {

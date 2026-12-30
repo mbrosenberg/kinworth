@@ -78,6 +78,7 @@ An importer for your broker's export is a good first contribution. [Contributing
 | --- | --- |
 | [Installation](docs/install.md) | Docker, Raspberry Pi, upgrade, remote access, troubleshooting |
 | [Configuration](docs/configuration.md) | Every setting and its default |
+| [Audit log](docs/audit-log.md) | Who signed in and what changed, also for a SIEM |
 | [Backup and restore](docs/backup.md) | What to keep, and how to get it back |
 | [Sign-in](docs/sign-in.md) | Passwords, users, and single sign-on |
 | [OpenBao](docs/openbao.md) | Unlock the ledger without a password after a restart |

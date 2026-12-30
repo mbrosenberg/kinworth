@@ -1693,3 +1693,81 @@ async fn a_username_opens_no_prepared_user_when_a_list_decides() {
     let finish = complete_oidc_login(&state).await;
     assert_eq!(finish.location(), "/?oidc_error=unauthorized");
 }
+
+#[tokio::test]
+async fn sso_sign_ins_and_what_they_change_are_in_the_audit_log() {
+    let groups = vec![MEMBER_GROUP.to_string()];
+    let (issuer, idp) =
+        start_mock_idp_with_groups("audit-subject", "audited@example.com", true, groups).await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    complete_oidc_login(&state).await;
+    *idp.groups.lock().unwrap() = vec![ADMIN_GROUP.to_string()];
+    let cookie = session_cookie(&complete_oidc_login(&state).await);
+    *idp.groups.lock().unwrap() = Vec::new();
+    let refused = complete_oidc_login(&state).await;
+    assert_eq!(refused.location(), "/?oidc_error=unauthorized");
+    let forged = "/api/auth/oidc/callback?code=x&state=forged";
+    request(state.clone(), "GET", forged, None, None).await;
+
+    let log = request(state, "GET", "/api/admin/audit", None, Some(&cookie)).await;
+    let text = |value: &Value| value.as_str().unwrap_or("-").to_string();
+    let recorded: Vec<String> = log.body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .skip(2)
+        .map(|entry| {
+            ["actor", "action", "outcome", "target", "detail"]
+                .map(|field| text(&entry[field]))
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            "- user_created success example.user method=sso, role=member, auth_mode=oidc",
+            "example.user sign_in success - method=sso",
+            "- user_changed success example.user method=sso, role=member->admin",
+            "example.user sign_in success - method=sso",
+            "example.user sign_in failure - method=sso, reason=unauthorized",
+            "unknown sign_in failure - method=sso, reason=invalid_state",
+        ]
+    );
+    assert!(!log.body.to_string().contains("audited@example.com"));
+}
+
+#[tokio::test]
+async fn sso_sign_ins_that_fail_at_the_start_are_in_the_audit_log() {
+    // Nothing listens on this port, like a provider that is down.
+    let (_dir, state) = setup_state_with_oidc(Some(oidc_config(
+        "http://127.0.0.1:1",
+        ALLOWED_SUB,
+        ALLOWED_EMAIL,
+    )));
+    setup_unlock_and_logout(&state).await;
+    let start = request(state.clone(), "GET", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.location(), "/?oidc_error=provider");
+    state.vault.lock().unwrap();
+    let start = request(state.clone(), "POST", "/api/auth/oidc/start", None, None).await;
+    assert_eq!(start.status, StatusCode::LOCKED);
+
+    let cookie = password_login(&state).await;
+    let log = request(state, "GET", "/api/admin/audit", None, Some(&cookie)).await;
+    let refused: Vec<_> = log.body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["outcome"] == "failure")
+        .map(|entry| ["actor", "action", "detail"].map(|field| entry[field].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            ["unknown", "sign_in", "method=sso, reason=vault_locked"],
+            ["unknown", "sign_in", "method=sso, reason=provider"],
+        ]
+    );
+}

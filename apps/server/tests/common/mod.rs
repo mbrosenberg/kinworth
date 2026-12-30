@@ -141,7 +141,7 @@ pub fn allow_user_updates(vault: &Vault) {
     execute(vault, "DROP TRIGGER block_user_updates;");
 }
 
-fn execute(vault: &Vault, sql: &str) {
+pub fn execute(vault: &Vault, sql: &str) {
     let ledger = vault.ledger().unwrap();
     let conn = ledger.lock().unwrap();
     conn.execute_batch(sql).unwrap();

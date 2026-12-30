@@ -9,6 +9,7 @@
 
 mod accounts;
 mod app_settings;
+mod audit;
 mod broker;
 mod cash;
 mod cashflow;
@@ -60,6 +61,10 @@ pub use app_settings::{
     OidcClientSettings, KEY_OIDC_CLIENT, KEY_OIDC_ENABLED, KEY_OIDC_PROVIDER_NAME,
     KEY_REFRESH_INTERVAL_HOURS, KEY_SNAPSHOT_ENABLED, KEY_SNAPSHOT_TIME, KEY_SNAPSHOT_TZ,
     MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS,
+};
+pub use audit::{
+    append_audit_events, list_audit_log, AuditAction, AuditEntry, AuditEvent, AuditOutcome,
+    AuditPage, AUDIT_PAGE_MAX,
 };
 pub use broker::{BrokerProfile, DepotCsvParser, ParsedStatement, SkippedRow, StatementParser};
 pub use cash::{

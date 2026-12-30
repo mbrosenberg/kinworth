@@ -831,3 +831,127 @@ async fn a_second_setup_leaves_the_openbao_mode_alone() {
     let (_, health, _) = json_request(state, "GET", "/api/health", None, None).await;
     assert_eq!(health["vaultKeyMode"], "openbao_kms");
 }
+
+#[tokio::test]
+async fn openbao_changes_and_unlocks_are_in_the_audit_log() {
+    let (address, mock) = start_mock(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = started_in(dir.path());
+    let cookie = setup_admin(&state).await;
+    let (status, _, _) = json_request(
+        state.clone(),
+        "POST",
+        "/api/admin/openbao/enable",
+        Some(enable_body(&address, "approle")),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    drop(state);
+
+    let state = started_in(dir.path());
+    mock.inner.lock().unwrap().sealed = true;
+    try_auto_unlock(&state).await;
+    mock.inner.lock().unwrap().sealed = false;
+    try_auto_unlock(&state).await;
+    let (_, _, cookie) = json_request(
+        state.clone(),
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "username": "admin", "password": TEST_PASSWORD })),
+        None,
+    )
+    .await;
+    let cookie = cookie_header(&cookie.unwrap());
+    let (status, _, _) = json_request(
+        state.clone(),
+        "POST",
+        "/api/admin/openbao/disable",
+        Some(disable_body()),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, log, _) = json_request(state, "GET", "/api/admin/audit", None, Some(&cookie)).await;
+    let recorded: Vec<String> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|entry| {
+            ["actor", "action", "outcome", "detail"]
+                .map(|field| entry[field].as_str().unwrap_or("-"))
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            "admin setup_completed success mode=local_password",
+            "admin openbao_enabled success -",
+            "- ledger_unlocked failure method=openbao, reason=openbao_sealed",
+            "- ledger_unlocked success method=openbao",
+            "admin sign_in success method=password",
+            "admin openbao_disabled success -",
+        ]
+    );
+    assert!(!log.to_string().contains(SECRET_ID));
+}
+
+#[tokio::test]
+async fn an_openbao_unlock_on_request_names_the_address() {
+    let (address, mock) = start_mock(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = started_in(dir.path());
+    let cookie = setup_admin(&state).await;
+    let (status, _, _) = json_request(
+        state.clone(),
+        "POST",
+        "/api/admin/openbao/enable",
+        Some(enable_body(&address, "approle")),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    drop(state);
+
+    let state = started_in(dir.path());
+    let unlock = || {
+        let request = axum::http::Request::post("/api/auth/openbao-unlock")
+            .header("x-forwarded-for", "203.0.113.9")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        tower::ServiceExt::oneshot(kinworth_server::app(state.clone()), request)
+    };
+    mock.inner.lock().unwrap().sealed = true;
+    assert_eq!(unlock().await.unwrap().status(), StatusCode::LOCKED);
+    mock.inner.lock().unwrap().sealed = false;
+    assert_eq!(unlock().await.unwrap().status(), StatusCode::OK);
+    let (_, _, cookie) = json_request(
+        state.clone(),
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "username": "admin", "password": TEST_PASSWORD })),
+        None,
+    )
+    .await;
+    let cookie = cookie_header(&cookie.unwrap());
+    let (_, log, _) = json_request(state, "GET", "/api/admin/audit", None, Some(&cookie)).await;
+    let unlocks: Vec<_> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"] == "ledger_unlocked")
+        .map(|entry| {
+            ["actor", "outcome", "forwardedFor"].map(|field| entry[field].as_str().unwrap_or("-"))
+        })
+        .collect();
+    assert_eq!(
+        unlocks,
+        [
+            ["unknown", "success", "203.0.113.9"],
+            ["unknown", "failure", "203.0.113.9"],
+        ]
+    );
+}

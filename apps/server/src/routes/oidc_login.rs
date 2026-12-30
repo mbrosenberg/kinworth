@@ -6,8 +6,10 @@ use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kinworth_core::AuditAction;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{user_summary, Changes, Client, Event};
 use crate::auth::{cookie_secure, set_session_cookie};
 use crate::config::OidcConfig;
 use crate::error::ApiError;
@@ -45,21 +47,27 @@ struct PreparedOidcStart {
     cookie: axum::http::HeaderValue,
 }
 
-pub(super) async fn oidc_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match prepare_oidc_start(&state, &headers).await {
+pub(super) async fn oidc_start(
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
+    match begin_oidc_start(&state, client, &headers).await {
         Ok(prepared) => with_no_store(redirect_with_cookies(
             &prepared.authorization_url,
             [prepared.cookie],
         )),
         Err(OidcStartFailure::Disabled) => with_no_store(oidc_disabled_response()),
-        Err(OidcStartFailure::VaultLocked) => oidc_error_redirect("vault_locked"),
-        Err(OidcStartFailure::InvalidRequest) => oidc_error_redirect("invalid_request"),
-        Err(OidcStartFailure::Provider) => oidc_error_redirect("provider"),
+        Err(failure) => oidc_error_redirect(failure.reason()),
     }
 }
 
-pub(super) async fn oidc_start_post(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match prepare_oidc_start(&state, &headers).await {
+pub(super) async fn oidc_start_post(
+    State(state): State<AppState>,
+    client: Client,
+    headers: HeaderMap,
+) -> Response {
+    match begin_oidc_start(&state, client, &headers).await {
         Ok(prepared) => {
             let mut response = Json(OidcStartView {
                 authorization_url: prepared.authorization_url,
@@ -75,6 +83,15 @@ pub(super) async fn oidc_start_post(State(state): State<AppState>, headers: Head
 }
 
 impl OidcStartFailure {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::VaultLocked => "vault_locked",
+            Self::InvalidRequest => "invalid_request",
+            Self::Provider => "provider",
+        }
+    }
+
     fn into_json_response(self) -> Response {
         match self {
             Self::Disabled => oidc_disabled_response(),
@@ -105,6 +122,26 @@ fn oidc_disabled_response() -> Response {
         "OIDC is not enabled",
     )
     .into_response()
+}
+
+/// Record a failed sign-in, before or after the visit to the provider.
+fn record_refusal(state: &AppState, client: Client, reason: &str, username: Option<String>) {
+    Event::failed(AuditAction::SignIn)
+        .via(client)
+        .by_claimed(username)
+        .detail(format!("method=sso, reason={reason}"))
+        .record(state);
+}
+
+/// Prepare the visit to the provider. A failure goes to the audit log.
+async fn begin_oidc_start(
+    state: &AppState,
+    client: Client,
+    headers: &HeaderMap,
+) -> Result<PreparedOidcStart, OidcStartFailure> {
+    prepare_oidc_start(state, headers)
+        .await
+        .inspect_err(|failure| record_refusal(state, client, failure.reason(), None))
 }
 
 async fn prepare_oidc_start(
@@ -193,9 +230,14 @@ async fn prepare_oidc_start(
 
 pub(super) async fn oidc_callback(
     State(state): State<AppState>,
+    client: Client,
     headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
 ) -> Response {
+    let refuse = |reason: &str, username: Option<String>| {
+        record_refusal(&state, client, reason, username);
+        oidc_error_redirect(reason)
+    };
     let host = request_host(&headers);
     let scheme = request_scheme(&headers);
     // A provider from the settings is only known while the ledger is open.
@@ -206,7 +248,7 @@ pub(super) async fn oidc_callback(
             outcome = "vault_locked",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("vault_locked");
+        return refuse("vault_locked", None);
     }
     if !oidc_login_enabled(&state) {
         tracing::warn!(
@@ -215,7 +257,7 @@ pub(super) async fn oidc_callback(
             outcome = "oidc_disabled",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("disabled");
+        return refuse("disabled", None);
     }
     let Some(config) = state.oidc_config() else {
         tracing::warn!(
@@ -224,7 +266,7 @@ pub(super) async fn oidc_callback(
             outcome = "oidc_disabled",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("disabled");
+        return refuse("disabled", None);
     };
     if let Some(error) = query.error.as_deref().filter(|value| !value.is_empty()) {
         tracing::warn!(
@@ -234,7 +276,7 @@ pub(super) async fn oidc_callback(
             error = %redact_oidc_diagnostic(error),
             "OIDC callback failed"
         );
-        return oidc_error_redirect("provider");
+        return refuse("provider", None);
     }
     let Some(query_state) = query.state.as_deref().filter(|value| !value.is_empty()) else {
         tracing::warn!(
@@ -244,7 +286,7 @@ pub(super) async fn oidc_callback(
             reason = "missing_query_state",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("invalid_state");
+        return refuse("invalid_state", None);
     };
     let Some(cookie_state) = oidc_state_cookie(&headers) else {
         tracing::warn!(
@@ -254,7 +296,7 @@ pub(super) async fn oidc_callback(
             reason = "missing_cookie",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("invalid_state");
+        return refuse("invalid_state", None);
     };
     if cookie_state != query_state {
         tracing::warn!(
@@ -264,7 +306,7 @@ pub(super) async fn oidc_callback(
             reason = "mismatched_cookie",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("invalid_state");
+        return refuse("invalid_state", None);
     }
     let Some((nonce, code_verifier, redirect_uri)) = state.oidc_pending.take(query_state) else {
         tracing::warn!(
@@ -274,7 +316,7 @@ pub(super) async fn oidc_callback(
             reason = "unknown_or_expired",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("invalid_state");
+        return refuse("invalid_state", None);
     };
     let Some(code) = query.code.as_deref().filter(|value| !value.is_empty()) else {
         tracing::warn!(
@@ -283,7 +325,7 @@ pub(super) async fn oidc_callback(
             outcome = "invalid_request",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("invalid_request");
+        return refuse("invalid_request", None);
     };
     let exchanged = tokio::task::spawn_blocking({
         let config = config.clone();
@@ -313,7 +355,7 @@ pub(super) async fn oidc_callback(
                 error = %redact_oidc_diagnostic(&err),
                 "OIDC callback failed"
             );
-            return oidc_error_redirect("provider");
+            return refuse("provider", None);
         }
         Err(err) => {
             tracing::warn!(
@@ -323,7 +365,7 @@ pub(super) async fn oidc_callback(
                 error = %redact_oidc_diagnostic(&err.to_string()),
                 "OIDC callback failed"
             );
-            return oidc_error_redirect("provider");
+            return refuse("provider", None);
         }
     };
     if state.vault.status().state != VaultState::Unlocked {
@@ -333,22 +375,23 @@ pub(super) async fn oidc_callback(
             outcome = "vault_locked",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("vault_locked");
+        return refuse("vault_locked", None);
     }
-    let Some(token) = authorize_oidc_user(&state, &config, &identity) else {
+    let Some(signed_in) = authorize_oidc_user(&state, &config, &identity) else {
         tracing::warn!(
             host,
             scheme,
             outcome = "unauthorized",
             "OIDC callback rejected"
         );
-        return oidc_error_redirect("unauthorized");
+        return refuse("unauthorized", refused_username(&state, &identity));
     };
     tracing::info!(host, scheme, outcome = "succeeded", "OIDC login succeeded");
+    signed_in.record(&state, client);
     redirect_with_cookies(
         "/",
         [
-            set_session_cookie(&token, cookie_secure(&headers)),
+            set_session_cookie(&signed_in.token, cookie_secure(&headers)),
             clear_oidc_state_cookie(),
         ],
     )
@@ -477,6 +520,50 @@ fn oidc_provider_name(state: &AppState) -> String {
         .unwrap_or_else(|_| "SSO".to_string())
 }
 
+/// A session opened through the identity provider.
+struct SsoSignIn {
+    token: String,
+    user: kinworth_core::User,
+    /// The user before this sign-in, unless it is a new one.
+    before: Option<kinworth_core::User>,
+}
+
+impl SsoSignIn {
+    /// Record the sign-in, and what the provider changed about the user.
+    fn record(&self, state: &AppState, client: Client) {
+        let by_provider = |action, detail: String| {
+            Event::new(action)
+                .on(&self.user.username)
+                .detail(format!("method=sso, {detail}"))
+                .record(state);
+        };
+        match &self.before {
+            None => by_provider(AuditAction::UserCreated, user_summary(&self.user)),
+            Some(before) => {
+                let changes = Changes::of_user(before, &self.user);
+                if !changes.is_empty() {
+                    by_provider(AuditAction::UserChanged, changes.into_detail());
+                }
+            }
+        }
+        Event::new(AuditAction::SignIn)
+            .via(client)
+            .by(&self.user)
+            .detail("method=sso")
+            .record(state);
+    }
+}
+
+/// Username of the account this identity belongs to, although it may not sign in.
+fn refused_username(state: &AppState, identity: &OidcIdentity) -> Option<String> {
+    with_ledger_core(state, |conn| {
+        kinworth_core::find_oidc_account(conn, &identity.subject, identity.verified_email())
+    })
+    .ok()
+    .flatten()
+    .map(|user| user.username)
+}
+
 /// Match the identity with a user and open a session for it.
 ///
 /// All of it happens under the ledger lock, like a change of the provider. So a
@@ -486,17 +573,22 @@ fn authorize_oidc_user(
     state: &AppState,
     config: &OidcConfig,
     identity: &OidcIdentity,
-) -> Option<String> {
+) -> Option<SsoSignIn> {
     with_ledger_core(state, |conn| {
         if !oidc_login_enabled(state) || state.oidc_config().as_ref() != Some(config) {
             return Err(kinworth_core::Error::InvalidPassword);
         }
+        let known = kinworth_core::list_users(conn)?;
         let user = if config.group_mapping_enabled() {
             authorize_oidc_group_user(conn, config, identity)?
         } else {
             authorize_oidc_listed_user(conn, config, identity)?
         };
-        Ok(state.sessions.issue_for(&user.id))
+        Ok(SsoSignIn {
+            token: state.sessions.issue_for(&user.id),
+            before: known.into_iter().find(|known| known.id == user.id),
+            user,
+        })
     })
     .ok()
 }

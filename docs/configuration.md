@@ -13,7 +13,8 @@ Every setting is an environment variable, and most also have a flag. `kinworth-s
 | `KINWORTH_BIND` | `0.0.0.0:8080` | Address and port |
 | `KINWORTH_STATIC_DIR` | `apps/web/dist` | Folder with the built dashboard |
 | `KINWORTH_SETUP_CODE` | random | Code for the first setup, at least 8 letters or digits. A random code is written to the log. |
-| `RUST_LOG` | `info` | Detail of the log, for example `debug` |
+| `RUST_LOG` | `info` | Detail of the log, for example `debug`. Audit events are always written. |
+| `KINWORTH_LOG_FORMAT` | `text` | `json` writes one JSON object per line, for a log collector. See [Audit log](audit-log.md#forward-it-to-a-siem). |
 | `KINWORTH_INSECURE_NO_AUTH` | `false` | Opens an unencrypted ledger without any sign-in. For automated tests only. |
 
 The container image and the service file already set the first three.

@@ -29,6 +29,7 @@ use crate::admin::{
     enable_admin_openbao, get_admin_openbao, get_admin_settings, list_admin_users,
     patch_admin_user, put_admin_settings, set_admin_user_password, test_admin_openbao,
 };
+use crate::audit::{list_admin_audit, store_waiting, AuditTrail};
 use crate::auth::{session_token, LoginLimiter, SessionStore};
 use crate::config::{OidcConfig, RuntimeSettings, SnapshotSchedule};
 use crate::error::{ApiError, ApiResult};
@@ -88,6 +89,8 @@ pub struct AppState {
     pub runtime: Arc<Mutex<RuntimeSettings>>,
     /// OpenBao auto-unlock flags. Secrets stay on disk, never in API views.
     pub openbao: Arc<crate::openbao::OpenBaoRuntime>,
+    /// Audit events that wait for the ledger to open.
+    pub audit: Arc<AuditTrail>,
 }
 
 impl AppState {
@@ -267,6 +270,7 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/admin/sso", put(put_admin_sso).delete(delete_admin_sso))
         .route("/admin/sso/test", post(test_admin_sso))
+        .route("/admin/audit", get(list_admin_audit))
         .route("/admin/backup", get(download_admin_backup))
         .route("/admin/openbao", get(get_admin_openbao))
         .route("/admin/openbao/test", post(test_admin_openbao))
@@ -520,6 +524,7 @@ pub(crate) fn ensure_runtime_ready(state: &AppState, password: Option<&str>) {
     if let Err(err) = seeded {
         tracing::error!("could not prepare users and settings: {err}");
     }
+    store_waiting(state);
 }
 
 /// The identity provider from the settings. A broken one only costs SSO, so the

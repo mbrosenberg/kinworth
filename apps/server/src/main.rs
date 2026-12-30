@@ -1,23 +1,20 @@
 //! Kinworth home-network server.
 
+use std::net::SocketAddr;
+
 use clap::Parser;
 use kinworth_server::{
     app, run_healthcheck, spawn_daily_snapshot, spawn_refresh, state_from_config, try_auto_unlock,
-    Cli, Config, VaultState,
+    Cli, Config, LogFormat, VaultState,
 };
 use tokio::net::TcpListener;
 use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    start_log(cli.log_format);
     if cli.healthcheck {
         std::process::exit(run_healthcheck(&cli.bind));
     }
@@ -33,6 +30,19 @@ async fn main() {
     if let Err(err) = run(config).await {
         error!("{err}");
         std::process::exit(1);
+    }
+}
+
+/// `RUST_LOG` sets the detail. Audit events are written in any case.
+fn start_log(format: LogFormat) {
+    let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if let Ok(audit) = "audit=info".parse() {
+        filter = filter.add_directive(audit);
+    }
+    let log = tracing_subscriber::fmt().with_env_filter(filter);
+    match format {
+        LogFormat::Text => log.init(),
+        LogFormat::Json => log.json().init(),
     }
 }
 
@@ -52,7 +62,8 @@ async fn run(config: Config) -> Result<(), String> {
     if state.vault.status().state == VaultState::NeedsSetup {
         info!("setup code: {}", state.vault.setup_code());
     }
-    axum::serve(listener, app(state))
+    let service = app(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|err| err.to_string())

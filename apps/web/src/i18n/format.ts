@@ -113,6 +113,15 @@ export function formatDate(locale: Locale, isoDate: string): string {
   }).format(date);
 }
 
+/** Date and time of a UTC timestamp, on the clock of this device. */
+export function formatDateTime(locale: Locale, timestamp: string): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    return timestamp;
+  }
+  return new Intl.DateTimeFormat(DATE_LOCALES[locale], { dateStyle: "medium", timeStyle: "short" }).format(date);
+}
+
 const MONTHS: MessageKey[] = [
   "projection.monthShort1",
   "projection.monthShort2",
