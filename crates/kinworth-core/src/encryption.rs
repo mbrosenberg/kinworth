@@ -44,7 +44,7 @@ impl MasterKey {
     /// Generate a new master key from the operating system CSPRNG.
     pub fn generate() -> Self {
         let mut bytes = Zeroizing::new([0u8; MASTER_KEY_LEN]);
-        rand::thread_rng().fill_bytes(bytes.as_mut());
+        rand::rng().fill_bytes(bytes.as_mut());
         Self(bytes)
     }
 
@@ -78,7 +78,7 @@ impl RecoveryKey {
     /// Generate a new recovery key from the operating system CSPRNG.
     pub fn generate() -> Self {
         let mut bytes = Zeroizing::new([0u8; MASTER_KEY_LEN]);
-        rand::thread_rng().fill_bytes(bytes.as_mut());
+        rand::rng().fill_bytes(bytes.as_mut());
         Self(bytes)
     }
 
@@ -205,7 +205,7 @@ pub fn create_envelope(password: &str) -> Result<CreatedEnvelope> {
 /// and is not accepted as a household vault password while KMS mode is active.
 pub fn create_kms_envelope() -> Result<CreatedEnvelope> {
     let mut secret = Zeroizing::new([0u8; MASTER_KEY_LEN]);
-    rand::thread_rng().fill_bytes(secret.as_mut());
+    rand::rng().fill_bytes(secret.as_mut());
     let password = Zeroizing::new(BASE64.encode(secret.as_ref()));
     create_envelope_with_secret(password.as_str())
 }
@@ -337,8 +337,8 @@ fn sync_directory(dir: &Path) -> Result<()> {
 fn wrap_key(master_key: &MasterKey, secret: &[u8], params: &KdfParams) -> Result<KeyWrap> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut salt);
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    rand::rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut nonce_bytes);
     let wrapping_key = derive_wrapping_key(secret, &salt, params)?;
     let cipher = Aes256Gcm::new_from_slice(wrapping_key.as_ref())
         .map_err(|_| Error::Data("invalid wrapping key length".to_string()))?;
@@ -490,6 +490,21 @@ mod tests {
             t: 1,
             p: 1,
         }
+    }
+
+    /// Computed by argon2 0.5. Another result would lock every existing ledger.
+    #[test]
+    fn key_derivation_matches_an_earlier_argon2_release() {
+        let params = KdfParams {
+            m_kib: 1024,
+            t: 2,
+            p: 1,
+        };
+        let key = derive_wrapping_key(b"household-secret", &[7u8; 16], &params).unwrap();
+        assert_eq!(
+            hex::encode(key.as_ref()),
+            "a603424acfe4df2805ad7263c98bcafe47e6d333404a4df27db083f102f216e2"
+        );
     }
 
     fn envelope_with_fast_kdf(password: &str) -> CreatedEnvelope {

@@ -16,15 +16,15 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 kinworth-app = { path = "../../crates/kinworth-app" }
 kinworth-core = { path = "../../crates/kinworth-core" }
 hex = "0.4"
-jsonwebtoken = "9"
-rand = "0.8"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+rand = "0.9"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,7 +32,7 @@ sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs", "trace"] }
+tower-http = { version = "0.7", features = ["fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3", features = ["json"] }
@@ -40,9 +40,9 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["multipart"] }
-base64 = "0.22"
+base64 = "0.23"
 http-body-util = "0.1"
-jsonwebtoken = "9"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }

@@ -3,7 +3,8 @@
 //! Passwords are Argon2id hashes. The household vault password stays in
 //! `kinworth.key.json` and is independent of these rows.
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -576,10 +577,10 @@ pub fn first_active_admin(conn: &Connection) -> Result<Option<User>> {
 /// Hash a password with Argon2id.
 pub fn hash_password(password: &str) -> Result<String> {
     validate_password(password)?;
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+    // The crate draws a random 16-byte salt from the operating system.
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
+        .hash_password(password.as_bytes())
+        .map(|hash: PasswordHash| hash.to_string())
         .map_err(|err| Error::Data(format!("password hashing failed: {err}")))
 }
 
@@ -845,7 +846,7 @@ fn sanitize_username(raw: &str) -> String {
 
 fn new_id() -> String {
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
@@ -873,6 +874,17 @@ fn new_id() -> String {
 mod tests {
     use super::*;
     use crate::storage::open_in_memory;
+
+    /// Written by argon2 0.5. Stored passwords must survive an update of the crate.
+    #[test]
+    fn verifies_a_hash_from_an_earlier_argon2_release() {
+        let stored = "$argon2id$v=19$m=19456,t=2,p=1$BwcHBwcHBwcHBwcHBwcHBw$WirmphVnimpP5HzIWYfZ9UCqj+Mux3OTbyRAeZcYnPw";
+        assert!(verify_password("household-secret", stored));
+        assert!(!verify_password("another-secret", stored));
+        let fresh = hash_password("household-secret").unwrap();
+        assert!(fresh.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert!(verify_password("household-secret", &fresh));
+    }
 
     #[test]
     fn bootstrap_seeds_one_break_glass_admin() {
