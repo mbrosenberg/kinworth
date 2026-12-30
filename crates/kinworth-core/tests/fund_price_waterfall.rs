@@ -92,7 +92,7 @@ fn refresh_prices_an_unlisted_usd_fund_from_a_fallback_and_converts_to_chf() {
         HttpResponse {
             status: 200,
             body: format!(
-                r#"<span>Kursdaten</span><span>{dmy}</span><dt>NAV in USD</dt><dd>20.00</dd>"#
+                r#"<span>Kursdaten</span><span>{dmy}</span><dt>Kurs SIX Swiss Exchange in USD</dt><dd>20.10</dd><dt>NAV in USD</dt><dd>20.00</dd>"#
             ),
         },
     );
@@ -159,7 +159,7 @@ fn refresh_continues_after_one_holding_fails_every_provider() {
         HttpResponse {
             status: 200,
             body: format!(
-                r#"<span>Kursdaten</span><span>{dmy}</span><dt>Kurs</dt><dd>9.00</dd><dt>NAV in CHF</dt><dd>12.50</dd>"#
+                r#"<span>Kursdaten</span><span>{dmy}</span><dt>Kurs SIX Swiss Exchange in CHF</dt><dd>12.40</dd><dt>NAV in CHF</dt><dd>12.50</dd>"#
             ),
         },
     );

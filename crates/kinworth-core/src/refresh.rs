@@ -81,6 +81,7 @@ pub fn refresh_market_data(conn: &Connection, http: &impl MarketHttp) -> Result<
     let today = crate::settings::snapshot_today(conn)?;
     let aliases = crate::isin_alias::alias_map(conn)?;
     let retired = crate::isin_alias::aliased_from_isins(conn)?;
+    crate::fund_price::forget_misread_nav(conn)?;
     let mut isins = BTreeSet::new();
     for position in list_positions(conn)? {
         if position.shares.is_zero() {

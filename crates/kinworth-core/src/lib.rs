@@ -30,6 +30,7 @@ mod http;
 mod import_preview;
 mod institutions;
 mod isin_alias;
+mod listing_choice;
 mod listings;
 mod manual;
 mod model;
