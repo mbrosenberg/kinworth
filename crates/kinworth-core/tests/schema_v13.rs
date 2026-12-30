@@ -17,7 +17,7 @@ fn migrates_schema_v12_snapshots_without_losing_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 23);
+    assert_eq!(version, 24);
 
     for column in [
         "free_assets",

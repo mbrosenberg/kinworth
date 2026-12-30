@@ -465,13 +465,16 @@ pub fn validate_identity(
     Ok(identity)
 }
 
-/// Map OIDC groups to `admin` or `member`. Admin wins when both match.
+/// Map OIDC groups to a role. The strongest match wins: admin, member, viewer.
 pub fn resolve_group_role(config: &OidcConfig, groups: &[String]) -> Option<&'static str> {
     if group_list_matches(groups, &config.admin_groups) {
         return Some(kinworth_core::ROLE_ADMIN);
     }
     if group_list_matches(groups, &config.member_groups) {
         return Some(kinworth_core::ROLE_MEMBER);
+    }
+    if group_list_matches(groups, &config.viewer_groups) {
+        return Some(kinworth_core::ROLE_VIEWER);
     }
     None
 }
@@ -671,6 +674,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap()
         .unwrap()
@@ -782,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn group_role_prefers_admin_and_matches_case_insensitively() {
+    fn the_strongest_group_role_wins_and_case_does_not_matter() {
         let config = OidcConfig::parse(
             Some("https://idp.example.com"),
             None,
@@ -793,6 +797,7 @@ mod tests {
             None,
             Some("Kinworth-Admins"),
             Some("kinworth-users"),
+            Some("kinworth-viewers"),
             None,
         )
         .unwrap()
@@ -811,6 +816,17 @@ mod tests {
                 &["kinworth-users".into(), "kinworth-admins".into()]
             ),
             Some(kinworth_core::ROLE_ADMIN)
+        );
+        assert_eq!(
+            resolve_group_role(&config, &["Kinworth-Viewers".into()]),
+            Some(kinworth_core::ROLE_VIEWER)
+        );
+        assert_eq!(
+            resolve_group_role(
+                &config,
+                &["kinworth-viewers".into(), "kinworth-users".into()]
+            ),
+            Some(kinworth_core::ROLE_MEMBER)
         );
         assert_eq!(resolve_group_role(&config, &["other".into()]), None);
     }

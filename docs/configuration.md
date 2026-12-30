@@ -58,6 +58,7 @@ You can enter the identity provider under **Settings → SSO / OIDC** instead, a
 | `KINWORTH_OIDC_PROVIDER_NAME` | `SSO` | Name on the button, at most 40 characters |
 | `KINWORTH_OIDC_ADMIN_GROUPS` | unset | Groups that become administrators, separated by commas |
 | `KINWORTH_OIDC_MEMBER_GROUPS` | unset | Groups that become members |
+| `KINWORTH_OIDC_VIEWER_GROUPS` | unset | Groups that become viewers, who can only read |
 | `KINWORTH_OIDC_ALLOWED_SUBJECTS` | unset | Allowed `sub` values, when no groups are used |
 | `KINWORTH_OIDC_ALLOWED_EMAILS` | unset | Allowed verified email addresses, when no groups are used |
 | `KINWORTH_OIDC_SCOPES` | `openid profile email groups` | Requested scopes |

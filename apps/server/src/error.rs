@@ -31,6 +31,14 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "forbidden", "admin access required")
     }
 
+    pub fn read_only() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "read_only",
+            "this account may look at the ledger and not change it",
+        )
+    }
+
     pub fn invalid_password() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,

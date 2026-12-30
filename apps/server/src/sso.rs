@@ -30,6 +30,7 @@ pub(crate) struct ProviderBody {
     client_secret: String,
     admin_groups: Vec<String>,
     member_groups: Vec<String>,
+    viewer_groups: Vec<String>,
     allowed_emails: Vec<String>,
 }
 
@@ -187,6 +188,7 @@ fn provider_from(state: &AppState, body: ProviderBody) -> ApiResult<OidcConfig> 
         client_secret,
         admin_groups: body.admin_groups,
         member_groups: body.member_groups,
+        viewer_groups: body.viewer_groups,
         allowed_emails: body.allowed_emails,
     })
     .map_err(config_error)?;

@@ -24,7 +24,7 @@ fn dec(text: &str) -> Decimal {
 fn fresh_database_starts_at_version_15_without_accounts() {
     let path = tempfile_dir("fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
     assert!(list_ledger_accounts(&conn).unwrap().is_empty());
     assert!(list_crypto_holdings(&conn).unwrap().is_empty());
 }
@@ -41,7 +41,7 @@ fn migrates_schema_v14_in_place_without_losing_rows() {
     };
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
 
     // Three wallet accounts and one institution are added. Every other table keeps its rows.
     let after = row_counts(&conn);
@@ -210,7 +210,7 @@ fn migrates_schema_v14_in_place_without_losing_rows() {
 
     // Opening the upgraded file again changes nothing.
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 23);
+    assert_eq!(schema_version(&reopened), 24);
     let mut expected = after.clone();
     *expected.get_mut("net_worth_snapshots").unwrap() += 4;
     assert_eq!(row_counts(&reopened), expected);
@@ -327,7 +327,7 @@ fn migrates_the_same_coin_held_by_two_people_in_the_default_wallet() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
     let holdings = list_crypto_holdings(&conn).unwrap();
     assert_eq!(holdings.len(), 3);
     let (first, second, third) = (coin(&holdings, 1), coin(&holdings, 2), coin(&holdings, 3));

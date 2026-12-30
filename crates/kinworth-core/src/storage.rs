@@ -81,6 +81,7 @@ CREATE TABLE security_prices (
 );
 ";
 
+/// Schema version 24: `users.role` also accepts `viewer`. Every user is kept.
 /// Schema version 21: tax is a first-class cash-flow kind. Existing `Steuern`
 /// categories and their entries move in place. Existing ledger rows are never deleted.
 /// Schema version 20: `users` and `app_settings` for multi-user login, roles,
@@ -141,7 +142,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 ";
 
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Result of writing one parsed file into the ledger.
@@ -778,6 +779,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version < 23 {
         crate::historical_market::forget_pound_history(conn)?;
     }
+    ensure_v24(conn)?;
     set_schema_version(conn)
 }
 
@@ -880,6 +882,11 @@ fn ensure_v21(conn: &Connection) -> Result<()> {
 fn ensure_v22(conn: &Connection) -> Result<()> {
     crate::historical_market::ensure_historical_tables(conn)?;
     cash::ensure_cash_history(conn)
+}
+
+/// Accept the read-only role.
+fn ensure_v24(conn: &Connection) -> Result<()> {
+    crate::users::ensure_viewer_role(conn)
 }
 
 fn migrate_market_prices_v5(conn: &Connection) -> Result<()> {

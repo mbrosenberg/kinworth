@@ -62,6 +62,7 @@ pub struct OidcClientSettings {
     pub client_secret: String,
     pub admin_groups: Vec<String>,
     pub member_groups: Vec<String>,
+    pub viewer_groups: Vec<String>,
     pub allowed_emails: Vec<String>,
 }
 
@@ -412,6 +413,19 @@ mod tests {
         upsert(&conn, KEY_OIDC_CLIENT, "{\"clientSecret\":\"very-secret").unwrap();
         let err = load_oidc_client(&conn).unwrap_err().to_string();
         assert!(!err.contains("very-secret"), "{err}");
+    }
+
+    #[test]
+    fn a_provider_from_before_the_viewer_groups_still_loads() {
+        let conn = open_in_memory().unwrap();
+        let stored = r#"{"issuerUrl":"https://idp.example.com","internalIssuerUrl":"",
+            "clientId":"kinworth","clientSecret":"secret","adminGroups":["admins"],
+            "memberGroups":["family"],"allowedEmails":[]}"#;
+        ensure_app_settings_table(&conn).unwrap();
+        upsert(&conn, KEY_OIDC_CLIENT, stored).unwrap();
+        let client = load_oidc_client(&conn).unwrap().unwrap();
+        assert_eq!(client.member_groups, ["family"]);
+        assert!(client.viewer_groups.is_empty());
     }
 
     #[test]

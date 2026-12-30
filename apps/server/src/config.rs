@@ -94,6 +94,9 @@ pub struct Cli {
     /// Comma-separated OIDC groups that map to the member role.
     #[arg(long, env = "KINWORTH_OIDC_MEMBER_GROUPS")]
     pub oidc_member_groups: Option<String>,
+    /// Comma-separated OIDC groups that map to the read-only viewer role.
+    #[arg(long, env = "KINWORTH_OIDC_VIEWER_GROUPS")]
+    pub oidc_viewer_groups: Option<String>,
     /// OIDC scopes. Defaults to `openid profile email groups`.
     #[arg(long, env = "KINWORTH_OIDC_SCOPES")]
     pub oidc_scopes: Option<String>,
@@ -118,6 +121,7 @@ pub struct OidcConfig {
     pub allowed_emails: Vec<String>,
     pub admin_groups: Vec<String>,
     pub member_groups: Vec<String>,
+    pub viewer_groups: Vec<String>,
     pub scopes: String,
 }
 
@@ -143,9 +147,11 @@ pub enum OidcConfigError {
 }
 
 impl OidcConfig {
-    /// True when at least one admin or member group is configured.
+    /// True when at least one admin, member, or viewer group is configured.
     pub fn group_mapping_enabled(&self) -> bool {
-        !self.admin_groups.is_empty() || !self.member_groups.is_empty()
+        [&self.admin_groups, &self.member_groups, &self.viewer_groups]
+            .iter()
+            .any(|groups| !groups.is_empty())
     }
 
     /// Parse optional OIDC settings. Returns `Ok(None)` when the issuer is unset.
@@ -160,6 +166,7 @@ impl OidcConfig {
         allowed_emails: Option<&str>,
         admin_groups: Option<&str>,
         member_groups: Option<&str>,
+        viewer_groups: Option<&str>,
         scopes: Option<&str>,
     ) -> Result<Option<Self>, String> {
         let Some(issuer) = nonempty(issuer_url) else {
@@ -176,6 +183,7 @@ impl OidcConfig {
             allowed_emails: split_csv(allowed_emails),
             admin_groups: split_csv(admin_groups),
             member_groups: split_csv(member_groups),
+            viewer_groups: split_csv(viewer_groups),
             scopes: text(scopes),
         }
         .checked()
@@ -190,7 +198,7 @@ impl OidcConfig {
             ),
             OidcConfigError::ClientId => "OIDC is enabled (KINWORTH_OIDC_ISSUER_URL is set) but KINWORTH_OIDC_CLIENT_ID is missing".to_string(),
             OidcConfigError::ClientSecret => "OIDC is enabled (KINWORTH_OIDC_ISSUER_URL is set) but KINWORTH_OIDC_CLIENT_SECRET is missing".to_string(),
-            OidcConfigError::Access => "OIDC is enabled but neither group mapping (KINWORTH_OIDC_ADMIN_GROUPS or KINWORTH_OIDC_MEMBER_GROUPS) nor an allowlist (KINWORTH_OIDC_ALLOWED_SUBJECTS or KINWORTH_OIDC_ALLOWED_EMAILS) is set".to_string(),
+            OidcConfigError::Access => "OIDC is enabled but neither group mapping (KINWORTH_OIDC_ADMIN_GROUPS, KINWORTH_OIDC_MEMBER_GROUPS or KINWORTH_OIDC_VIEWER_GROUPS) nor an allowlist (KINWORTH_OIDC_ALLOWED_SUBJECTS or KINWORTH_OIDC_ALLOWED_EMAILS) is set".to_string(),
         })
     }
 
@@ -216,6 +224,7 @@ impl OidcConfig {
             allowed_emails: clean_list(&settings.allowed_emails),
             admin_groups: clean_list(&settings.admin_groups),
             member_groups: clean_list(&settings.member_groups),
+            viewer_groups: clean_list(&settings.viewer_groups),
             scopes: String::new(),
         }
         .checked()
@@ -235,6 +244,7 @@ impl OidcConfig {
             client_secret: self.client_secret.clone(),
             admin_groups: self.admin_groups.clone(),
             member_groups: self.member_groups.clone(),
+            viewer_groups: self.viewer_groups.clone(),
             allowed_emails: self.allowed_emails.clone(),
         }
     }
@@ -410,6 +420,7 @@ impl Config {
             cli.oidc_allowed_emails.as_deref(),
             cli.oidc_admin_groups.as_deref(),
             cli.oidc_member_groups.as_deref(),
+            cli.oidc_viewer_groups.as_deref(),
             cli.oidc_scopes.as_deref(),
         )?;
         let config = Self {
@@ -619,14 +630,17 @@ mod tests {
 
     #[test]
     fn oidc_stays_off_when_issuer_is_unset() {
-        let parsed =
-            OidcConfig::parse(None, None, None, None, None, None, None, None, None, None).unwrap();
+        let parsed = OidcConfig::parse(
+            None, None, None, None, None, None, None, None, None, None, None,
+        )
+        .unwrap();
         assert!(parsed.is_none());
         let parsed = OidcConfig::parse(
             Some("  "),
             None,
             Some("id"),
             Some("secret"),
+            None,
             None,
             None,
             None,
@@ -651,6 +665,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert!(missing_secret.contains("KINWORTH_OIDC_CLIENT_SECRET"));
@@ -666,6 +681,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert!(missing_id.contains("KINWORTH_OIDC_CLIENT_ID"));
@@ -675,6 +691,7 @@ mod tests {
             None,
             Some("kinworth"),
             Some("secret"),
+            None,
             None,
             None,
             None,
@@ -700,6 +717,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap()
         .expect("oidc enabled");
@@ -719,6 +737,7 @@ mod tests {
             client_id: " kinworth ".to_string(),
             client_secret: "secret".to_string(),
             admin_groups: vec![" admins ".to_string(), "admins".to_string(), String::new()],
+            viewer_groups: vec!["guests".to_string()],
             allowed_emails: vec!["Person@Example.com".to_string()],
             ..Default::default()
         };
@@ -727,6 +746,7 @@ mod tests {
         assert_eq!(config.internal_issuer_url, "https://idp.example.com");
         assert_eq!(config.client_id, "kinworth");
         assert_eq!(config.admin_groups, vec!["admins"]);
+        assert_eq!(config.viewer_groups, vec!["guests"]);
         assert_eq!(config.allowed_emails, vec!["person@example.com"]);
         assert_eq!(config.scopes, "openid profile email groups");
         assert!(!format!("{config:?}").contains("client_secret"));
@@ -757,6 +777,7 @@ mod tests {
             None,
             Some(" kinworth-admins "),
             Some("kinworth-users"),
+            None,
             Some("openid profile email"),
         )
         .unwrap()

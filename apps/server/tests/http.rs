@@ -2199,7 +2199,7 @@ async fn setup_encrypts_an_existing_plaintext_ledger() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 23);
+    assert_eq!(version, 24);
 }
 
 #[tokio::test]

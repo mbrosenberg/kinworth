@@ -27,6 +27,7 @@ const ALLOWED_SUB: &str = "allowed-subject";
 const ALLOWED_EMAIL: &str = "allowed@example.com";
 const ADMIN_GROUP: &str = "kinworth-admins";
 const MEMBER_GROUP: &str = "kinworth-users";
+const VIEWER_GROUP: &str = "kinworth-viewers";
 const RSA_PRIVATE_PEM: &str = include_str!("oidc_test_rsa.pem");
 const RSA_N: &str = "m1O-EqpqDQuBDY_rFeFB6zwDQQ6iNeR5zUZ_VSeCst27k7otIQpPsyV8x-KhjQzpOlhfeJzIefjLNi4JBxukr4AGOTffxKfCbihU6FFuIvcpoVH_OnX8Nh0fLK6WlwIie6x8fiJi0kWeJI3tG9wh0u0Qi6SSZgSwSi_LNaoD2PsYPa21iuUjC4U6uvH3Q8M4pCJroG8k9APpoy3QGyacgFCTTnG2DdadelabFnggXtEv_NhUsO8-_BmjHPJ-a5lySDQvp8L7O1_nw314UDc2GjdsGF5gRhHkaK1HqCklanfBGNQMUmLReiOE1Uga9_88T69M18qs8JO5JKG6KLsKXw";
 const RSA_E: &str = "AQAB";
@@ -83,6 +84,7 @@ fn oidc_config(issuer: &str, subjects: &str, emails: &str) -> OidcConfig {
         None,
         None,
         None,
+        None,
     )
     .unwrap()
     .unwrap()
@@ -99,6 +101,7 @@ fn oidc_group_config(issuer: &str, admin_groups: &str, member_groups: &str) -> O
         None,
         Some(admin_groups),
         Some(member_groups),
+        Some(VIEWER_GROUP),
         None,
     )
     .unwrap()
@@ -1061,6 +1064,7 @@ async fn oidc_group_mapping_settings_are_visible_to_admins() {
     assert_eq!(settings.body["oidcGroupMapping"], true);
     assert_eq!(settings.body["oidcAdminGroups"], json!([ADMIN_GROUP]));
     assert_eq!(settings.body["oidcMemberGroups"], json!([MEMBER_GROUP]));
+    assert_eq!(settings.body["oidcViewerGroups"], json!([VIEWER_GROUP]));
 }
 
 #[tokio::test]
@@ -1346,6 +1350,21 @@ async fn an_incomplete_provider_is_refused_with_its_reason() {
     assert_eq!(refused.body["code"], "oidc_access_missing");
     let settings = request(state, "GET", "/api/admin/settings", None, Some(&admin)).await;
     assert_eq!(settings.body["oidcSource"], Value::Null);
+}
+
+#[tokio::test]
+async fn viewer_groups_alone_are_enough_to_store_a_provider() {
+    let (_dir, state) = setup_state();
+    setup_unlock_and_logout(&state).await;
+    let admin = password_login(&state).await;
+    let mut form = provider_form("https://idp.example.com");
+    form["adminGroups"] = json!([]);
+    form["memberGroups"] = json!([]);
+    form["viewerGroups"] = json!([VIEWER_GROUP]);
+    let saved = request(state, "PUT", "/api/admin/sso", Some(form), Some(&admin)).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["oidcGroupMapping"], true);
+    assert_eq!(saved.body["oidcViewerGroups"], json!([VIEWER_GROUP]));
 }
 
 #[tokio::test]
@@ -1667,6 +1686,85 @@ async fn a_prepared_user_is_linked_by_username_without_a_subject() {
         .unwrap();
     assert_eq!(user["oidcSubject"], "prepared-subject");
     assert_eq!(user["displayName"], "Person A");
+}
+
+#[tokio::test]
+async fn a_viewer_group_gives_a_read_only_session_and_the_strongest_group_wins() {
+    let (issuer, idp) = start_mock_idp_with_groups(
+        "viewer-subject",
+        "viewer@example.com",
+        false,
+        vec![VIEWER_GROUP.to_string()],
+    )
+    .await;
+    let (_dir, state) =
+        setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+    setup_unlock_and_logout(&state).await;
+    for (groups, role, may_write) in [
+        (vec![VIEWER_GROUP], "viewer", false),
+        (vec![VIEWER_GROUP, MEMBER_GROUP], "member", true),
+        (vec![VIEWER_GROUP, ADMIN_GROUP], "admin", true),
+        (vec![VIEWER_GROUP], "viewer", false),
+    ] {
+        *idp.groups.lock().unwrap() = groups.iter().map(|group| group.to_string()).collect();
+        let cookie = session_cookie(&complete_oidc_login(&state).await);
+        assert_eq!(session_role(&state, &cookie).await, role);
+        let saved = request(
+            state.clone(),
+            "PUT",
+            "/api/projection/horizon",
+            Some(json!({ "horizonYears": 7 })),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(saved.status == StatusCode::OK, may_write, "{role}");
+    }
+}
+
+#[tokio::test]
+async fn a_prepared_user_gets_the_role_of_the_groups_when_linked() {
+    // A prepared administrator is not linked, so a viewer cannot take it over.
+    for (prepared, linked) in [("member", true), ("viewer", true), ("admin", false)] {
+        let (issuer, _) = start_mock_idp_with_groups(
+            "prepared-subject",
+            "prepared@example.com",
+            false,
+            vec![VIEWER_GROUP.to_string()],
+        )
+        .await;
+        let (_dir, state) =
+            setup_state_with_oidc(Some(oidc_group_config(&issuer, ADMIN_GROUP, MEMBER_GROUP)));
+        setup_unlock_and_logout(&state).await;
+        let admin = password_login(&state).await;
+        let created = request(
+            state.clone(),
+            "POST",
+            "/api/admin/users",
+            Some(json!({
+                "username": "example.user",
+                "displayName": "Person A",
+                "role": prepared,
+                "authMode": "oidc"
+            })),
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+        let cookie = session_cookie(&complete_oidc_login(&state).await);
+        assert_eq!(session_role(&state, &cookie).await, "viewer");
+        let users = request(state, "GET", "/api/admin/users", None, Some(&admin)).await;
+        let user = users.body["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|user| user["id"] == created.body["id"])
+            .unwrap()
+            .clone();
+        let expected = if linked { "viewer" } else { "admin" };
+        assert_eq!(user["role"], expected);
+        assert_eq!(user["oidcSubject"].is_string(), linked, "{prepared}");
+    }
 }
 
 #[tokio::test]
