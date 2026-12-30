@@ -1,4 +1,6 @@
-import type { AccountSnapshot } from "./types";
+import { monthlyCheckins } from "./historyChart";
+import type { MessageKey, Translate } from "./i18n";
+import type { AccountSnapshot, NetWorthSnapshot } from "./types";
 
 /** One field of the monthly update: a cash balance, or the value of a pension account. */
 export interface MonthlyRow {
@@ -65,4 +67,30 @@ export function planMonthlyUpdate(rows: MonthlyRow[], drafts: Record<string, str
       ? [{ kind: "pillar2", accountKey: row.account.key, year, valueChf: amount }]
       : [{ kind: "cash", accountKey: row.account.key, currency: row.currency, amount }];
   });
+}
+
+/** True while the current month has no monthly update. */
+export function monthlyUpdateOpen(points: NetWorthSnapshot[]): boolean {
+  const now = new Date();
+  const prefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  return !monthlyCheckins(points).some((point) => point.snapshotDate.startsWith(prefix));
+}
+
+const MONTH_KEYS = [
+  "projection.month1",
+  "projection.month2",
+  "projection.month3",
+  "projection.month4",
+  "projection.month5",
+  "projection.month6",
+  "projection.month7",
+  "projection.month8",
+  "projection.month9",
+  "projection.month10",
+  "projection.month11",
+  "projection.month12",
+] as const satisfies readonly MessageKey[];
+
+export function currentMonthName(t: Translate): string {
+  return t(MONTH_KEYS[new Date().getMonth()]);
 }
