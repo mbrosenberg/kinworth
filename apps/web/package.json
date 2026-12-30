@@ -1,14 +1,14 @@
 {
   "name": "kinworth-web",
   "private": true,
-  "version": "0.1.8",
+  "version": "0.1.9",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/copy.test.ts src/accountDisplay.test.ts src/i18n/parity.test.ts src/i18n/format.test.ts src/refreshNotice.test.ts src/quoteBanners.ui.test.tsx src/dashboard.partial.test.tsx src/isinAlias.test.tsx src/personFilter.test.ts src/personFilterPreference.test.ts src/historyOwner.test.ts src/pillars.test.ts src/wealth.ui.test.tsx src/history.ui.test.tsx src/wealthHistory.ui.test.tsx src/depotHistory.ui.test.tsx src/depotHistory.interact.test.tsx src/depotChart.test.ts src/chart.ui.test.tsx src/themePreference.test.ts src/responsive.ui.test.tsx src/undo.test.ts src/monthlyUpdate.test.ts src/quickEntry.ui.test.tsx src/cashflowFilter.test.ts src/cashflowPreview.test.ts src/cashflow.ui.test.tsx src/cashflow.interact.test.tsx src/incomeEntry.interact.test.tsx src/institutionHub.ui.test.tsx src/appReload.test.ts src/frontendFixes.interact.test.tsx src/importPreview.ui.test.tsx src/manageDrawer.ui.test.tsx src/manageDrawer.interact.test.tsx src/mortgage.test.ts src/mortgageInputs.test.ts src/mortgageAssumptions.test.ts src/mortgage.ui.test.tsx src/mortgage.interact.test.tsx src/projection.test.ts src/projectionInputs.test.ts src/projectionAssumptions.test.ts src/projection.ui.test.tsx src/projection.interact.test.tsx src/oidcError.test.ts src/loginOidc.interact.test.tsx src/settings.ui.test.tsx src/settings.interact.test.tsx src/audit.interact.test.tsx"
+    "test": "tsx --test src/copy.test.ts src/accountDisplay.test.ts src/i18n/parity.test.ts src/i18n/format.test.ts src/refreshNotice.test.ts src/quoteBanners.ui.test.tsx src/dashboard.partial.test.tsx src/isinAlias.test.tsx src/personFilter.test.ts src/personFilterPreference.test.ts src/historyOwner.test.ts src/pillars.test.ts src/wealth.ui.test.tsx src/history.ui.test.tsx src/wealthHistory.ui.test.tsx src/depotHistory.ui.test.tsx src/depotHistory.interact.test.tsx src/depotChart.test.ts src/chart.ui.test.tsx src/themePreference.test.ts src/responsive.ui.test.tsx src/undo.test.ts src/monthlyUpdate.test.ts src/quickEntry.ui.test.tsx src/cashflowFilter.test.ts src/cashflowPreview.test.ts src/cashflow.ui.test.tsx src/cashflow.interact.test.tsx src/incomeEntry.interact.test.tsx src/institutionHub.ui.test.tsx src/appReload.test.ts src/frontendFixes.interact.test.tsx src/importPreview.ui.test.tsx src/manageDrawer.ui.test.tsx src/manageDrawer.interact.test.tsx src/mortgage.test.ts src/mortgageInputs.test.ts src/mortgageAssumptions.test.ts src/mortgage.ui.test.tsx src/mortgage.interact.test.tsx src/projection.test.ts src/projectionInputs.test.ts src/projectionAssumptions.test.ts src/projection.ui.test.tsx src/projection.interact.test.tsx src/oidcError.test.ts src/loginOidc.interact.test.tsx src/settings.ui.test.tsx src/settings.interact.test.tsx src/audit.interact.test.tsx src/backupPanel.interact.test.tsx src/notificationPanel.interact.test.tsx"
   },
   "dependencies": {
     "@fontsource-variable/fraunces": "^6.0.2",

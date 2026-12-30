@@ -13,6 +13,13 @@ services:
       KINWORTH_SNAPSHOT_ENABLED: "true"
       KINWORTH_SNAPSHOT_TIME: "22:30"
       KINWORTH_SNAPSHOT_TZ: "Europe/Zurich"
+      # The server backs up every night to /data/backups. To use another disk,
+      # mount a folder that belongs to 999:999 and name it here. Time and number
+      # are starting values; later Settings > Backups counts.
+      # KINWORTH_BACKUP_DIR: "/backups"
+      # KINWORTH_BACKUP_ENABLED: "true"
+      # KINWORTH_BACKUP_TIME: "02:15"
+      # KINWORTH_BACKUP_KEEP: "14"
       # One JSON object per log line, for a log collector or a SIEM.
       # KINWORTH_LOG_FORMAT: "json"
       # Optional OIDC SSO. You can also set it up under Settings > SSO / OIDC.

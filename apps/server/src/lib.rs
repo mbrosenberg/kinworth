@@ -5,18 +5,26 @@
 mod admin;
 mod audit;
 mod auth;
+mod backup;
+mod backup_admin;
 mod config;
 mod error;
 mod healthcheck;
+mod notify;
+mod notify_admin;
 mod oidc;
 pub(crate) mod openbao;
+mod problems;
 mod routes;
 mod scheduler;
 mod sso;
 mod vault;
 
 pub use routes::{refresh_market, refresh_market_with};
-pub use scheduler::{duration_until_next, spawn_daily_snapshot, spawn_refresh};
+pub use scheduler::{
+    duration_until_next, spawn_daily_backup, spawn_daily_snapshot, spawn_notifications,
+    spawn_refresh,
+};
 
 use std::sync::Arc;
 
@@ -24,7 +32,9 @@ use kinworth_core::AuditAction;
 
 pub use audit::AuditTrail;
 pub use auth::{LoginAttempt, LoginLimiter, SessionStore, LOGIN_MAX_FAILURES};
-pub use config::{Cli, Config, LogFormat, OidcConfig, RuntimeSettings, SnapshotSchedule};
+pub use config::{
+    BackupConfig, Cli, Config, LogFormat, OidcConfig, RuntimeSettings, SnapshotSchedule,
+};
 pub use healthcheck::run_healthcheck;
 pub use oidc::OidcPendingStore;
 pub use openbao::{env_configured, kms_mode_active, vault_key_mode, OpenBaoRuntime};
@@ -40,6 +50,7 @@ pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Err
     if let Some(code) = config.setup_code.as_deref() {
         vault = vault.with_setup_code(code);
     }
+    backup::remove_leftovers(&config.db_path);
     if vault.is_unlocked() {
         if let Ok(refresh) = vault.refresh_ledger() {
             if let Ok(conn) = refresh.lock() {
@@ -58,6 +69,9 @@ pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Err
         runtime: Arc::new(std::sync::Mutex::new(RuntimeSettings::from_config(config))),
         openbao: Arc::new(OpenBaoRuntime::new()),
         audit: Arc::default(),
+        backup: Arc::new(backup::BackupRuntime::new(&config.backup)),
+        problems: Arc::default(),
+        notifier: Arc::default(),
     };
     if state.vault.is_unlocked() {
         routes::ensure_runtime_ready(&state, None);
@@ -147,4 +161,26 @@ fn requested_by(event: audit::Event, client: Option<audit::Client>) -> audit::Ev
         Some(client) => event.via(client).by_claimed(None),
         None => event,
     }
+}
+
+/// State of a server without a login on a new ledger in `dir`.
+#[cfg(test)]
+pub(crate) fn open_test_state(dir: &std::path::Path) -> AppState {
+    let db_path = dir.join("ledger.db");
+    state_from_config(&Config {
+        backup: BackupConfig::beside(&db_path),
+        db_path,
+        bind: "127.0.0.1:0".parse().unwrap(),
+        static_dir: dir.join("static"),
+        setup_code: None,
+        refresh_interval: None,
+        snapshot: SnapshotSchedule {
+            enabled: true,
+            time: "22:30".to_string(),
+            timezone: "Europe/Zurich".to_string(),
+        },
+        insecure_no_auth: true,
+        oidc: None,
+    })
+    .unwrap()
 }

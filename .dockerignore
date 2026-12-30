@@ -11,5 +11,6 @@ target
 *.pre-encryption-*.bak
 *.key.json
 *.openbao.json
+**/kinworth-backup-*.tar
 *.csv
 .env*

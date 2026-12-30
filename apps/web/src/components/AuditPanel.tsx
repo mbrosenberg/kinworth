@@ -22,6 +22,7 @@ const ACTIONS = {
   settings_changed: "audit.settingsChanged",
   openbao_enabled: "audit.openbaoEnabled",
   openbao_disabled: "audit.openbaoDisabled",
+  backup_created: "audit.backupCreated",
   backup_downloaded: "audit.backupDownloaded",
   statement_imported: "audit.statementImported",
   history_imported: "audit.historyImported",

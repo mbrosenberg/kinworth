@@ -10,6 +10,7 @@
 *.pre-encryption-*.bak
 *.key.json
 *.openbao.json
+kinworth-backup-*.tar
 
 # Personal broker exports and populated ledgers stay out of git.
 *.csv

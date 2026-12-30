@@ -3,9 +3,11 @@
 //! Environment variables seed missing keys. Later writes from the admin
 //! console become the live values.
 
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::db_util::timestamp;
 use crate::error::{Error, Result};
 
 const APP_SETTINGS_SCHEMA: &str = "
@@ -22,6 +24,9 @@ pub const KEY_REFRESH_INTERVAL_HOURS: &str = "refresh_interval_hours";
 pub const KEY_SNAPSHOT_ENABLED: &str = "snapshot_enabled";
 pub const KEY_SNAPSHOT_TIME: &str = "snapshot_time";
 pub const KEY_SNAPSHOT_TZ: &str = "snapshot_tz";
+
+/// When an administrator last switched the daily snapshot on.
+const KEY_SNAPSHOT_ENABLED_AT: &str = "snapshot_enabled_at";
 
 /// Identity provider entered in the settings, as JSON.
 pub const KEY_OIDC_CLIENT: &str = "oidc_client";
@@ -121,6 +126,9 @@ pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<Ap
         KEY_REFRESH_INTERVAL_HOURS,
         &validated.refresh_interval_hours.to_string(),
     )?;
+    if validated.snapshot_enabled && read_bool(conn, KEY_SNAPSHOT_ENABLED)? == Some(false) {
+        upsert(conn, KEY_SNAPSHOT_ENABLED_AT, &timestamp())?;
+    }
     upsert(
         conn,
         KEY_SNAPSHOT_ENABLED,
@@ -129,6 +137,12 @@ pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<Ap
     upsert(conn, KEY_SNAPSHOT_TIME, &validated.snapshot_time)?;
     upsert(conn, KEY_SNAPSHOT_TZ, &validated.snapshot_tz)?;
     Ok(validated)
+}
+
+/// When the daily snapshot was switched on, or nothing if it was never off.
+pub fn snapshot_enabled_at(conn: &Connection) -> Result<Option<DateTime<Utc>>> {
+    ensure_app_settings_table(conn)?;
+    Ok(read_text(conn, KEY_SNAPSHOT_ENABLED_AT)?.and_then(|value| value.parse().ok()))
 }
 
 /// The identity provider entered in the settings, if there is one.
@@ -163,10 +177,7 @@ pub fn save_oidc_client(
             link_users_to_issuer(&tx, &client.issuer_url)?;
         }
         None => {
-            tx.execute(
-                "DELETE FROM app_settings WHERE key = ?1",
-                params![KEY_OIDC_CLIENT],
-            )?;
+            remove(&tx, KEY_OIDC_CLIENT)?;
         }
     }
     upsert(&tx, KEY_OIDC_ENABLED, bool_text(enabled))?;
@@ -246,7 +257,7 @@ fn read_app_settings(conn: &Connection, defaults: &AppSettingsDefaults) -> Resul
     validate_app_settings(&stored)
 }
 
-fn seed_if_absent(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(crate) fn seed_if_absent(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, ?2)",
         params![key, value],
@@ -254,7 +265,7 @@ fn seed_if_absent(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn upsert(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(crate) fn upsert(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -263,7 +274,12 @@ fn upsert(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_text(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(crate) fn remove(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
+pub(crate) fn read_text(conn: &Connection, key: &str) -> Result<Option<String>> {
     conn.query_row(
         "SELECT value FROM app_settings WHERE key = ?1",
         params![key],
@@ -273,7 +289,7 @@ fn read_text(conn: &Connection, key: &str) -> Result<Option<String>> {
     .map_err(Error::from)
 }
 
-fn read_bool(conn: &Connection, key: &str) -> Result<Option<bool>> {
+pub(crate) fn read_bool(conn: &Connection, key: &str) -> Result<Option<bool>> {
     Ok(read_text(conn, key)?.map(|value| parse_bool(&value)))
 }
 
@@ -284,7 +300,7 @@ fn parse_bool(raw: &str) -> bool {
     )
 }
 
-fn bool_text(value: bool) -> &'static str {
+pub(crate) fn bool_text(value: bool) -> &'static str {
     if value {
         "true"
     } else {
@@ -292,20 +308,20 @@ fn bool_text(value: bool) -> &'static str {
     }
 }
 
-fn parse_hhmm(raw: &str) -> Result<String> {
+pub(crate) fn parse_hhmm(raw: &str) -> Result<String> {
     let value = raw.trim();
     let (hour, minute) = value
         .split_once(':')
-        .ok_or_else(|| Error::InvalidSettings(format!("snapshot time '{value}' must be HH:MM")))?;
+        .ok_or_else(|| Error::InvalidSettings(format!("time '{value}' must be HH:MM")))?;
     let hour: u32 = hour
         .parse()
-        .map_err(|_| Error::InvalidSettings(format!("snapshot time '{value}' must be HH:MM")))?;
+        .map_err(|_| Error::InvalidSettings(format!("time '{value}' must be HH:MM")))?;
     let minute: u32 = minute
         .parse()
-        .map_err(|_| Error::InvalidSettings(format!("snapshot time '{value}' must be HH:MM")))?;
+        .map_err(|_| Error::InvalidSettings(format!("time '{value}' must be HH:MM")))?;
     if hour > 23 || minute > 59 {
         return Err(Error::InvalidSettings(format!(
-            "snapshot time '{value}' must be HH:MM"
+            "time '{value}' must be HH:MM"
         )));
     }
     Ok(format!("{hour:02}:{minute:02}"))
@@ -347,6 +363,26 @@ mod tests {
         let reloaded = load_or_seed_app_settings(&conn, &defaults()).unwrap();
         assert_eq!(reloaded.refresh_interval_hours, 6);
         assert_eq!(reloaded.oidc_provider_name, "Example IdP");
+    }
+
+    #[test]
+    fn remembers_when_the_daily_snapshot_was_switched_on() {
+        let conn = open_in_memory().unwrap();
+        let mut settings = load_or_seed_app_settings(&conn, &defaults()).unwrap();
+        save_app_settings(&conn, &settings).unwrap();
+        settings.snapshot_enabled = false;
+        save_app_settings(&conn, &settings).unwrap();
+        assert_eq!(snapshot_enabled_at(&conn).unwrap(), None, "never off");
+
+        settings.snapshot_enabled = true;
+        save_app_settings(&conn, &settings).unwrap();
+        let enabled_at = snapshot_enabled_at(&conn).unwrap().unwrap();
+        assert!((Utc::now() - enabled_at).num_seconds() < 60);
+
+        upsert(&conn, KEY_SNAPSHOT_ENABLED_AT, "2024-06-01T10:00:00Z").unwrap();
+        save_app_settings(&conn, &settings).unwrap();
+        let kept = snapshot_enabled_at(&conn).unwrap().unwrap();
+        assert_eq!(kept.to_rfc3339(), "2024-06-01T10:00:00+00:00", "was on");
     }
 
     #[test]

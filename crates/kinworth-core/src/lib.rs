@@ -10,6 +10,7 @@
 mod accounts;
 mod app_settings;
 mod audit;
+mod backup_settings;
 mod broker;
 mod cash;
 mod cashflow;
@@ -35,6 +36,7 @@ mod listing_choice;
 mod listings;
 mod manual;
 mod model;
+mod notification_settings;
 mod openfigi;
 mod pillar2;
 mod position_detail;
@@ -57,14 +59,18 @@ pub use accounts::{
 };
 pub use app_settings::{
     ensure_app_settings_table, link_users_to_issuer, load_oidc_client, load_or_seed_app_settings,
-    save_app_settings, save_oidc_client, validate_app_settings, AppSettings, AppSettingsDefaults,
-    OidcClientSettings, KEY_OIDC_CLIENT, KEY_OIDC_ENABLED, KEY_OIDC_PROVIDER_NAME,
-    KEY_REFRESH_INTERVAL_HOURS, KEY_SNAPSHOT_ENABLED, KEY_SNAPSHOT_TIME, KEY_SNAPSHOT_TZ,
-    MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS,
+    save_app_settings, save_oidc_client, snapshot_enabled_at, validate_app_settings, AppSettings,
+    AppSettingsDefaults, OidcClientSettings, KEY_OIDC_CLIENT, KEY_OIDC_ENABLED,
+    KEY_OIDC_PROVIDER_NAME, KEY_REFRESH_INTERVAL_HOURS, KEY_SNAPSHOT_ENABLED, KEY_SNAPSHOT_TIME,
+    KEY_SNAPSHOT_TZ, MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS,
 };
 pub use audit::{
     append_audit_events, list_audit_log, AuditAction, AuditEntry, AuditEvent, AuditOutcome,
     AuditPage, AUDIT_PAGE_MAX,
+};
+pub use backup_settings::{
+    load_backup_result, load_or_seed_backup_settings, save_backup_result, save_backup_settings,
+    validate_backup_settings, BackupResult, BackupSettings, MAX_BACKUP_KEEP,
 };
 pub use broker::{BrokerProfile, DepotCsvParser, ParsedStatement, SkippedRow, StatementParser};
 pub use cash::{
@@ -136,13 +142,13 @@ pub use historical_market::{
     HistoricalRefreshReport, FRANKFURTER_SERIES_ROOT,
 };
 pub use history::{
-    household_snapshot_exists, import_history_csv, last_household_snapshot,
-    ledger_has_snapshot_data, list_net_worth_history, list_net_worth_history_for,
-    list_net_worth_history_for_owner, list_net_worth_history_for_scope, mark_today_monthly_checkin,
-    record_net_worth_snapshot, record_net_worth_snapshot_on, record_net_worth_snapshot_on_with,
-    record_net_worth_snapshot_with, record_snapshot_if_complete, HistoryImportOutcome,
-    LastSnapshotStamp, NetWorthSnapshot, SnapshotRecordOptions, SNAPSHOT_SOURCE_AUTO,
-    SNAPSHOT_SOURCE_IMPORT, SNAPSHOT_SOURCE_MANUAL,
+    household_snapshot_before, household_snapshot_exists, import_history_csv,
+    last_household_snapshot, ledger_has_snapshot_data, list_net_worth_history,
+    list_net_worth_history_for, list_net_worth_history_for_owner, list_net_worth_history_for_scope,
+    mark_today_monthly_checkin, record_net_worth_snapshot, record_net_worth_snapshot_on,
+    record_net_worth_snapshot_on_with, record_net_worth_snapshot_with, record_snapshot_if_complete,
+    HistoryImportOutcome, LastSnapshotStamp, NetWorthSnapshot, SnapshotRecordOptions,
+    SNAPSHOT_SOURCE_AUTO, SNAPSHOT_SOURCE_IMPORT, SNAPSHOT_SOURCE_MANUAL,
 };
 pub use http::{
     get_retrying, is_transient_status, post_json_retrying, HttpResponse, MarketHttp, UreqHttp,
@@ -172,6 +178,10 @@ pub use manual::{
     CATEGORY_MORTGAGE, CATEGORY_OTHER_ASSET, CATEGORY_PILLAR2, CATEGORY_REAL_ESTATE,
 };
 pub use model::{NormalizedTransaction, TransactionKind};
+pub use notification_settings::{
+    load_notification_log, load_notification_settings, save_notification_log,
+    save_notification_settings, NotificationKind, NotificationSettings,
+};
 pub use openfigi::{currency_for_exchange, resolve_listings};
 pub use pillar2::{
     count_pillar2_entries_for_accounts, delete_pillar2_entry, ensure_pillar2_annual_table,

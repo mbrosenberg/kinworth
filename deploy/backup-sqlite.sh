@@ -71,7 +71,8 @@ sync
 mv -T -- "$PARTIAL_DIR" "$TARGET_DIR"
 echo "Wrote $TARGET_DIR"
 
-mapfile -t OLD < <(ls -1dt "$BACKUP_DIR"/kinworth-* 2>/dev/null || true)
+# The server keeps its own backups, kinworth-backup-*.tar, in the same folder.
+mapfile -t OLD < <(ls -1dt "$BACKUP_DIR"/kinworth-[0-9]*Z 2>/dev/null || true)
 if (( ${#OLD[@]} > KEEP )); then
   for stale in "${OLD[@]:KEEP}"; do
     rm -rf -- "$stale"
