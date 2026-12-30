@@ -80,6 +80,7 @@ An importer for your broker's export is a good first contribution. [Contributing
 | [Configuration](docs/configuration.md) | Every setting and its default |
 | [Audit log](docs/audit-log.md) | Who signed in and what changed, also for a SIEM |
 | [Backup and restore](docs/backup.md) | What to keep, and how to get it back |
+| [Notifications](docs/notifications.md) | A message when a backup, a snapshot, or a price update fails |
 | [Sign-in](docs/sign-in.md) | Passwords, users, and single sign-on |
 | [OpenBao](docs/openbao.md) | Unlock the ledger without a password after a restart |
 | [Import](docs/import.md) | File formats and duplicates |

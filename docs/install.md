@@ -99,7 +99,7 @@ You are now signed in as `admin`. Add the other people under **Settings → User
 
 The key lives in memory only, so the ledger is locked after every restart, and everyone has to sign in again. The first sign-in with a password unlocks it for all. [OpenBao](openbao.md) can do this without a person.
 
-Until then the server fetches no prices and takes no snapshot.
+Until then the server fetches no prices, takes no snapshot, writes no backup, and sends no notifications.
 
 ## Remote access
 

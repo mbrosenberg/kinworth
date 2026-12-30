@@ -32,6 +32,19 @@ These variables set the **starting values**. Once the ledger has been opened for
 
 To stay fully offline, set the hours to 0 and turn the daily snapshot off.
 
+## Backups
+
+The server reads the folder at every start. The other three are **starting values** as well. Later the values under **Settings → Backups** count. [Backup and restore](backup.md#automatic-backups) explains them.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `KINWORTH_BACKUP_DIR` | `backups` next to the ledger | Folder for the automatic backups |
+| `KINWORTH_BACKUP_ENABLED` | `true` | Write a backup every day |
+| `KINWORTH_BACKUP_TIME` | `02:15` | Time of the backup, in the time zone of the snapshot |
+| `KINWORTH_BACKUP_KEEP` | `14` | Number of backups to keep, at most 365 |
+
+[Notifications](notifications.md) have no variables. They are only set in the settings.
+
 ## Single sign-on
 
 You can enter the identity provider under **Settings → SSO / OIDC** instead, and then need none of these. [Sign-in](sign-in.md#single-sign-on) explains how they work together. With an issuer in the environment, all of them come from there. They are read at every start, except for the name and the switch in the settings, which are starting values like the ones above.
@@ -68,8 +81,8 @@ The script does not read `/etc/kinworth.env`. Set these in front of the command 
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KINWORTH_BACKUP_DIR` | `/var/lib/kinworth/backups` | Folder for the copies |
-| `KINWORTH_BACKUP_KEEP` | `14` | Number of copies to keep |
+| `KINWORTH_BACKUP_DIR` | `/var/lib/kinworth/backups` | Folder for the copies. The server can use the same one. |
+| `KINWORTH_BACKUP_KEEP` | `14` | Number of copies of the script to keep |
 
 ## Fixed limits
 
