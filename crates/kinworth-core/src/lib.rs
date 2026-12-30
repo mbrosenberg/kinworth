@@ -16,6 +16,7 @@ mod cash;
 mod cashflow;
 mod crypto;
 mod crypto_price;
+mod csv_text;
 mod currency;
 mod db_util;
 mod decimal_util;
@@ -104,6 +105,7 @@ pub use crypto_price::{
     fetch_and_store_crypto_price, parse_binance_price, parse_coingecko_price, parse_kraken_price,
     BINANCE_SOURCE, COINGECKO_SOURCE, KRAKEN_SOURCE,
 };
+pub use csv_text::{protect_csv_text, restore_csv_text};
 pub use currency::{crypto_instrument_id, normalize_crypto_symbol, CRYPTO_INSTRUMENT_PREFIX};
 pub use decimal_util::{canonical_decimal, parse_localized_decimal};
 pub use depot_history::{

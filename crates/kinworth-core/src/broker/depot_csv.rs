@@ -5,6 +5,7 @@ use csv::StringRecord;
 use rust_decimal::Decimal;
 
 use crate::broker::{BrokerProfile, ParsedStatement, SkippedRow, StatementParser};
+use crate::csv_text::restore_csv_text;
 use crate::decimal_util::parse_localized_decimal;
 use crate::error::{row_error, Error, Result};
 use crate::model::{NormalizedTransaction, TransactionKind};
@@ -323,7 +324,7 @@ fn require_name(line: u64, raw: &str) -> Result<String> {
             "security name is longer than 300 characters",
         ));
     }
-    Ok(raw.to_string())
+    Ok(restore_csv_text(raw).to_string())
 }
 
 fn strip_bom(bytes: &[u8]) -> &[u8] {

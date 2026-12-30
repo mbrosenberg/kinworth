@@ -1062,6 +1062,7 @@ name = "kinworth-app"
 version = "0.1.9"
 dependencies = [
  "chrono",
+ "csv",
  "kinworth-core",
  "rust_decimal",
  "serde",

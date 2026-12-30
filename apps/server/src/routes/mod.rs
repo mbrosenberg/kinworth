@@ -5,6 +5,7 @@
 //! modules below.
 
 mod cashflow;
+mod export;
 mod history;
 mod ledger;
 mod oidc_login;
@@ -50,6 +51,7 @@ use cashflow::{
     save_projection_horizon, update_cashflow_category, update_recurring_expense,
     update_recurring_saving, update_recurring_tax, upsert_member_income,
 };
+use export::{export_file, export_transactions};
 use history::{
     history_status, import_history, list_depot_history, list_history, list_wealth_history,
     record_history_snapshot, refresh_depot_history,
@@ -244,6 +246,8 @@ pub fn app(state: AppState) -> Router {
             "/projection/horizon",
             get(load_projection_horizon).put(save_projection_horizon),
         )
+        .route("/export/transactions", get(export_transactions))
+        .route("/export/{file}", get(export_file))
         .route("/cashflow", get(load_cashflow))
         .route("/cashflow/incomes/{member_id}", put(upsert_member_income))
         .route("/cashflow/expenses", post(create_recurring_expense))
