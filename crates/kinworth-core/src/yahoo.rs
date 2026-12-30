@@ -17,6 +17,8 @@ use serde_json::Value;
 
 use crate::currency::{major_unit, normalize_isin};
 use crate::error::{Error, Result};
+use crate::fund_price::DEFAULT_MAX_QUOTE_AGE_DAYS;
+use crate::historical_market::{relative_gap, MATERIAL_LIVE_DIVERGENCE, STALE_CLOSE_DAYS};
 use crate::http::{get_retrying, polite_pause, MarketHttp};
 use crate::listings::{
     get_listing, listing_is_override, upsert_automatic_listing, InstrumentListing,
@@ -25,6 +27,11 @@ use crate::listings::{
 use crate::openfigi::currency_for_exchange;
 use crate::pricing::PriceQuote;
 use crate::storage::list_transactions;
+
+/// Gap to both neighbors from which a close without a trade is a misprint.
+const MISPRINT_GAP: Decimal = Decimal::from_parts(6, 0, 0, false, 2);
+/// Gap between those neighbors up to which they confirm each other.
+const NEIGHBOR_GAP: Decimal = Decimal::from_parts(25, 0, 0, false, 3);
 
 /// Source label stored with Yahoo closes.
 pub const YAHOO_SOURCE: &str = "yahoo";
@@ -395,10 +402,7 @@ fn should_try_isin_search(err: &Error) -> bool {
     match err {
         Error::MissingPrice { .. } => true,
         Error::Provider { message, .. } => {
-            message.contains("HTTP 404")
-                || message.contains("chart result missing")
-                || message.contains("chart timestamps missing")
-                || message.contains("chart closes missing")
+            message.contains("HTTP 404") || message.contains("chart result missing")
         }
         _ => false,
     }
@@ -412,37 +416,103 @@ pub fn parse_chart_live_quote(body: &str) -> Option<(NaiveDate, Decimal, String)
         .pointer("/meta/currency")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (as_of_date, price) = if let Some(meta) = meta_regular_price(result) {
-        meta
-    } else {
-        last_chart_close(result)?
-    };
-    if price <= Decimal::ZERO {
-        return None;
-    }
+    let (as_of_date, price) = latest_chart_price(result)?;
     let (price, currency) = major_unit(price, currency).ok()?;
     Some((as_of_date, price, currency))
 }
 
-fn last_chart_close(result: &Value) -> Option<(NaiveDate, Decimal)> {
-    let timestamps = result.get("timestamp").and_then(Value::as_array)?;
-    let closes = result
-        .pointer("/indicators/quote/0/close")
-        .and_then(Value::as_array)?;
-    let mut chosen = None;
-    for (stamp, close) in timestamps.iter().zip(closes.iter()) {
-        if close.is_null() {
-            continue;
-        }
-        let seconds = stamp.as_i64()?;
-        let datetime = Utc.timestamp_opt(seconds, 0).single()?;
-        let price = json_decimal(close).ok()?;
-        if price <= Decimal::ZERO {
-            continue;
-        }
-        chosen = Some((datetime.date_naive(), price));
+/// The regular market price, or the last daily close when that price is outdated.
+///
+/// For some listings Yahoo keeps a market price that is months or years old
+/// next to current closes. A close without a trade can be in another currency,
+/// so it replaces only a price that is much older. The closes of a fund are its
+/// published values, even though it never has a trade.
+fn latest_chart_price(result: &Value) -> Option<(NaiveDate, Decimal)> {
+    let meta = meta_regular_price(result);
+    let chart = chart_bars(result);
+    let limit = if chart.ends_with_trade || is_fund(result) {
+        STALE_CLOSE_DAYS
+    } else {
+        DEFAULT_MAX_QUOTE_AGE_DAYS
+    };
+    match (meta, chart.closes.last().copied()) {
+        (Some(meta), Some(close)) if (close.0 - meta.0).num_days() > limit => Some(close),
+        (Some(meta), _) => Some(meta),
+        (None, close) => close,
     }
-    chosen
+}
+
+fn is_fund(result: &Value) -> bool {
+    result
+        .pointer("/meta/instrumentType")
+        .and_then(Value::as_str)
+        == Some("MUTUALFUND")
+}
+
+/// The daily closes of one chart.
+#[derive(Default)]
+pub(crate) struct ChartBars {
+    pub(crate) closes: Vec<(NaiveDate, Decimal)>,
+    /// Days whose close was left out as a misprint.
+    pub(crate) misprints: Vec<NaiveDate>,
+    /// The last close was not printed without a trade.
+    ends_with_trade: bool,
+}
+
+/// Days of a chart payload whose close is a misprint.
+pub(crate) fn parse_chart_misprints(body: &str) -> Vec<NaiveDate> {
+    let value: Value = serde_json::from_str(body).unwrap_or_default();
+    let result = value.pointer("/chart/result/0");
+    result.map(chart_bars).unwrap_or_default().misprints
+}
+
+/// The daily closes of a chart, without empty bars and misprints.
+///
+/// Yahoo prints single closes in another currency, without any trade. A bar
+/// without one is left out when it is far away from two neighbors that agree,
+/// or when it follows the market price of the last trade and contradicts it.
+/// The market price of a fund can lag behind its closes and proves nothing.
+pub(crate) fn chart_bars(result: &Value) -> ChartBars {
+    let list = |path| result.pointer(path).and_then(Value::as_array);
+    let (Some(timestamps), Some(closes)) = (list("/timestamp"), list("/indicators/quote/0/close"))
+    else {
+        return ChartBars::default();
+    };
+    let volumes = list("/indicators/quote/0/volume");
+    let bars: Vec<(NaiveDate, Decimal, bool)> = timestamps
+        .iter()
+        .zip(closes)
+        .enumerate()
+        .filter_map(|(index, (stamp, close))| {
+            let day = Utc.timestamp_opt(stamp.as_i64()?, 0).single()?;
+            let price = json_decimal(close).ok()?;
+            let volume = volumes.and_then(|volumes| volumes.get(index)?.as_i64());
+            (price > Decimal::ZERO).then_some((day.date_naive(), price, volume == Some(0)))
+        })
+        .collect();
+    let apart = |left, right, limit| relative_gap(left, right).is_some_and(|gap| gap >= limit);
+    let market = meta_regular_price(result).filter(|_| !is_fund(result));
+    let mut chart = ChartBars::default();
+    for (index, (day, price, untraded)) in bars.iter().copied().enumerate() {
+        let before = chart.closes.last().map(|close| close.1);
+        let after = bars.get(index + 1).map(|bar| bar.1);
+        let between = before.zip(after).is_some_and(|(before, after)| {
+            apart(price, before, MISPRINT_GAP)
+                && apart(price, after, MISPRINT_GAP)
+                && !apart(after, before, NEIGHBOR_GAP)
+        });
+        let contradicts_market = market.is_some_and(|(market_day, market_price)| {
+            (1..=STALE_CLOSE_DAYS).contains(&(day - market_day).num_days())
+                && apart(price, market_price, MATERIAL_LIVE_DIVERGENCE)
+        });
+        if untraded && (between || contradicts_market) {
+            chart.misprints.push(day);
+        } else {
+            chart.closes.push((day, price));
+            chart.ends_with_trade = !untraded;
+        }
+    }
+    chart
 }
 
 /// Parse Yahoo's latest price from a chart payload.
@@ -451,7 +521,7 @@ fn last_chart_close(result: &Value) -> Option<(NaiveDate, Decimal)> {
 /// symbol. When it is present, finite, and positive, that quote is used with
 /// `meta.regularMarketTime` converted to a UTC `YYYY-MM-DD` date. A missing
 /// timestamp falls back to today's UTC date. The last non-null daily `close`
-/// is used only when the meta price is absent or invalid.
+/// is used when the meta price is absent, invalid, or more than five days older.
 pub fn parse_chart_close(isin: &str, body: &str) -> Result<PriceQuote> {
     let value: Value = serde_json::from_str(body).map_err(|err| Error::Provider {
         provider: YAHOO_SOURCE,
@@ -467,46 +537,12 @@ pub fn parse_chart_close(isin: &str, body: &str) -> Result<PriceQuote> {
         .pointer("/meta/currency")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if let Some((as_of_date, price)) = meta_regular_price(result) {
+    if let Some((as_of_date, price)) = latest_chart_price(result) {
         return PriceQuote::new(isin, as_of_date, price, currency, YAHOO_SOURCE, Utc::now());
     }
-    let timestamps = result
-        .get("timestamp")
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::Provider {
-            provider: YAHOO_SOURCE,
-            message: "chart timestamps missing".to_string(),
-        })?;
-    let closes = result
-        .pointer("/indicators/quote/0/close")
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::Provider {
-            provider: YAHOO_SOURCE,
-            message: "chart closes missing".to_string(),
-        })?;
-    let mut chosen: Option<(NaiveDate, Decimal)> = None;
-    for (stamp, close) in timestamps.iter().zip(closes.iter()) {
-        if close.is_null() {
-            continue;
-        }
-        let Some(seconds) = stamp.as_i64() else {
-            continue;
-        };
-        let Some(datetime) = Utc.timestamp_opt(seconds, 0).single() else {
-            continue;
-        };
-        let price = json_decimal(close)?;
-        if price <= Decimal::ZERO {
-            continue;
-        }
-        chosen = Some((datetime.date_naive(), price));
-    }
-    let Some((as_of_date, price)) = chosen else {
-        return Err(Error::MissingPrice {
-            isin: isin.to_string(),
-        });
-    };
-    PriceQuote::new(isin, as_of_date, price, currency, YAHOO_SOURCE, Utc::now())
+    Err(Error::MissingPrice {
+        isin: isin.to_string(),
+    })
 }
 
 fn meta_regular_price(result: &Value) -> Option<(NaiveDate, Decimal)> {
@@ -551,6 +587,24 @@ mod tests {
 
     fn chart_body() -> String {
         r#"{"chart":{"result":[{"meta":{"currency":"CHF","symbol":"SAMP.SW"},"timestamp":[1717200000,1717286400],"indicators":{"quote":[{"close":[10.5,11.25]}]}}]}}"#.to_string()
+    }
+
+    #[test]
+    fn a_close_newer_than_the_market_price_wins() {
+        let body = |market_time: i64| {
+            format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"currency":"CHF","regularMarketPrice":140.8,"regularMarketTime":{market_time}}},"timestamp":[1717372800,1717459200],"indicators":{{"quote":[{{"close":[225.1,226.7]}}]}}}}]}}}}"#
+            )
+        };
+        // The market price is from December 2023, the closes from June 2024.
+        let old = parse_chart_close("CH0000000001", &body(1701907200)).unwrap();
+        assert_eq!(old.price, Decimal::from_str("226.7").unwrap());
+        assert_eq!(old.as_of_date.to_string(), "2024-06-04");
+        let live = parse_chart_live_quote(&body(1701907200)).unwrap();
+        assert_eq!(live.1, Decimal::from_str("226.7").unwrap());
+        // On the same day the market price is the newer one.
+        let current = parse_chart_close("CH0000000001", &body(1717488000)).unwrap();
+        assert_eq!(current.price, Decimal::from_str("140.8").unwrap());
     }
 
     #[test]
@@ -723,5 +777,37 @@ mod tests {
         assert_eq!(listing.exchange, "SW");
         assert_eq!(listing.symbol, "SAMP");
         assert_eq!(listing.source, "manual");
+    }
+
+    #[test]
+    fn a_fund_that_never_trades_keeps_its_closes() {
+        let bars = |closes: &str| {
+            let body = format!(
+                r#"{{"timestamp":[1704103200,1704189600,1704276000],
+                    "indicators":{{"quote":[{{"close":[{closes}],"volume":[0,0,0]}}]}}}}"#
+            );
+            chart_bars(&serde_json::from_str(&body).unwrap()).closes
+        };
+        assert_eq!(bars("100,110,120").len(), 3);
+        assert_eq!(bars("100,110,100").len(), 2);
+    }
+
+    #[test]
+    fn a_lagging_market_price_does_not_remove_fund_values() {
+        let chart = |kind: &str| {
+            let body = format!(
+                r#"{{"meta":{{"currency":"USD","instrumentType":"{kind}",
+                        "regularMarketPrice":100,"regularMarketTime":1704103200}},
+                    "timestamp":[1704103200,1704189600,1704276000,1704880800],
+                    "indicators":{{"quote":[{{"close":[100,103.2,105.4,106],"volume":[0,0,0,0]}}]}}}}"#
+            );
+            let result = serde_json::from_str(&body).unwrap();
+            (
+                chart_bars(&result).closes.len(),
+                latest_chart_price(&result).unwrap().1,
+            )
+        };
+        assert_eq!(chart("MUTUALFUND"), (4, Decimal::from(106)));
+        assert_eq!(chart("ETF"), (2, Decimal::from(100)));
     }
 }

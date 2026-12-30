@@ -14,7 +14,9 @@ All sources are free and need no key.
 | Crypto | CoinGecko, Kraken, Binance, Yahoo Finance |
 | Daily closes for the depot history | Yahoo Finance, Frankfurter |
 
-Several of these are public web interfaces that were not made for this purpose. They can change or stop at any time, and their terms of use apply to you. A price from the fallback sources is used only when it is at most 45 days old.
+Several of these are public web interfaces that were not made for this purpose. They can change or stop at any time, and their terms of use apply to you. A price from the fallback sources is used only when it is at most 45 days old. The value from Finanz und Wirtschaft is used only when the exchange price on the same page confirms it.
+
+Yahoo Finance sometimes repeats one price for a listing, mixes two currencies, or stops a chart. The app then compares the closes with other listings of the same security. It changes the listing only if another one reaches back as far, agrees with the last price known to be right, and is still updated. Otherwise it keeps the closes it has. A move that both listings show counts as real. A single close without a trade that is far away from the closes around it is left out. A ticker you set yourself is tried first and follows the same rules.
 
 ## What leaves your server
 
@@ -37,7 +39,7 @@ If an exchange rate for a debt is missing, the net worth stays empty, because it
 
 The chart starts on the first day an amount is known and ends with today. It is computed from what you entered, so a balance you add for an earlier date changes the past as well.
 
-- **Depots** are replayed from their transactions with daily closes. A day without a close lies on a straight line between the known prices around it.
+- **Depots** are replayed from their transactions with daily closes. Days before the first close, and days after closes that ended more than five days ago, lie on a straight line between the known prices around them.
 - **Bank accounts** hold a balance until the next one. Add older ones under **Earlier balances** in the account, and enter 0 for a time when the account was empty or not open yet.
 - **Pillar 2** holds the yearly value until the next year.
 - **Crypto, property, and debt** have no dated values. They come from the daily snapshots, so their past starts with the first snapshot.

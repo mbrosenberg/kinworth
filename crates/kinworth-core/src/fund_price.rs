@@ -37,6 +37,9 @@ pub const AUTOMATIC_PRICE_SOURCES: &[&str] = &[
 /// Default maximum quote age, in days, for fallback providers.
 pub const DEFAULT_MAX_QUOTE_AGE_DAYS: i64 = 45;
 
+/// Largest gap between a NAV and the exchange price of the same fund. Closer
+/// than the exchange rate of the euro or the dollar is to one.
+const FUW_NAV_TOLERANCE: Decimal = Decimal::from_parts(3, 0, 0, false, 2);
 const FUW_FUND_URL: &str = "https://www.fuw.ch/boerse/fonds/x/isin-";
 const SWISS_FUND_DATA_SUGGESTIONS_URL: &str =
     "https://www.swissfunddata.ch/sfdpub/api/funds/suggestions";
@@ -201,25 +204,54 @@ fn fetch_onvista(
 }
 
 /// Parse a Finanz und Wirtschaft fund page. Uses NAV, never the separate Kurs.
+///
+/// The page also writes "NAV in CHF" above values in the currency of the fund.
+/// The NAV is accepted only when the exchange price beside it, in the same
+/// currency, confirms it.
 pub fn parse_fuw_nav(isin: &str, html: &str) -> Result<PriceQuote> {
     let decoded = decode_html(html);
-    let nav_at = decoded
-        .find("NAV in ")
-        .ok_or_else(|| provider_message(FUW_SOURCE, "NAV label missing"))?;
-    let after_label = &decoded[nav_at + "NAV in ".len()..];
-    let currency: String = after_label.chars().take(3).collect();
-    if currency.len() != 3 || !currency.chars().all(|ch| ch.is_ascii_alphabetic()) {
-        return Err(provider_message(FUW_SOURCE, "NAV currency missing"));
+    let (currency, price) = labelled_price(&decoded, "NAV in ")
+        .ok_or_else(|| provider_message(FUW_SOURCE, "NAV missing"))?;
+    let confirmed = labelled_price(&decoded, "Kurs SIX").is_some_and(|(quoted_in, quoted)| {
+        quoted_in == currency && (price - quoted).abs() <= quoted * FUW_NAV_TOLERANCE
+    });
+    if !confirmed {
+        return Err(provider_message(
+            FUW_SOURCE,
+            format!("NAV labelled {currency} is not confirmed by an exchange price"),
+        ));
     }
-    let price_text = first_price_after(after_label)
-        .ok_or_else(|| provider_message(FUW_SOURCE, "NAV value missing"))?;
-    let price = parse_swiss_decimal(&price_text, FUW_SOURCE)?;
     let date_at = decoded
         .find("Kursdaten")
         .ok_or_else(|| provider_message(FUW_SOURCE, "Kursdaten missing"))?;
     let as_of = first_dmy_date(&decoded[date_at..])
         .ok_or_else(|| provider_message(FUW_SOURCE, "Kursdaten date missing"))?;
     PriceQuote::new(isin, as_of, price, &currency, FUW_SOURCE, Utc::now())
+}
+
+/// Forget the NAVs of exactly 1.
+///
+/// Earlier builds read a digit of the page's markup instead of the value.
+pub(crate) fn forget_misread_nav(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM market_prices WHERE source = ?1 AND price = '1'",
+        [FUW_SOURCE],
+    )?;
+    Ok(())
+}
+
+/// Currency and value of `<dt>{label} … in XXX</dt><dd …>value</dd>`.
+fn labelled_price(html: &str, label: &str) -> Option<(String, Decimal)> {
+    let row = &html[html.find(label)?..];
+    let (term, rest) = row.split_once("</dt>")?;
+    let currency = term.rsplit_once("in ")?.1.trim();
+    if currency.len() != 3 || !currency.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return None;
+    }
+    let (_, value) = rest.split_once("<dd")?.1.split_once('>')?;
+    let text = first_price_after(value.split('<').next()?)?;
+    let price = parse_swiss_decimal(&text, FUW_SOURCE).ok()?;
+    Some((currency.to_ascii_uppercase(), price))
 }
 
 /// Match a Swiss Fund Data suggestion to `isin` and return the share-class UUID.
@@ -628,11 +660,28 @@ mod tests {
 
     #[test]
     fn fuw_reads_usd_nav() {
-        let html =
-            r#"<span>Kursdaten</span><span>17.12.2026</span><dt>NAV in USD</dt><dd>88.10</dd>"#;
-        let quote = parse_fuw_nav("IE0000000001", html).unwrap();
+        let html = fuw_html("88.10", "USD", "17.12.2026");
+        let quote = parse_fuw_nav("IE0000000001", &html).unwrap();
         assert_eq!(quote.currency, "USD");
         assert_eq!(quote.price, Decimal::from_str("88.10").unwrap());
+    }
+
+    #[test]
+    fn fuw_rejects_a_nav_that_the_exchange_price_does_not_confirm() {
+        let page = |quoted_in: &str, quoted: &str, nav: &str| {
+            format!(
+                r#"<span>Kursdaten</span><span>17.12.2026</span><dt>Kurs SIX Swiss Exchange in {quoted_in}</dt><dd>{quoted}</dd><dt>NAV in CHF</dt><dd>{nav}</dd>"#
+            )
+        };
+        let price = |html: String| parse_fuw_nav("IE0000000001", &html).map(|quote| quote.price);
+        assert!(price(page("CHF", "100.00", "100.50")).is_ok());
+        // A value in dollars or euros below a label that says CHF.
+        assert!(price(page("CHF", "100.00", "115.00")).is_err());
+        assert!(price(page("CHF", "100.00", "108.20")).is_err());
+        assert!(price(page("JPY", "33&#39;235.00", "31&#39;361.96")).is_err());
+        let alone =
+            r#"<span>Kursdaten</span><span>17.12.2026</span><dt>NAV in CHF</dt><dd>88.10</dd>"#;
+        assert!(price(alone.to_string()).is_err());
     }
 
     #[test]
@@ -762,7 +811,7 @@ mod tests {
 
     fn fuw_html(nav: &str, currency: &str, date: &str) -> String {
         format!(
-            r#"<span>Kursdaten</span><span>{date}</span><dt>Kurs</dt><dd>1.00</dd><dt>NAV in {currency}</dt><dd>{nav}</dd>"#
+            r#"<span>Kursdaten</span><span>{date}</span><dt class="_key_1f89h_28">Kurs SIX Swiss Exchange in {currency}</dt><dd class="_value_1f89h_36">{nav}</dd><dt class="_key_1f89h_28">NAV in {currency}</dt><dd class="_value_1f89h_36">{nav}</dd>"#
         )
     }
 

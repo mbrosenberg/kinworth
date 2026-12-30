@@ -22,7 +22,7 @@ use crate::db_util::{parse_date, parse_decimal};
 use crate::error::{Error, Result};
 use crate::historical_market::{
     fx_to_chf_by_currency, historical_quotes_fetched, historical_series_is_unusable,
-    latest_on_or_before, prices_by_isin,
+    latest_on_or_before, prices_by_isin, STALE_CLOSE_DAYS,
 };
 use crate::isin_alias::{alias_map, resolve_isin};
 use crate::model::TransactionKind;
@@ -229,6 +229,8 @@ struct ReplayBook {
     prices: BTreeMap<String, Vec<Close>>,
     /// Known prices for days before or without a usable close.
     anchors: BTreeMap<String, Vec<Close>>,
+    /// Last close and later prices of each series that ended a while ago.
+    tails: BTreeMap<String, Vec<Close>>,
     live_prices: BTreeMap<String, LivePrice>,
     fx: FxToChf,
 }
@@ -313,11 +315,13 @@ fn load_replay_book(
     // Anchors come from every depot, so narrowing the chart to one depot does
     // not change what a security was worth.
     let anchors = price_anchors(&all, &prices, &live_prices, today);
+    let tails = outdated_tails(&all, &prices, &live_prices, today);
     all.retain(|trade| selected_ids.contains(&trade.account_id));
     Ok(ReplayBook {
         trades: all,
         prices,
         anchors,
+        tails,
         live_prices,
         fx,
     })
@@ -374,6 +378,48 @@ fn price_anchors(
         }
     }
     anchors
+}
+
+/// Line from the last close over the trades to the live quote where the closes
+/// ended a while ago. Holding that close would book the whole change since then on `today`.
+fn outdated_tails(
+    trades: &[ReplayTrade],
+    prices: &BTreeMap<String, Vec<Close>>,
+    live_prices: &BTreeMap<String, LivePrice>,
+    today: NaiveDate,
+) -> BTreeMap<String, Vec<Close>> {
+    let mut tails = BTreeMap::new();
+    for (isin, series) in prices {
+        let (Some(last), Some(live)) = (series.last(), live_prices.get(isin)) else {
+            continue;
+        };
+        let later = trades.iter().filter(|trade| {
+            trade.isin == *isin && trade.trade_date > last.0 && trade.trade_date <= today
+        });
+        if (today - last.0).num_days() <= STALE_CLOSE_DAYS
+            || live.as_of <= last.0
+            || !live.currency.eq_ignore_ascii_case(&last.2)
+            || later.clone().any(|trade| is_split(&trade.raw_type))
+        {
+            continue;
+        }
+        let mut line = BTreeMap::from([(last.0, last.1)]);
+        line.extend(
+            later
+                .filter(|trade| {
+                    matches!(trade.kind, TransactionKind::Buy | TransactionKind::Sell)
+                        && trade.price > Decimal::ZERO
+                        && trade.currency.eq_ignore_ascii_case(&last.2)
+                })
+                .map(|trade| (trade.trade_date, trade.price)),
+        );
+        line.insert(live.as_of, live.price);
+        let line = line
+            .into_iter()
+            .map(|(date, price)| (date, price, last.2.clone()));
+        tails.insert(isin.clone(), line.collect());
+    }
+    tails
 }
 
 /// Price on `day` along the straight line between the two nearest anchors.
@@ -721,6 +767,18 @@ fn quote_for(
             return Some(live_quote(live, origin));
         }
     }
+    if let Some((price, currency)) = book
+        .tails
+        .get(isin)
+        .filter(|tail| tail.first().is_some_and(|last| last.0 < day))
+        .and_then(|tail| anchored_price(tail, day))
+    {
+        return Some(DayQuote {
+            price,
+            currency,
+            origin,
+        });
+    }
     if let Some(quote) = series.and_then(|series| historical_quote(series, day)) {
         return Some(quote);
     }
@@ -777,7 +835,6 @@ fn usable_price_book(
                 live.map(|quote| quote.price),
                 live.map(|quote| quote.currency.as_str()),
                 today,
-                false,
                 |currency, day| fx.rate(currency, day),
             )
         })
@@ -2351,6 +2408,55 @@ mod tests {
             point_on(&history, date(2024, 6, 9)).market_value_chf,
             dec("500")
         );
+    }
+
+    #[test]
+    fn closes_that_ended_a_while_ago_run_to_the_live_quote() {
+        let book = Book::open();
+        book.security("XX0000000001", "Synthetic Equity");
+        let depot = book.depot("Sample Depot", "free_assets", "Person A");
+        book.trade(
+            depot,
+            "buy",
+            Trade {
+                isin: "XX0000000001",
+                ..buy(date(2024, 6, 3), "10", "780")
+            },
+        );
+        for (day, close) in (3..=9).zip(["78", "80", "81", "80.2", "79.9", "80.3", "80"]) {
+            book.close_price("XX0000000001", date(2024, 6, day), close, "CHF");
+        }
+        book.live_price("XX0000000001", date(2024, 6, 29), "100", "CHF");
+        let history = book.history(filter_all(DepotRange::Max), date(2024, 6, 29));
+        let value = |day| point_on(&history, date(2024, 6, day)).market_value_chf;
+        assert_eq!(value(5), dec("810"));
+        assert_eq!(value(9), dec("800"));
+        assert_eq!(value(19), dec("900"));
+        assert_eq!(value(28), dec("990"));
+        assert_eq!(value(29), dec("1000"));
+    }
+
+    #[test]
+    fn trades_after_the_last_close_are_points_of_the_line() {
+        let book = Book::open();
+        book.security("XX0000000001", "Synthetic Equity");
+        let depot = book.depot("Sample Depot", "free_assets", "Person A");
+        let bought = |day, price| Trade {
+            isin: "XX0000000001",
+            price,
+            ..buy(day, "10", "1000")
+        };
+        book.trade(depot, "first", bought(date(2024, 6, 3), "100"));
+        for (day, close) in (3..=7).zip(["100", "101", "99", "101", "100"]) {
+            book.close_price("XX0000000001", date(2024, 6, day), close, "CHF");
+        }
+        book.trade(depot, "second", bought(date(2024, 6, 17), "50"));
+        book.live_price("XX0000000001", date(2024, 6, 27), "120", "CHF");
+        let history = book.history(filter_all(DepotRange::Max), date(2024, 6, 27));
+        let value = |day| point_on(&history, date(2024, 6, day)).market_value_chf;
+        assert_eq!(value(12), dec("750"));
+        assert_eq!(value(17), dec("1000"));
+        assert_eq!(value(22), dec("1700"));
     }
 
     #[test]

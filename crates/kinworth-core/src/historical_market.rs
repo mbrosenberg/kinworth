@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
 
-use chrono::{Days, NaiveDate, TimeZone, Utc};
+use chrono::{Days, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -18,23 +18,31 @@ use crate::currency::{major_unit, normalize_currency, normalize_isin};
 use crate::db_util::{parse_date, parse_decimal, timestamp};
 use crate::decimal_util::canonical_decimal;
 use crate::error::{Error, Result};
+use crate::fund_price::DEFAULT_MAX_QUOTE_AGE_DAYS;
 use crate::http::{get_retrying, polite_pause, MarketHttp};
-use crate::isin_alias::{alias_map, resolve_isin};
-use crate::listings::get_listing;
+use crate::isin_alias::{alias_map, aliased_from_isins, resolve_isin};
+use crate::listing_choice::{
+    agrees, continues, has_ended, is_better, is_dead, is_doubtful, materially_apart,
+    reaches_back_to, DatedClose, ListingHistory,
+};
+use crate::listings::{get_listing, listing_is_override};
+use crate::pricing::{upsert_market_price, PriceQuote};
 use crate::yahoo::{
-    parse_chart_live_quote, rank_history_search_quotes, resolve_listing_from_yahoo_search,
-    search_isin, yahoo_daily_history_url, yahoo_symbol, YahooSearchQuote, YAHOO_REQUEST_DELAY,
-    YAHOO_SOURCE,
+    chart_bars, parse_chart_live_quote, parse_chart_misprints, rank_history_search_quotes,
+    resolve_listing_from_yahoo_search, search_isin, yahoo_daily_history_url, yahoo_symbol,
+    YAHOO_REQUEST_DELAY, YAHOO_SOURCE,
 };
 
 /// Relative gap versus the live quote that counts as a material divergence.
-const MATERIAL_LIVE_DIVERGENCE: &str = "0.03";
+pub(crate) const MATERIAL_LIVE_DIVERGENCE: Decimal = Decimal::from_parts(3, 0, 0, false, 2);
 /// Relative range inside the recent tail that still counts as a flat series.
-const FLAT_TAIL_RANGE: &str = "0.001";
+const FLAT_TAIL_RANGE: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
 /// Valid closes inspected when looking for a frozen tail.
-const FLAT_TAIL_LEN: usize = 5;
+pub(crate) const FLAT_TAIL_LEN: usize = 5;
 /// Calendar days after the last valid close before the series is treated as stale.
-const STALE_CLOSE_DAYS: i64 = 5;
+pub(crate) const STALE_CLOSE_DAYS: i64 = 5;
+/// Other listings of a security that one refresh asks at most.
+const MAX_OTHER_LISTINGS: usize = 5;
 
 /// Frankfurter host for historical daily rates. No API key is required.
 pub const FRANKFURTER_SERIES_ROOT: &str = "https://api.frankfurter.app";
@@ -81,7 +89,7 @@ CREATE TABLE IF NOT EXISTS historical_coverage (
 
 /// A cached series that starts this close to the first needed day covers it.
 /// Weekends and holidays leave the first few days without a quote.
-const START_TOLERANCE_DAYS: i64 = 10;
+pub(crate) const START_TOLERANCE_DAYS: i64 = 10;
 
 /// One cached daily close.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,40 +327,18 @@ pub fn parse_yahoo_daily_closes(body: &str) -> Result<Vec<ParsedClose>> {
         .pointer("/meta/currency")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let Some(timestamps) = result.get("timestamp").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
-    let Some(closes) = result
-        .pointer("/indicators/quote/0/close")
-        .and_then(Value::as_array)
-    else {
-        return Ok(Vec::new());
-    };
-    let mut points = Vec::new();
-    for (stamp, close) in timestamps.iter().zip(closes.iter()) {
-        if close.is_null() {
-            continue;
-        }
-        let Some(seconds) = stamp.as_i64() else {
-            continue;
-        };
-        let Some(datetime) = Utc.timestamp_opt(seconds, 0).single() else {
-            continue;
-        };
-        let Ok(price) = json_decimal(close, YAHOO_SOURCE) else {
-            continue;
-        };
-        if price <= Decimal::ZERO {
-            continue;
-        }
-        let (price, currency) = major_unit(price, quoted_in)?;
-        points.push(ParsedClose {
-            date: datetime.date_naive(),
-            price,
-            currency,
-        });
-    }
-    Ok(points)
+    chart_bars(result)
+        .closes
+        .into_iter()
+        .map(|(date, price)| {
+            let (price, currency) = major_unit(price, quoted_in)?;
+            Ok(ParsedClose {
+                date,
+                price,
+                currency,
+            })
+        })
+        .collect()
 }
 
 /// Parse a Frankfurter time-series payload of daily rates into CHF.
@@ -392,9 +378,9 @@ pub fn parse_frankfurter_series(body: &str) -> Result<Vec<HistoricalFxPoint>> {
                         provider: FRANKFURTER_SOURCE,
                         message: format!("no CHF rate on {date_text}"),
                     })?;
-                json_decimal(quote, FRANKFURTER_SOURCE)?
+                json_decimal(quote)?
             }
-            other => json_decimal(other, FRANKFURTER_SOURCE)?,
+            other => json_decimal(other)?,
         };
         if rate <= Decimal::ZERO {
             continue;
@@ -420,15 +406,12 @@ pub fn frankfurter_series_url(start: NaiveDate, end: NaiveDate, currency: &str) 
 ///
 /// A quiet money-market or bond series stays usable when the live quote still
 /// matches the last close. A flat tail is rejected only when the live quote
-/// has moved materially away from that last close. When `require_recent` is
-/// set, a freshly fetched series whose last valid close is stale is also
-/// rejected after the same live-quote divergence.
+/// has moved materially away from it.
 pub fn historical_series_is_unusable<F>(
-    series: &[(NaiveDate, Decimal, String)],
+    series: &[DatedClose],
     live_price: Option<Decimal>,
     live_currency: Option<&str>,
     today: NaiveDate,
-    require_recent: bool,
     mut to_chf: F,
 ) -> bool
 where
@@ -458,12 +441,10 @@ where
     let Some(divergence) = relative_gap(live_chf, last_chf) else {
         return false;
     };
-    if divergence < decimal_const(MATERIAL_LIVE_DIVERGENCE) {
+    if divergence < MATERIAL_LIVE_DIVERGENCE {
         return false;
     }
-    let stale =
-        require_recent && today.signed_duration_since(*last_date).num_days() > STALE_CLOSE_DAYS;
-    stale || tail_is_flat(series)
+    tail_is_flat(series)
 }
 
 fn price_in_chf<F>(
@@ -482,7 +463,7 @@ where
     price.checked_mul(rate)
 }
 
-fn relative_gap(left: Decimal, right: Decimal) -> Option<Decimal> {
+pub(crate) fn relative_gap(left: Decimal, right: Decimal) -> Option<Decimal> {
     if right <= Decimal::ZERO {
         return None;
     }
@@ -491,7 +472,7 @@ fn relative_gap(left: Decimal, right: Decimal) -> Option<Decimal> {
         .and_then(|gap| gap.checked_div(right))
 }
 
-fn tail_is_flat(series: &[(NaiveDate, Decimal, String)]) -> bool {
+fn tail_is_flat(series: &[DatedClose]) -> bool {
     if series.len() < FLAT_TAIL_LEN {
         return false;
     }
@@ -500,23 +481,18 @@ fn tail_is_flat(series: &[(NaiveDate, Decimal, String)]) -> bool {
     if first <= Decimal::ZERO {
         return false;
     }
-    let limit = decimal_const(FLAT_TAIL_RANGE);
     tail.iter().all(|(_, price, _)| {
         relative_gap(*price, first)
-            .map(|gap| gap <= limit)
+            .map(|gap| gap <= FLAT_TAIL_RANGE)
             .unwrap_or(false)
     })
 }
 
-fn decimal_const(text: &str) -> Decimal {
-    Decimal::from_str(text).unwrap_or(Decimal::ZERO)
-}
-
 /// Refresh historical closes and CHF rates for every broker security transaction.
 ///
-/// Network failures are counted and skipped. A frozen or empty primary series is
-/// replaced from another Yahoo listing when one is healthy. Each healthy series
-/// is fetched from its latest stored date, with a short overlap. The settings
+/// Network failures are counted and skipped. Every series is fetched as a whole
+/// once, and compared with other Yahoo listings when it is doubtful. After that
+/// it is fetched from its latest stored date, with a short overlap. The settings
 /// stamp is written only when at least one series succeeded.
 pub fn refresh_historical_market(
     conn: &Connection,
@@ -525,6 +501,7 @@ pub fn refresh_historical_market(
     ensure_historical_tables(conn)?;
     let today = crate::settings::snapshot_today(conn)?;
     let aliases = alias_map(conn)?;
+    let retired = aliased_from_isins(conn)?;
     let trades = broker_security_trades(conn)?;
     let mut isins = BTreeSet::new();
     let mut currencies = BTreeSet::new();
@@ -569,19 +546,11 @@ pub fn refresh_historical_market(
         first_yahoo = false;
         let series_start = isin_starts.get(isin).copied().unwrap_or(start);
         let cached = historical_closes(conn, isin)?;
-        let live = latest_stored_live_quote(conn, isin)?;
-        let cached_unusable = series_has_mixed_currencies(&cached)
-            || (!cached.is_empty()
-                && historical_series_is_unusable(
-                    &cached,
-                    live.as_ref().map(|quote| quote.1),
-                    live.as_ref().map(|quote| quote.2.as_str()),
-                    today,
-                    false,
-                    |currency, day| cached_fx_to_chf(conn, currency, day).ok().flatten(),
-                ));
         let coverage_key = format!("isin:{isin}");
-        let full_fetch = cached_unusable
+        let checked_key = format!("checked:{isin}");
+        let checked = was_checked(conn, &checked_key)?;
+        let full_fetch = series_has_mixed_currencies(&cached)
+            || !checked
             || !reaches_back(
                 conn,
                 &coverage_key,
@@ -591,20 +560,26 @@ pub fn refresh_historical_market(
         let latest = if full_fetch {
             None
         } else {
-            latest_historical_price_date(conn, isin)?
+            cached.last().map(|(date, _, _)| *date)
         };
         let fetch_start = incremental_start(series_start, latest, today);
-        match fetch_security_history(
-            conn,
-            http,
-            isin,
-            series_start,
+        let span = FetchSpan {
+            // Closes from before the first purchase are kept.
+            series_start: cached
+                .first()
+                .map_or(series_start, |first| first.0.min(series_start)),
             fetch_start,
-            today,
-            full_fetch,
-        ) {
-            Ok(stored) => {
-                remember_coverage(conn, &coverage_key, series_start)?;
+            end: today,
+        };
+        match fetch_security_history(conn, http, isin, span, full_fetch, checked) {
+            Ok((stored, complete)) => {
+                if complete {
+                    remember_coverage(conn, &coverage_key, series_start)?;
+                    remember_coverage(conn, &checked_key, series_start)?;
+                }
+                if !retired.contains(isin) {
+                    replace_outdated_live_quote(conn, isin)?;
+                }
                 report.securities_fetched += 1;
                 report.prices_stored += stored;
             }
@@ -655,6 +630,41 @@ pub fn refresh_historical_market(
     Ok(report)
 }
 
+/// Store the last close as the live quote when that quote is outdated.
+///
+/// The quote comes from the primary listing. It gives way to the closes of
+/// another listing that was preferred to it, and to closes that are much newer.
+/// A price entered by hand still wins. A close in a currency without a live
+/// rate is left out, because the position would lose its value.
+fn replace_outdated_live_quote(conn: &Connection, isin: &str) -> Result<()> {
+    let Some((as_of, _, _)) = latest_stored_live_quote(conn, isin)? else {
+        return Ok(());
+    };
+    let primary =
+        get_listing(conn, isin)?.map(|listing| yahoo_symbol(&listing.symbol, &listing.exchange));
+    let chosen = history_series(conn, isin)?
+        .zip(primary)
+        .is_some_and(|((symbol, _), primary)| !same_symbol(&symbol, &primary));
+    let closes = historical_closes(conn, isin)?;
+    let newer = |date: NaiveDate| {
+        (chosen && date >= as_of) || (date - as_of).num_days() > DEFAULT_MAX_QUOTE_AGE_DAYS
+    };
+    let Some((date, price, currency)) = closes.last().filter(|(date, _, _)| newer(*date)) else {
+        return Ok(());
+    };
+    let convertible = currency == "CHF"
+        || conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM fx_rates WHERE base_currency = ?1)",
+            params![currency],
+            |row| row.get(0),
+        )?;
+    if convertible {
+        let quote = PriceQuote::new(isin, *date, *price, currency, YAHOO_SOURCE, Utc::now())?;
+        upsert_market_price(conn, &quote)?;
+    }
+    Ok(())
+}
+
 fn remember_start(starts: &mut BTreeMap<String, NaiveDate>, key: &str, date: NaiveDate) {
     starts
         .entry(key.to_string())
@@ -683,15 +693,6 @@ fn incremental_start(
     } else {
         start
     }
-}
-
-fn latest_historical_price_date(conn: &Connection, isin: &str) -> Result<Option<NaiveDate>> {
-    let value: Option<String> = conn.query_row(
-        "SELECT MAX(price_date) FROM historical_security_prices WHERE isin = ?1",
-        params![isin],
-        |row| row.get(0),
-    )?;
-    value.map(|text| parse_date(&text)).transpose()
 }
 
 /// First and last cached rate date of one currency.
@@ -757,6 +758,16 @@ pub(crate) fn forget_pound_history(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// True when the series was fetched as a whole and compared with the other
+/// listings once. Series from before that check can hold misprints.
+fn was_checked(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM historical_coverage WHERE series = ?1)",
+        params![key],
+        |row| row.get(0),
+    )?)
+}
+
 fn remember_coverage(conn: &Connection, series: &str, start: NaiveDate) -> Result<()> {
     conn.execute(
         "INSERT INTO historical_coverage (series, requested_from) VALUES (?1, ?2)
@@ -767,176 +778,302 @@ fn remember_coverage(conn: &Connection, series: &str, start: NaiveDate) -> Resul
     Ok(())
 }
 
+/// First day of a whole series and of its missing end, and the last day.
+struct FetchSpan {
+    series_start: NaiveDate,
+    fetch_start: NaiveDate,
+    end: NaiveDate,
+}
+
+/// Bring one series up to date.
+///
+/// Returns the number of closes and whether the whole series was fetched.
 fn fetch_security_history(
     conn: &Connection,
     http: &impl MarketHttp,
     isin: &str,
-    series_start: NaiveDate,
-    fetch_start: NaiveDate,
-    end: NaiveDate,
+    span: FetchSpan,
     full_fetch: bool,
-) -> Result<u64> {
+    checked: bool,
+) -> Result<(u64, bool)> {
     let isin = normalize_isin(isin)?;
     let listing = match get_listing(conn, &isin)? {
         Some(listing) => listing,
         None => resolve_listing_from_yahoo_search(conn, http, &isin)?,
     };
-    let primary_symbol = yahoo_symbol(&listing.symbol, &listing.exchange);
-    if !full_fetch {
-        if let Some(stored) = try_incremental_history(
-            conn,
-            http,
-            &isin,
-            &listing.currency,
-            &primary_symbol,
-            fetch_start,
-            end,
-        )? {
-            return Ok(stored);
+    let series = history_series(conn, &isin)?;
+    let request = HistoryRequest {
+        isin: &isin,
+        primary_symbol: yahoo_symbol(&listing.symbol, &listing.exchange),
+        // A ticker set by hand since the last fetch replaces the stored one.
+        set_by_hand: listing_is_override(&listing)
+            && series
+                .as_ref()
+                .is_some_and(|(_, stored_at)| listing.updated_at > *stored_at),
+        stored_symbol: series.map(|(symbol, _)| symbol),
+        checked,
+        start: span.series_start,
+        end: span.end,
+    };
+    let updated = if full_fetch || request.set_by_hand {
+        None
+    } else {
+        continue_history(conn, http, &request, span.fetch_start)?
+    };
+    match updated {
+        Some((stored, false)) => Ok((stored, false)),
+        // The stored series is up to date, also when no other listing answers.
+        Some((stored, true)) => {
+            let chosen = choose_history(conn, http, &request).map_or(0, |(stored, _)| stored);
+            Ok((chosen.max(stored), false))
+        }
+        None => choose_history(conn, http, &request),
+    }
+}
+
+struct HistoryRequest<'a> {
+    isin: &'a str,
+    primary_symbol: String,
+    /// Listing that owns the stored series.
+    stored_symbol: Option<String>,
+    set_by_hand: bool,
+    /// The stored series was compared with the other listings before.
+    checked: bool,
+    start: NaiveDate,
+    end: NaiveDate,
+}
+
+impl HistoryRequest<'_> {
+    /// Listing that owns the series, unless the ticker was changed by hand.
+    fn current_symbol(&self) -> &str {
+        match &self.stored_symbol {
+            Some(symbol) if !self.set_by_hand => symbol,
+            _ => &self.primary_symbol,
         }
     }
-    replace_with_healthy_history(conn, http, &isin, &primary_symbol, series_start, end)
+
+    /// True when the current listing was preferred to the primary one.
+    fn is_chosen(&self) -> bool {
+        self.checked && !same_symbol(self.current_symbol(), &self.primary_symbol)
+    }
+}
+
+fn same_symbol(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
 }
 
 /// Fetch the overlap window from the listing that owns the stored series.
 ///
-/// Returns `Ok(None)` when the stored series must be replaced instead of
-/// spliced: mixed currencies, a different listing currency, or a frozen tail.
-fn try_incremental_history(
+/// Returns the number of closes and whether the series is doubtful, or
+/// `Ok(None)` when it cannot be continued: no answer, or closes in another
+/// currency than before.
+fn continue_history(
     conn: &Connection,
     http: &impl MarketHttp,
-    isin: &str,
-    listing_currency: &str,
-    primary_symbol: &str,
+    request: &HistoryRequest<'_>,
     fetch_start: NaiveDate,
-    end: NaiveDate,
-) -> Result<Option<u64>> {
-    let cached = historical_closes(conn, isin)?;
-    if cached.is_empty() || series_has_mixed_currencies(&cached) {
+) -> Result<Option<(u64, bool)>> {
+    let cached = historical_closes(conn, request.isin)?;
+    let Some((first, _, currency)) = cached.first() else {
         return Ok(None);
-    }
-    let stored_currency = uniform_series_currency(&cached);
-    let stored_symbol = history_series_symbol(conn, isin)?;
-    let incremental_symbol = match stored_symbol.as_deref() {
-        Some(symbol) => symbol.to_string(),
-        None => {
-            if stored_currency
-                .as_deref()
-                .is_some_and(|currency| !currency.eq_ignore_ascii_case(listing_currency))
-            {
-                return Ok(None);
-            }
-            primary_symbol.to_string()
-        }
     };
-    let fetched = match fetch_symbol_history(http, &incremental_symbol, fetch_start, end) {
-        Ok(fetched) => fetched,
-        Err(_) if !incremental_symbol.eq_ignore_ascii_case(primary_symbol) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    if fetched_currency_conflicts(&fetched.closes, stored_currency.as_deref()) {
+    let symbol = request.current_symbol();
+    let Ok(mut fetched) = fetch_symbol_history(http, symbol, fetch_start, request.end) else {
         return Ok(None);
-    }
-    let stored = store_closes(
-        conn,
-        isin,
-        &incremental_symbol,
-        &fetched.closes,
-        fetch_start,
-        end,
-        false,
-    )?;
-    let cached = historical_closes(conn, isin)?;
-    if series_has_mixed_currencies(&cached)
-        || series_unusable_now(conn, isin, &cached, fetched.live.as_ref(), end)?
+    };
+    if fetched
+        .closes
+        .iter()
+        .any(|close| !close.2.eq_ignore_ascii_case(currency))
     {
         return Ok(None);
     }
-    Ok(Some(stored))
+    // The first bar has no earlier neighbor that could expose a misprint, and
+    // an earlier refresh has already seen it.
+    if *first < fetch_start && fetched.closes.len() > 1 {
+        fetched.closes.remove(0);
+    }
+    let range = (fetch_start, request.end);
+    let stored = extend_closes(conn, request.isin, symbol, &fetched, range)?;
+    let cached = historical_closes(conn, request.isin)?;
+    let live = fetched.live.as_ref();
+    let doubtful = is_doubtful(&cached, live, request.end, request.is_chosen());
+    Ok(Some((stored, doubtful)))
 }
 
-struct FetchedHistory {
-    closes: Vec<ParsedClose>,
-    live: Option<(NaiveDate, Decimal, String)>,
-}
-
-fn replace_with_healthy_history(
+/// Fetch the whole series and store the most credible listing.
+///
+/// The current listing stays unless there is a reason to doubt it and another
+/// listing is better. A doubt alone never removes closes: a security can really
+/// stand still for a week and then move, or have been delisted.
+///
+/// Returns the number of closes and whether the listing sent a whole series.
+fn choose_history(
     conn: &Connection,
     http: &impl MarketHttp,
-    isin: &str,
-    primary_symbol: &str,
-    start: NaiveDate,
-    end: NaiveDate,
-) -> Result<u64> {
-    let mut saw_success = false;
-    let mut last_err = None;
-    match fetch_symbol_history(http, primary_symbol, start, end) {
-        Ok(fetched) => {
-            saw_success = true;
-            if history_is_healthy(conn, isin, &fetched, end)? {
-                return store_closes(
-                    conn,
-                    isin,
-                    primary_symbol,
-                    &fetched.closes,
-                    start,
-                    end,
-                    true,
-                );
-            }
-        }
-        Err(err) => last_err = Some(err),
+    request: &HistoryRequest<'_>,
+) -> Result<(u64, bool)> {
+    let (isin, end) = (request.isin, request.end);
+    let range = (request.start, end);
+    let mut cached = historical_closes(conn, isin)?;
+    if series_has_mixed_currencies(&cached) {
+        cached.clear();
     }
-    pause_between_requests();
-    match search_isin(http, isin) {
-        Ok(quotes) => {
-            for quote in rank_history_search_quotes(&quotes) {
-                if quote.symbol.eq_ignore_ascii_case(primary_symbol) {
-                    continue;
-                }
-                pause_between_requests();
-                match fetch_quote_history(http, &quote, start, end) {
-                    Ok(fetched) => {
-                        saw_success = true;
-                        if history_is_healthy(conn, isin, &fetched, end)? {
-                            return store_closes(
-                                conn,
-                                isin,
-                                &quote.symbol,
-                                &fetched.closes,
-                                start,
-                                end,
-                                true,
-                            );
-                        }
-                    }
-                    Err(_) => continue,
-                }
-            }
-        }
-        Err(err) => {
-            if last_err.is_none() {
-                last_err = Some(err);
-            }
-        }
+    let symbol = request.current_symbol();
+    let from_cache = |live| ListingHistory {
+        closes: cached.clone(),
+        misprints: Vec::new(),
+        live,
+    };
+    let answer = match fetch_symbol_history(http, symbol, request.start, end) {
+        // Out of reach, perhaps only today.
+        Err(err) if !has_ended(&cached, end) => return Err(err),
+        answer => answer,
+    };
+    // Without an answer the closes from before stand for the listing.
+    let (current, answered) = match answer {
+        Ok(history) if history.closes.is_empty() => (from_cache(history.live), Ok(false)),
+        Ok(history) => (history, Ok(true)),
+        Err(err) => (from_cache(None), Err(err)),
+    };
+    let first = |series: &[DatedClose]| series.first().map(|(date, _, _)| *date);
+    let live = current.live.as_ref();
+    let other = if is_doubtful(&current.closes, live, end, request.is_chosen()) {
+        let oldest = first(&cached).into_iter().chain(first(&current.closes));
+        better_listing(conn, http, request, &current, oldest.min())
+    } else {
+        longer_primary(conn, http, request, &current)
+    };
+    if let Some((symbol, other)) = other {
+        let stored = store_closes(conn, isin, &symbol, &other.closes, range, true)?;
+        return Ok((stored, true));
     }
-    if saw_success {
-        delete_historical_prices(conn, isin)?;
-        return Ok(0);
+    if !answered? {
+        return Ok((0, false));
     }
-    Err(last_err.unwrap_or_else(|| Error::Provider {
-        provider: YAHOO_SOURCE,
-        message: format!("no Yahoo history for {isin}"),
-    }))
+    let whole = reaches_back_to(&current.closes, first(&cached));
+    let one_currency = cached
+        .iter()
+        .all(|(_, _, currency)| currency.eq_ignore_ascii_case(&current.closes[0].2));
+    let stored = if !cached.is_empty()
+        && one_currency
+        && (!request.set_by_hand || continues(&cached, &current.closes))
+    {
+        extend_closes(conn, isin, symbol, &current, range)?
+    } else if whole || request.set_by_hand {
+        store_closes(conn, isin, symbol, &current.closes, range, true)?
+    } else {
+        0
+    };
+    Ok((stored, whole || request.set_by_hand))
 }
 
-fn fetch_quote_history(
+/// The primary listing, when the preferred one is younger than the purchase
+/// and both agree on the last days.
+fn longer_primary(
+    conn: &Connection,
     http: &impl MarketHttp,
-    quote: &YahooSearchQuote,
-    start: NaiveDate,
-    end: NaiveDate,
-) -> Result<FetchedHistory> {
-    fetch_symbol_history(http, &quote.symbol, start, end)
+    request: &HistoryRequest<'_>,
+    current: &ListingHistory,
+) -> Option<(String, ListingHistory)> {
+    let symbol = &request.primary_symbol;
+    if same_symbol(symbol, request.current_symbol())
+        || reaches_back_to(&current.closes, Some(request.start))
+    {
+        return None;
+    }
+    pause_between_requests();
+    let primary = fetch_symbol_history(http, symbol, request.start, request.end).ok()?;
+    let mut rates = ComparisonRates::new(conn, http, request);
+    let longer = primary.closes.first()?.0 < current.closes.first()?.0;
+    let credible = longer
+        && !is_dead(&primary.closes, primary.live.as_ref(), request.end)
+        && agrees(&current.closes, &primary, |left, right| {
+            rates.apart(left, right)
+        });
+    credible.then(|| (symbol.clone(), primary))
+}
+
+/// First other listing that is more credible than the doubtful current one.
+fn better_listing(
+    conn: &Connection,
+    http: &impl MarketHttp,
+    request: &HistoryRequest<'_>,
+    current: &ListingHistory,
+    oldest: Option<NaiveDate>,
+) -> Option<(String, ListingHistory)> {
+    let (start, end) = (request.start, request.end);
+    let mut rates = ComparisonRates::new(conn, http, request);
+    pause_between_requests();
+    let mut found = search_isin(http, request.isin).unwrap_or_default();
+    if found.is_empty() {
+        // Yahoo now and then answers a search with an empty list.
+        pause_between_requests();
+        found = search_isin(http, request.isin).unwrap_or_default();
+    }
+    let others = rank_history_search_quotes(&found)
+        .into_iter()
+        .map(|quote| quote.symbol)
+        .filter(|symbol| !same_symbol(symbol, &request.primary_symbol));
+    std::iter::once(request.primary_symbol.clone())
+        .chain(others)
+        .filter(|symbol| !same_symbol(symbol, request.current_symbol()))
+        .take(MAX_OTHER_LISTINGS)
+        .find_map(|symbol| {
+            pause_between_requests();
+            let other = fetch_symbol_history(http, &symbol, start, end).ok()?;
+            let apart = |left: &DatedClose, right: &DatedClose| rates.apart(left, right);
+            is_better(current, &other, oldest, end, apart).then_some((symbol, other))
+        })
+}
+
+/// Rates into CHF to compare two listings.
+///
+/// Fetched rates stay in memory. Stored, they would look like the series of a
+/// currency that the ledger uses, and no later refresh would continue it.
+struct ComparisonRates<'a, H> {
+    conn: &'a Connection,
+    http: &'a H,
+    fetched: BTreeMap<String, Vec<HistoricalFxPoint>>,
+    range: (NaiveDate, NaiveDate),
+}
+
+impl<'a, H: MarketHttp> ComparisonRates<'a, H> {
+    fn new(conn: &'a Connection, http: &'a H, request: &HistoryRequest<'_>) -> Self {
+        Self {
+            conn,
+            http,
+            fetched: BTreeMap::new(),
+            range: (request.start, request.end),
+        }
+    }
+
+    /// Whether two prices differ materially. `None` without a rate.
+    fn apart(&mut self, left: &DatedClose, right: &DatedClose) -> Option<bool> {
+        if left.2.eq_ignore_ascii_case(&right.2) {
+            return Some(materially_apart(left.1, right.1));
+        }
+        Some(materially_apart(self.in_chf(left)?, self.in_chf(right)?))
+    }
+
+    fn in_chf(&mut self, (day, price, currency): &DatedClose) -> Option<Decimal> {
+        price_in_chf(*price, currency, *day, &mut |currency, day| {
+            self.rate(currency, day)
+        })
+    }
+
+    fn rate(&mut self, currency: &str, day: NaiveDate) -> Option<Decimal> {
+        let (conn, http, (start, end)) = (self.conn, self.http, self.range);
+        let points = self.fetched.entry(currency.to_string()).or_insert_with(|| {
+            pause_between_requests();
+            request_fx_history(http, currency, start, end).unwrap_or_default()
+        });
+        let known = points.partition_point(|point| point.rate_date <= day);
+        match points[..known].last() {
+            Some(point) => Some(point.rate),
+            None => cached_fx_to_chf(conn, currency, day).ok().flatten(),
+        }
+    }
 }
 
 fn fetch_symbol_history(
@@ -944,7 +1081,7 @@ fn fetch_symbol_history(
     symbol: &str,
     start: NaiveDate,
     end: NaiveDate,
-) -> Result<FetchedHistory> {
+) -> Result<ListingHistory> {
     let period1 = unix_date(start);
     let period2 = unix_date(end.succ_opt().unwrap_or(end));
     let url = yahoo_daily_history_url(symbol, period1, period2);
@@ -955,64 +1092,63 @@ fn fetch_symbol_history(
             message: format!("HTTP {}", response.status),
         });
     }
-    Ok(FetchedHistory {
-        closes: parse_yahoo_daily_closes(&response.body)?,
+    Ok(ListingHistory {
+        closes: parse_yahoo_daily_closes(&response.body)?
+            .into_iter()
+            .map(|close| (close.date, close.price, close.currency))
+            .collect(),
+        misprints: parse_chart_misprints(&response.body),
         live: parse_chart_live_quote(&response.body),
     })
 }
 
-fn history_is_healthy(
+/// Add closes to the stored series of the same listing.
+///
+/// Stored days that the answer lacks are kept, because a provider sometimes
+/// sends a shorter chart. Only its misprints are removed. Closes from before a
+/// split are kept as well: Yahoo adjusts them later, the transactions are not.
+fn extend_closes(
     conn: &Connection,
     isin: &str,
-    fetched: &FetchedHistory,
-    today: NaiveDate,
-) -> Result<bool> {
-    if fetched.closes.is_empty() {
-        return Ok(false);
+    symbol: &str,
+    history: &ListingHistory,
+    range: (NaiveDate, NaiveDate),
+) -> Result<u64> {
+    for day in &history.misprints {
+        conn.execute(
+            "DELETE FROM historical_security_prices WHERE isin = ?1 AND price_date = ?2",
+            params![isin, day.to_string()],
+        )?;
     }
-    let series = closes_as_series(&fetched.closes);
-    Ok(!series_unusable_now(
-        conn,
-        isin,
-        &series,
-        fetched.live.as_ref(),
-        today,
-    )?)
-}
-
-fn series_unusable_now(
-    conn: &Connection,
-    isin: &str,
-    series: &[(NaiveDate, Decimal, String)],
-    chart_live: Option<&(NaiveDate, Decimal, String)>,
-    today: NaiveDate,
-) -> Result<bool> {
-    let stored_live = latest_stored_live_quote(conn, isin)?;
-    let live = chart_live.cloned().or(stored_live);
-    Ok(historical_series_is_unusable(
-        series,
-        live.as_ref().map(|quote| quote.1),
-        live.as_ref().map(|quote| quote.2.as_str()),
-        today,
-        true,
-        |currency, day| cached_fx_to_chf(conn, currency, day).ok().flatten(),
-    ))
-}
-
-fn closes_as_series(closes: &[ParsedClose]) -> Vec<(NaiveDate, Decimal, String)> {
-    closes
+    let split: Option<String> = conn.query_row(
+        "SELECT MAX(trade_date) FROM transactions
+         WHERE isin = ?1 AND LOWER(raw_type) LIKE '%split%'",
+        params![isin],
+        |row| row.get(0),
+    )?;
+    let Some(split) = split else {
+        return store_closes(conn, isin, symbol, &history.closes, range, false);
+    };
+    let split = parse_date(&split)?;
+    let stored: BTreeSet<NaiveDate> = historical_closes(conn, isin)?
+        .into_iter()
+        .map(|(date, _, _)| date)
+        .collect();
+    let closes: Vec<DatedClose> = history
+        .closes
         .iter()
-        .map(|close| (close.date, close.price, close.currency.clone()))
-        .collect()
+        .filter(|(date, _, _)| *date >= split || !stored.contains(date))
+        .cloned()
+        .collect();
+    store_closes(conn, isin, symbol, &closes, range, false)
 }
 
 fn store_closes(
     conn: &Connection,
     isin: &str,
     symbol: &str,
-    closes: &[ParsedClose],
-    start: NaiveDate,
-    end: NaiveDate,
+    closes: &[DatedClose],
+    (start, end): (NaiveDate, NaiveDate),
     replace: bool,
 ) -> Result<u64> {
     let tx = conn.unchecked_transaction()?;
@@ -1021,21 +1157,21 @@ fn store_closes(
     }
     let mut stored = 0u64;
     let mut stored_currency = None;
-    for close in closes {
-        if close.date < start || close.date > end {
+    for (date, price, currency) in closes {
+        if *date < start || *date > end {
             continue;
         }
         upsert_historical_price(
             &tx,
             &HistoricalPricePoint {
                 isin: isin.to_string(),
-                price_date: close.date,
-                price: close.price,
-                currency: close.currency.clone(),
+                price_date: *date,
+                price: *price,
+                currency: currency.clone(),
                 source: YAHOO_SOURCE.to_string(),
             },
         )?;
-        stored_currency = Some(close.currency.clone());
+        stored_currency = Some(currency.clone());
         stored += 1;
     }
     if let Some(currency) = stored_currency {
@@ -1083,19 +1219,20 @@ fn upsert_history_series(
     Ok(())
 }
 
-fn history_series_symbol(conn: &Connection, isin: &str) -> Result<Option<String>> {
+/// Listing that owns the stored series, and when it was stored.
+fn history_series(conn: &Connection, isin: &str) -> Result<Option<(String, String)>> {
     let isin = normalize_isin(isin)?;
-    let symbol = conn
+    let series = conn
         .query_row(
-            "SELECT symbol FROM historical_security_series WHERE isin = ?1",
+            "SELECT symbol, updated_at FROM historical_security_series WHERE isin = ?1",
             params![isin],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(symbol.filter(|value| !value.trim().is_empty()))
+    Ok(series.filter(|(symbol, _)| !symbol.trim().is_empty()))
 }
 
-fn series_has_mixed_currencies(series: &[(NaiveDate, Decimal, String)]) -> bool {
+fn series_has_mixed_currencies(series: &[DatedClose]) -> bool {
     let Some((_, _, first)) = series.first() else {
         return false;
     };
@@ -1104,26 +1241,7 @@ fn series_has_mixed_currencies(series: &[(NaiveDate, Decimal, String)]) -> bool 
         .any(|(_, _, currency)| !currency.eq_ignore_ascii_case(first))
 }
 
-fn uniform_series_currency(series: &[(NaiveDate, Decimal, String)]) -> Option<String> {
-    if series_has_mixed_currencies(series) {
-        return None;
-    }
-    series.first().map(|(_, _, currency)| currency.clone())
-}
-
-fn fetched_currency_conflicts(closes: &[ParsedClose], stored_currency: Option<&str>) -> bool {
-    let Some(stored_currency) = stored_currency
-        .map(str::trim)
-        .filter(|code| !code.is_empty())
-    else {
-        return false;
-    };
-    closes
-        .iter()
-        .any(|close| !close.currency.eq_ignore_ascii_case(stored_currency))
-}
-
-fn historical_closes(conn: &Connection, isin: &str) -> Result<Vec<(NaiveDate, Decimal, String)>> {
+fn historical_closes(conn: &Connection, isin: &str) -> Result<Vec<DatedClose>> {
     let isin = normalize_isin(isin)?;
     let mut stmt = conn.prepare(
         "SELECT price_date, price, currency
@@ -1146,10 +1264,7 @@ fn historical_closes(conn: &Connection, isin: &str) -> Result<Vec<(NaiveDate, De
     Ok(series)
 }
 
-fn latest_stored_live_quote(
-    conn: &Connection,
-    isin: &str,
-) -> Result<Option<(NaiveDate, Decimal, String)>> {
+fn latest_stored_live_quote(conn: &Connection, isin: &str) -> Result<Option<DatedClose>> {
     let isin = normalize_isin(isin)?;
     let row = conn
         .query_row(
@@ -1180,9 +1295,6 @@ fn latest_stored_live_quote(
 
 fn cached_fx_to_chf(conn: &Connection, currency: &str, day: NaiveDate) -> Result<Option<Decimal>> {
     let currency = normalize_currency(currency)?;
-    if currency == "CHF" {
-        return Ok(Some(Decimal::ONE));
-    }
     let historical: Option<String> = conn
         .query_row(
             "SELECT rate FROM historical_fx_rates
@@ -1220,15 +1332,7 @@ fn fetch_fx_history(
     if currency == "CHF" {
         return Ok(0);
     }
-    let url = frankfurter_series_url(start, end, &currency);
-    let response = get_retrying(http, &url)?;
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider: FRANKFURTER_SOURCE,
-            message: format!("HTTP {}", response.status),
-        });
-    }
-    let points = parse_frankfurter_series(&response.body)?;
+    let points = request_fx_history(http, &currency, start, end)?;
     let tx = conn.unchecked_transaction()?;
     let mut stored = 0u64;
     for point in points {
@@ -1240,6 +1344,23 @@ fn fetch_fx_history(
     }
     tx.commit()?;
     Ok(stored)
+}
+
+fn request_fx_history(
+    http: &impl MarketHttp,
+    currency: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<Vec<HistoricalFxPoint>> {
+    let url = frankfurter_series_url(start, end, currency);
+    let response = get_retrying(http, &url)?;
+    if !(200..300).contains(&response.status) {
+        return Err(Error::Provider {
+            provider: FRANKFURTER_SOURCE,
+            message: format!("HTTP {}", response.status),
+        });
+    }
+    parse_frankfurter_series(&response.body)
 }
 
 struct SecurityTrade {
@@ -1292,13 +1413,13 @@ fn unix_date(date: NaiveDate) -> i64 {
         .unwrap_or(0)
 }
 
-fn json_decimal(value: &Value, provider: &'static str) -> Result<Decimal> {
+fn json_decimal(value: &Value) -> Result<Decimal> {
     let text = match value {
         Value::Number(number) => number.to_string(),
         Value::String(text) => text.clone(),
         _ => {
             return Err(Error::Provider {
-                provider,
+                provider: FRANKFURTER_SOURCE,
                 message: "value is not a number".to_string(),
             })
         }
@@ -1306,14 +1427,12 @@ fn json_decimal(value: &Value, provider: &'static str) -> Result<Decimal> {
     Decimal::from_str(text.trim()).map_err(|_| Error::Data(format!("invalid decimal '{text}'")))
 }
 
-type DatedPrice = (NaiveDate, Decimal, String);
-
 /// Group cached closes by canonical ISIN for forward-filled lookups.
 ///
 /// Predecessor ISINs are resolved through the alias map so a close stored
 /// under a retired identifier still values the successor holding. When both
 /// identifiers have a close on the same date, the canonical row wins.
-pub fn prices_by_isin(conn: &Connection) -> Result<BTreeMap<String, Vec<DatedPrice>>> {
+pub fn prices_by_isin(conn: &Connection) -> Result<BTreeMap<String, Vec<DatedClose>>> {
     let aliases = alias_map(conn)?;
     let mut grouped: BTreeMap<String, BTreeMap<NaiveDate, (Decimal, String, bool)>> =
         BTreeMap::new();
@@ -1369,6 +1488,9 @@ pub fn fx_to_chf_by_currency(
     }
     Ok(grouped)
 }
+
+#[cfg(test)]
+mod listing_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1666,6 +1788,7 @@ mod tests {
         // is missing.
         let bought = NaiveDate::from_ymd_opt(2024, 6, 3).unwrap();
         remember_coverage(&conn, "isin:IE00SYNTH001", bought).unwrap();
+        remember_coverage(&conn, "checked:IE00SYNTH001", bought).unwrap();
         remember_coverage(&conn, "fx:USD", bought).unwrap();
         upsert_historical_fx(
             &conn,
@@ -1841,7 +1964,6 @@ mod tests {
             Some(dec("62")),
             Some("CHF"),
             today,
-            false,
             chf_identity,
         ));
     }
@@ -1886,7 +2008,6 @@ mod tests {
             Some(dec("100.03")),
             Some("CHF"),
             today,
-            false,
             chf_identity,
         ));
         assert!(!historical_series_is_unusable(
@@ -1894,7 +2015,6 @@ mod tests {
             Some(dec("100.03")),
             Some("CHF"),
             today,
-            true,
             chf_identity,
         ));
         let flat_money_market = (3..=10)
@@ -1911,7 +2031,6 @@ mod tests {
             Some(dec("1.00")),
             Some("CHF"),
             today,
-            false,
             chf_identity,
         ));
         let outdated_but_moving = vec![
@@ -1946,17 +2065,239 @@ mod tests {
             Some(dec("110")),
             Some("CHF"),
             today,
-            false,
             chf_identity,
         ));
-        assert!(historical_series_is_unusable(
-            &outdated_but_moving,
-            Some(dec("110")),
-            Some("CHF"),
+    }
+
+    /// One primary listing and one in Frankfurt, both with a bar for today.
+    fn two_listings(
+        conn: &Connection,
+        today: NaiveDate,
+        primary: [&'static str; 7],
+        second: [&'static str; 7],
+    ) -> MapHttp {
+        let start = day_offset(today, 6);
+        seed_listed_buy(conn, "XX0000000001", start, "SW", "SYN1", "CHF");
+        let dated = |prices: [&'static str; 7]| {
+            (0..7)
+                .map(|index| (day_offset(today, 6 - index as u64), prices[index]))
+                .collect::<Vec<_>>()
+        };
+        let period2 = unix_date(today.succ_opt().unwrap());
+        let body = |currency: &str, prices: [&'static str; 7]| HttpResponse {
+            status: 200,
+            body: chart_payload(currency, &dated(prices), Some(prices[6]), today),
+        };
+        let url = |symbol| yahoo_daily_history_url(symbol, unix_date(start), period2);
+        let gets = HashMap::from([
+            (url("SYN1.SW"), body("CHF", primary)),
+            (url("SYN1.DE"), body("EUR", second)),
+            (
+                crate::yahoo::yahoo_search_url("XX0000000001"),
+                HttpResponse {
+                    status: 200,
+                    body: r#"{"quotes":[
+                        {"symbol":"SYN1.SW","quoteType":"ETF","exchange":"EBS","currency":"CHF"},
+                        {"symbol":"SYN1.DE","quoteType":"ETF","exchange":"GER","currency":"EUR"}
+                    ]}"#
+                    .to_string(),
+                },
+            ),
+            (
+                frankfurter_series_url(start, today, "EUR"),
+                HttpResponse {
+                    status: 200,
+                    body: format!(r#"{{"base":"EUR","rates":{{"{start}":{{"CHF":"0.92"}}}}}}"#),
+                },
+            ),
+        ]);
+        MapHttp {
+            gets,
+            seen: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn closes_in_another_currency_than_the_live_quote_are_replaced() {
+        let conn = open_in_memory().unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        // The primary listing prints euro closes and a franc quote, all as CHF.
+        let euros = ["100", "101", "100", "102", "101", "100", "101"];
+        let mut mixed = euros;
+        mixed[6] = "92.92";
+        let http = two_listings(&conn, today, mixed, euros);
+        refresh_historical_market(&conn, &http).unwrap();
+        let prices = list_historical_prices(&conn).unwrap();
+        assert_eq!(prices.len(), 7);
+        assert!(prices.iter().all(|point| point.currency == "EUR"));
+    }
+
+    #[test]
+    fn a_real_market_move_keeps_the_primary_listing() {
+        let conn = open_in_memory().unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let francs = ["92", "92.92", "92", "93.84", "92.92", "92", "82.8"];
+        let euros = ["100", "101", "100", "102", "101", "100", "90"];
+        let http = two_listings(&conn, today, francs, euros);
+        refresh_historical_market(&conn, &http).unwrap();
+        let prices = list_historical_prices(&conn).unwrap();
+        assert_eq!(prices.len(), 7);
+        assert!(prices.iter().all(|point| point.currency == "CHF"));
+        assert_eq!(prices.last().unwrap().price, dec("82.8"));
+    }
+
+    #[test]
+    fn a_live_quote_older_than_the_last_close_is_replaced() {
+        let conn = open_in_memory().unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let francs = ["92", "92.92", "92", "93.84", "92.92", "92", "93"];
+        let http = two_listings(&conn, today, francs, francs);
+        let old = PriceQuote::new(
+            "XX0000000001",
+            day_offset(today, 700),
+            dec("60"),
+            "CHF",
+            YAHOO_SOURCE,
+            Utc::now(),
+        )
+        .unwrap();
+        upsert_market_price(&conn, &old).unwrap();
+        refresh_historical_market(&conn, &http).unwrap();
+        let live = latest_stored_live_quote(&conn, "XX0000000001").unwrap();
+        assert_eq!(live, Some((today, dec("93"), "CHF".to_string())));
+    }
+
+    /// Closes stored after a refresh in which the primary listing prints
+    /// `primary` and, when given, Frankfurt prints `second`.
+    fn stored_after(primary: [&'static str; 7], second: Option<[&'static str; 7]>) -> Vec<String> {
+        let conn = open_in_memory().unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let mut http = two_listings(&conn, today, primary, second.unwrap_or(primary));
+        if second.is_none() {
+            http.gets.retain(|url, _| !url.contains("SYN1.DE"));
+        }
+        for _ in 0..2 {
+            refresh_historical_market(&conn, &http).unwrap();
+        }
+        let prices = list_historical_prices(&conn).unwrap();
+        prices
+            .iter()
+            .map(|point| format!("{} {}", point.price, point.currency))
+            .collect()
+    }
+
+    #[test]
+    fn a_doubtful_series_without_a_better_listing_is_kept() {
+        // Unchanged closes and then a move, which one listing shows alone and
+        // another one confirms.
+        let francs = ["92", "92", "92", "92", "92", "92", "82.8"];
+        let euros = ["100", "100", "100", "100", "100", "100", "90"];
+        let moving = ["99", "101", "100", "101", "99", "100", "90"];
+        for second in [None, Some(euros), Some(moving)] {
+            let stored = stored_after(francs, second);
+            assert_eq!(stored.len(), 7);
+            assert_eq!(stored[6], "82.8 CHF");
+        }
+    }
+
+    #[test]
+    fn a_listing_that_repeats_one_price_is_replaced() {
+        let frozen = ["92"; 7];
+        let moving = ["99", "101", "100", "101", "100.5", "100", "101"];
+        assert_eq!(stored_after(frozen, Some(moving))[6], "101 EUR");
+    }
+
+    #[test]
+    fn the_smaller_step_wins_when_the_listings_contradict_each_other() {
+        // Euro closes and a franc quote under one label, on a day on which the
+        // price really fell by 11 %.
+        let mixed = ["100", "101", "100", "102", "101", "101", "82.8"];
+        let euros = ["100", "101", "100", "102", "101", "101", "90"];
+        assert_eq!(stored_after(mixed, Some(euros))[6], "90 EUR");
+        // The other way round: a real move of 4 %, and a mixed second listing.
+        let francs = ["92", "92", "92.5", "92", "92.5", "92", "88.5"];
+        let mixed = ["107", "107", "107.5", "107", "107.5", "107", "96.2"];
+        assert_eq!(stored_after(francs, Some(mixed))[6], "88.5 CHF");
+    }
+
+    #[test]
+    fn closes_that_ended_long_ago_are_kept_without_another_listing() {
+        let conn = open_in_memory().unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let start = day_offset(today, 40);
+        seed_listed_buy(&conn, "XX0000000001", start, "SW", "SYN1", "CHF");
+        let days = [40, 39, 38, 37, 36, 35, 34].map(|ago| day_offset(today, ago));
+        let closes = ["99", "100", "101", "100", "99", "101", "105"];
+        let dated: Vec<_> = days.into_iter().zip(closes).collect();
+        let url = yahoo_daily_history_url(
+            "SYN1.SW",
+            unix_date(start),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let body = chart_payload("CHF", &dated, Some("105"), days[6]);
+        let http = MapHttp {
+            gets: HashMap::from([(url, HttpResponse { status: 200, body })]),
+            seen: RefCell::new(Vec::new()),
+        };
+        // A newer price by hand says nothing about the old closes.
+        let by_hand = PriceQuote::new(
+            "XX0000000001",
             today,
-            true,
-            chf_identity,
-        ));
+            dec("120"),
+            "CHF",
+            "manual",
+            Utc::now(),
+        );
+        upsert_market_price(&conn, &by_hand.unwrap()).unwrap();
+        refresh_historical_market(&conn, &http).unwrap();
+        assert_eq!(list_historical_prices(&conn).unwrap().len(), 7);
+        let live = latest_stored_live_quote(&conn, "XX0000000001").unwrap();
+        assert_eq!(live, Some((today, dec("120"), "CHF".to_string())));
+    }
+
+    #[test]
+    fn rates_for_a_comparison_are_not_stored() {
+        let conn = open_in_memory().unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let francs = ["92", "92.92", "92", "93.84", "92.92", "92", "82.8"];
+        let euros = ["100", "101", "100", "102", "101", "100", "90"];
+        let http = two_listings(&conn, today, francs, euros);
+        refresh_historical_market(&conn, &http).unwrap();
+        assert_eq!(historical_fx_bounds(&conn, "EUR").unwrap(), None);
+    }
+
+    #[test]
+    fn a_close_without_a_live_rate_does_not_become_the_live_quote() {
+        let conn = open_in_memory().unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let quote = |days, price| {
+            let day = day_offset(today, days);
+            PriceQuote::new(
+                "XX0000000001",
+                day,
+                dec(price),
+                "CHF",
+                YAHOO_SOURCE,
+                Utc::now(),
+            )
+        };
+        upsert_market_price(&conn, &quote(1, "62").unwrap()).unwrap();
+        let moving = ["99", "101", "100", "101", "100.5", "100", "101"];
+        let http = two_listings(&conn, today, ["92"; 7], moving);
+        refresh_historical_market(&conn, &http).unwrap();
+        let live = latest_stored_live_quote(&conn, "XX0000000001").unwrap();
+        assert_eq!(live.unwrap().1, dec("62"));
+    }
+
+    #[test]
+    fn a_misprint_without_trades_is_dropped() {
+        let body = |volume: u32| {
+            format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"currency":"CHF"}},"timestamp":[1717372800,1717459200,1717545600],"indicators":{{"quote":[{{"close":[90.6,120.8,91.1],"volume":[10,{volume},12]}}]}}}}]}}}}"#
+            )
+        };
+        assert_eq!(parse_yahoo_daily_closes(&body(0)).unwrap().len(), 2);
+        assert_eq!(parse_yahoo_daily_closes(&body(5)).unwrap().len(), 3);
     }
 
     #[test]
@@ -2203,8 +2544,9 @@ mod tests {
         let replaced = list_historical_prices(&conn).unwrap();
         assert!(replaced.iter().all(|point| point.currency == "EUR"));
         assert_eq!(
-            history_series_symbol(&conn, "XX0000000001")
+            history_series(&conn, "XX0000000001")
                 .unwrap()
+                .map(|(symbol, _)| symbol)
                 .as_deref(),
             Some("SYN1.DE")
         );
