@@ -11,7 +11,7 @@ export async function ensureLoggedIn(page: Page) {
   await page.goto("/");
   const unlock = page.getByRole("heading", { name: "Kinworth entsperren" });
   const signIn = page.getByRole("heading", { name: "Anmelden" });
-  const wealth = page.getByText("NETTOVERMÖGEN");
+  const wealth = page.getByText("NETTOVERMÖGEN", { exact: true });
   // The dashboard probes /api/health before it chooses a screen. isVisible()
   // returns immediately, so wait until either the login card or the book is up.
   await expect(unlock.or(signIn).or(wealth)).toBeVisible();

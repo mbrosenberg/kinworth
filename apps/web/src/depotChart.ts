@@ -4,8 +4,6 @@ import type { DepotAccountOption, DepotHistory, DepotHistoryPoint, DepotHistoryQ
 export const DEPOT_RANGES = ["1M", "3M", "6M", "YTD", "1Y", "MAX"] as const;
 export type DepotRangeKey = (typeof DEPOT_RANGES)[number];
 
-const MONTHS_DE = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"];
-
 export function normalizeDepotRange(range: string | null | undefined): DepotRangeKey {
   const value = (range ?? "1Y").trim().toUpperCase();
   if (value === "1J") {
@@ -41,47 +39,6 @@ export function depotFiltersMatch(
     return false;
   }
   return true;
-}
-
-export function chartScale(points: DepotHistoryPoint[]): { min: number; max: number; span: number } {
-  const values = points.flatMap((point) => [Number(point.marketValueChf), Number(point.investedCapitalChf)]);
-  const rawMin = values.length === 0 ? 0 : Math.min(...values);
-  const rawMax = values.length === 0 ? 1 : Math.max(...values);
-  const pad = Math.max((rawMax - rawMin) * 0.08, 1);
-  let min = rawMin - pad;
-  const max = rawMax + pad;
-  if (rawMin >= 0) {
-    min = Math.max(0, min);
-  }
-  return { min, max, span: max - min || 1 };
-}
-
-export function rangeSpansMultipleYears(points: { date: string }[]): boolean {
-  if (points.length < 2) {
-    return false;
-  }
-  return points[0].date.slice(0, 4) !== points[points.length - 1].date.slice(0, 4);
-}
-
-export function includeYearOnAxis(range: string, points: { date: string }[]): boolean {
-  const normalized = normalizeDepotRange(range);
-  return normalized === "1Y" || normalized === "MAX" || rangeSpansMultipleYears(points);
-}
-
-/** German axis label: `DD.MM.` inside one year, otherwise `Mär 23` / `21.12.25`. */
-export function formatDepotAxisDate(isoDate: string, range: string, points: { date: string }[]): string {
-  const [year, month, day] = isoDate.split("-").map(Number);
-  if (!year || !month || !day) {
-    return isoDate;
-  }
-  if (!includeYearOnAxis(range, points)) {
-    return `${String(day).padStart(2, "0")}.${String(month).padStart(2, "0")}.`;
-  }
-  const shortYear = String(year).slice(-2);
-  if (normalizeDepotRange(range) === "MAX" || rangeSpansMultipleYears(points)) {
-    return `${MONTHS_DE[month - 1]} ${shortYear}`;
-  }
-  return `${String(day).padStart(2, "0")}.${String(month).padStart(2, "0")}.${shortYear}`;
 }
 
 function formatPerformancePercent(value: number): string {

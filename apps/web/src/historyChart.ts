@@ -1,8 +1,6 @@
 import { addDecimal, subtractDecimal } from "./decimal";
 import type { NetWorthSnapshot, WealthPoint } from "./types";
 
-const DAY_MS = 86_400_000;
-
 export type HistoryRange = "1m" | "3m" | "6m" | "ytd" | "1y" | "all";
 export type HistoryMode = "pillars" | "total";
 
@@ -34,24 +32,6 @@ export function filterHistoryRange<T extends WealthPoint>(points: T[], range: Hi
   return points.filter((point) => point.snapshotDate >= cutoff);
 }
 
-/** Highest value the chart has to show. Never below 1, so an empty book still has a scale. */
-export function chartCeiling(points: WealthPoint[], mode: HistoryMode): number {
-  return Math.max(...points.flatMap((point) => plottedValues(point, mode)), 1);
-}
-
-/** Lowest value the chart has to show. Zero unless a plotted value is negative. */
-export function chartFloor(points: WealthPoint[], mode: HistoryMode): number {
-  return Math.min(...points.flatMap((point) => plottedValues(point, mode)), 0);
-}
-
-function plottedValues(point: WealthPoint, mode: HistoryMode): number[] {
-  if (mode === "pillars") {
-    // The pillars stack above the total when the remainder is net debt.
-    return [Number(point.totalNetWorth), pillarStackTop(point)];
-  }
-  return [Number(point.totalNetWorth), Number(withoutPillar2(point)), Number(withoutPillar2And3a(point))];
-}
-
 /**
  * Split one snapshot into chart layers that add up to its total net worth.
  *
@@ -81,10 +61,18 @@ export function pillarValue(point: WealthPoint, pillar: PillarKey): string {
   return pillarBreakdown(point)[pillar];
 }
 
-/** Top of the three stacked pillars, before the `other` layer. */
-export function pillarStackTop(point: WealthPoint): number {
-  const parts = pillarBreakdown(point);
-  return Number(parts.free) + Number(parts.pillar3a) + Number(parts.pillar2);
+/** Lower and upper edge of each stacked pillar. */
+export function pillarLayers(
+  points: WealthPoint[],
+): Record<"free" | "pillar3a" | "pillar2", { lower: number[]; upper: number[] }> {
+  const parts = points.map(pillarBreakdown);
+  const free = parts.map((part) => Number(part.free));
+  const with3a = parts.map((part, index) => free[index] + Number(part.pillar3a));
+  return {
+    free: { lower: free.map(() => 0), upper: free },
+    pillar3a: { lower: free, upper: with3a },
+    pillar2: { lower: with3a, upper: with3a.map((value, index) => value + Number(parts[index].pillar2)) },
+  };
 }
 
 /** True when a snapshot has value outside the three pillars. */
@@ -130,73 +118,6 @@ export function rangeDelta(points: WealthPoint[]): { amount: string; percent: st
   return { amount, percent: percent.toFixed(1), from };
 }
 
-/** Position of each point between 0 and 1, by calendar date. */
-export function timePositions(points: { snapshotDate: string }[]): number[] {
-  const days = points.map((point) => parseDate(point.snapshotDate).getTime());
-  const start = days[0] ?? 0;
-  const span = (days.at(-1) ?? start) - start;
-  return days.map((day) => (span > 0 ? (day - start) / span : 0));
-}
-
-/** Evenly spaced dates for the axis below a chart with a time scale. */
-export function timeTicks(points: { snapshotDate: string }[], count: number): { date: string; position: number }[] {
-  const first = points[0];
-  const last = points.at(-1);
-  if (!first || !last) {
-    return [];
-  }
-  const start = parseDate(first.snapshotDate).getTime();
-  const days = Math.round((parseDate(last.snapshotDate).getTime() - start) / DAY_MS);
-  const steps = Math.min(count - 1, days);
-  if (steps < 1) {
-    return [{ date: first.snapshotDate, position: 0 }];
-  }
-  return Array.from({ length: steps + 1 }, (_, step) => {
-    const offset = Math.round((days * step) / steps);
-    return {
-      date: new Date(start + offset * DAY_MS).toISOString().slice(0, 10),
-      position: offset / days,
-    };
-  });
-}
-
-/** Consecutive points that are all known or all partly unknown. */
-export interface CompletenessRun {
-  complete: boolean;
-  /** Index of the first and last point. A run ends where the next one starts. */
-  from: number;
-  to: number;
-}
-
-export function completenessRuns(points: WealthPoint[]): CompletenessRun[] {
-  const runs: CompletenessRun[] = [];
-  points.forEach((point, index) => {
-    const complete = point.complete !== false;
-    const run = runs.at(-1);
-    if (run) {
-      run.to = index;
-    }
-    if (run?.complete !== complete) {
-      runs.push({ complete, from: index, to: index });
-    }
-  });
-  return runs;
-}
-
-/** SVG path through the points `from` to `to`. */
-export function linePath(
-  values: number[],
-  xAt: (index: number) => number,
-  yAt: (value: number) => number,
-  from = 0,
-  to = values.length - 1,
-): string {
-  return values
-    .slice(from, to + 1)
-    .map((value, offset) => `${offset === 0 ? "M" : "L"}${xAt(from + offset)} ${yAt(value)}`)
-    .join(" ");
-}
-
 export function monthlyCheckins(points: NetWorthSnapshot[]): NetWorthSnapshot[] {
   return points.filter((point) => point.isMonthlyCheckin);
 }
@@ -216,55 +137,4 @@ function shiftUtcMonths(date: Date, months: number): Date {
   const day = date.getUTCDate();
   const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
   return new Date(Date.UTC(year, month, Math.min(day, lastDay)));
-}
-
-/** View box of a chart. The SVG keeps its aspect ratio and is centered in the element. */
-export interface ChartGeometry {
-  viewWidth: number;
-  viewHeight: number;
-  /** Horizontal padding between the view box edge and the first and last point. */
-  padX: number;
-}
-
-/**
- * Index of the data point nearest to a pointer, for mouse hover and touch scrubbing.
- *
- * The pointer position is mapped back into the view box first, so the point
- * under the finger is the one selected even though the plot is padded and
- * letterboxed inside the element. `positions` places the points
- * on a time scale, see `timePositions`. Without it they are evenly spaced.
- */
-export function scrubIndex(
-  clientX: number,
-  bounds: { left: number; width: number; height: number },
-  count: number,
-  geometry: ChartGeometry,
-  positions?: number[],
-): number {
-  if (count <= 1) {
-    return 0;
-  }
-  const { viewWidth, viewHeight, padX } = geometry;
-  const scale = Math.min(bounds.width / viewWidth, bounds.height / viewHeight);
-  const plotWidth = viewWidth - padX * 2;
-  if (!Number.isFinite(scale) || scale <= 0 || plotWidth <= 0) {
-    return 0;
-  }
-  const letterbox = (bounds.width - viewWidth * scale) / 2;
-  const viewX = (clientX - bounds.left - letterbox) / scale;
-  const position = (viewX - padX) / plotWidth;
-  if (positions) {
-    return nearestIndex(positions, position);
-  }
-  const index = Math.round(position * (count - 1));
-  return Math.min(count - 1, Math.max(0, index));
-}
-
-/** Index of the sorted position closest to `target`. */
-function nearestIndex(positions: number[], target: number): number {
-  const after = positions.findIndex((position) => position >= target);
-  if (after <= 0) {
-    return after === 0 ? 0 : positions.length - 1;
-  }
-  return target - positions[after - 1] <= positions[after] - target ? after - 1 : after;
 }

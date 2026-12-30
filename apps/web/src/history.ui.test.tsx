@@ -7,15 +7,11 @@ import { Header } from "./components/Header";
 import { HistoryView } from "./components/HistoryView";
 import { subtractDecimal } from "./decimal";
 import {
-  chartCeiling,
-  chartFloor,
   filterHistoryRange,
   hasOtherLayer,
   rangeDelta,
   pillarBreakdown,
-  pillarStackTop,
-  scrubIndex,
-  type ChartGeometry,
+  pillarLayers,
 } from "./historyChart";
 import { I18nProvider } from "./i18n";
 import { ThemeProvider } from "./theme";
@@ -230,9 +226,6 @@ describe("history view", () => {
       point("2025-03-31", "20800", true),
     ];
     assert.equal(filterHistoryRange(monthEnd, "1m").length, 2);
-    assert.equal(chartCeiling(monthEnd, "pillars"), 20800);
-    assert.equal(chartCeiling(monthEnd, "total"), 20800);
-    assert.equal(chartFloor(monthEnd, "pillars"), 0);
     const pillars = render(
       createElement(HistoryView, {
         points,
@@ -278,6 +271,9 @@ describe("history range math", () => {
 });
 
 describe("pillar chart layers", () => {
+  const pillarStackTop = (snapshot: NetWorthSnapshot) =>
+    pillarLayers([{ ...snapshot, complete: true }]).pillar2.upper[0];
+
   function stackTotal(snapshot: NetWorthSnapshot): number {
     return pillarStackTop(snapshot) + Number(pillarBreakdown(snapshot).other);
   }
@@ -297,7 +293,6 @@ describe("pillar chart layers", () => {
     });
     assert.equal(pillarStackTop(withProperty), 650);
     assert.equal(stackTotal(withProperty), 900);
-    assert.equal(chartCeiling([withProperty], "pillars"), 900);
     assert.equal(hasOtherLayer([withProperty]), true);
     assert.equal(hasOtherLayer([point("2024-06-01", "900")]), false);
   });
@@ -310,13 +305,9 @@ describe("pillar chart layers", () => {
     };
     assert.equal(pillarBreakdown(withDebt).other, "-150");
     assert.equal(stackTotal(withDebt), 500);
-    assert.equal(chartCeiling([withDebt], "pillars"), 650);
-    assert.equal(chartFloor([withDebt], "pillars"), 0);
 
     const underwater: NetWorthSnapshot = { ...withDebt, totalNetWorth: "-200", liabilities: "850" };
     assert.equal(pillarBreakdown(underwater).other, "-850");
-    assert.equal(chartFloor([underwater], "pillars"), -200);
-    assert.equal(chartFloor([underwater], "total"), -350);
   });
 
   it("derives the free layer of a legacy row instead of counting the total twice", () => {
@@ -331,7 +322,6 @@ describe("pillar chart layers", () => {
       other: "0",
     });
     assert.equal(stackTotal(legacyWithPensions), 800);
-    assert.equal(chartCeiling([legacyWithPensions], "pillars"), 800);
 
     const legacyTotalOnly: NetWorthSnapshot = {
       ...point("2024-01-31", "800"),
@@ -449,57 +439,5 @@ describe("time zone display", () => {
     assert.match(todayLocalIso(at), /^2024-03-(09|10|11)$/);
     assert.equal(dateInTimezone("Mars/Olympus", at), todayLocalIso(at));
     assert.equal(dateInTimezone(null, at), todayLocalIso(at));
-  });
-});
-
-describe("chart scrubbing", () => {
-  const view: ChartGeometry = { viewWidth: 760, viewHeight: 280, padX: 78 };
-
-  it("follows a finger on a narrow phone chart despite the axis padding", () => {
-    // History chart inside a 466 px wide viewport: 410 px of width, 224 px of height.
-    const bounds = { left: 28, width: 410, height: 224 };
-    const scale = Math.min(410 / 760, 224 / 280);
-    const xOf = (index: number, count: number) => 28 + (78 + (index / (count - 1)) * (760 - 156)) * scale;
-    const count = 30;
-    for (const index of [0, 1, 7, 15, 28, 29]) {
-      assert.equal(scrubIndex(xOf(index, count), bounds, count, view), index, `point ${index}`);
-    }
-    const unpadded = Math.round(((xOf(0, count) - bounds.left) / bounds.width) * (count - 1));
-    assert.notEqual(unpadded, 0, "ignoring the padding would select a later point than the one touched");
-  });
-
-  it("accounts for the centered drawing on a wide chart", () => {
-    const bounds = { left: 0, width: 1000, height: 288 };
-    const scale = Math.min(1000 / 760, 288 / 280);
-    const letterbox = (1000 - 760 * scale) / 2;
-    const xOf = (index: number, count: number) => letterbox + (78 + (index / (count - 1)) * (760 - 156)) * scale;
-    assert.equal(scrubIndex(xOf(0, 20), bounds, 20, view), 0);
-    assert.equal(scrubIndex(xOf(13, 20), bounds, 20, view), 13);
-    assert.equal(scrubIndex(xOf(19, 20), bounds, 20, view), 19);
-  });
-
-  it("stays on the only point and survives an unmeasured element", () => {
-    assert.equal(scrubIndex(200, { left: 0, width: 400, height: 200 }, 1, view), 0);
-    assert.equal(scrubIndex(200, { left: 0, width: 400, height: 200 }, 0, view), 0);
-    assert.equal(scrubIndex(200, { left: 0, width: 0, height: 0 }, 12, view), 0);
-  });
-
-  it("lets the chart take horizontal touch drags and leaves vertical scrolling alone", () => {
-    const points = [point("2024-04-01", "700"), point("2024-05-01", "760"), point("2024-06-01", "800")];
-    const historyView = render(
-      createElement(HistoryView, {
-        points,
-        wealth: { points, gaps: [] },
-        totals: wealthTotals(sampleDashboard()),
-        status: null,
-        baseCurrency: "CHF",
-        pendingMark: false,
-        pendingImport: false,
-        initialRange: "all",
-        onImport: () => undefined,
-        onMarkMonthly: () => undefined,
-      }),
-    );
-    assert.match(historyView, /<svg[^>]*style="touch-action:pan-y"/);
   });
 });

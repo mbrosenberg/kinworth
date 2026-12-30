@@ -16,7 +16,7 @@ test.describe("setup and login", () => {
     await page.locator("#home-username").fill("admin");
     await page.locator("#home-password").fill(E2E_PASSWORD);
     await page.getByRole("button", { name: "Anmelden" }).click();
-    await expect(page.getByText("NETTOVERMÖGEN")).toBeVisible();
+    await expect(page.getByText("NETTOVERMÖGEN", { exact: true })).toBeVisible();
 
     await page.getByRole("button", { name: "Profil" }).click();
     await page.getByRole("button", { name: "Tresor sperren", exact: true }).click();
@@ -24,6 +24,6 @@ test.describe("setup and login", () => {
 
     await page.locator("#home-password").fill(E2E_PASSWORD);
     await page.getByRole("button", { name: "Anmelden" }).click();
-    await expect(page.getByText("NETTOVERMÖGEN")).toBeVisible();
+    await expect(page.getByText("NETTOVERMÖGEN", { exact: true })).toBeVisible();
   });
 });

@@ -9,7 +9,7 @@ import { HistoryView } from "./components/HistoryView";
 import { HubCashHistory } from "./components/HubCashHistory";
 import { WealthGapsNote } from "./components/WealthGapsNote";
 import { WealthHome } from "./components/WealthHome";
-import { completenessRuns, rangeDelta, scrubIndex, timePositions, timeTicks } from "./historyChart";
+import { rangeDelta } from "./historyChart";
 import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
 import { installTestDom } from "./installTestDom";
@@ -29,28 +29,6 @@ function point(snapshotDate: string, totalNetWorth: string, complete = true): We
 
 const gap: WealthGap = { kind: "account", accountKey: "Savings", name: "Savings", knownFrom: "2023-01-01" };
 
-describe("wealth chart scale", () => {
-  it("places points by date, not by their position in the list", () => {
-    const points = [point("2024-01-01", "1"), point("2024-01-02", "2"), point("2024-01-11", "3")];
-    assert.deepEqual(timePositions(points), [0, 0.1, 1]);
-    assert.deepEqual(timePositions([points[0]]), [0]);
-  });
-
-  it("spreads the ticks over the period and never repeats a day", () => {
-    const year = timeTicks([point("2024-01-01", "1"), point("2024-12-31", "2")], 3);
-    assert.deepEqual(year.map((tick) => tick.date), ["2024-01-01", "2024-07-02", "2024-12-31"]);
-    assert.equal(timeTicks([point("2024-01-01", "1"), point("2024-01-02", "2")], 5).length, 2);
-    assert.deepEqual(timeTicks([], 5), []);
-  });
-
-  it("selects the nearest date under the pointer", () => {
-    const chart = { viewWidth: 100, viewHeight: 100, padX: 0 };
-    const bounds = { left: 0, width: 100, height: 100 };
-    const at = (x: number) => scrubIndex(x, bounds, 3, chart, [0, 0.1, 1]);
-    assert.deepEqual([-5, 4, 6, 54, 56, 200].map(at), [0, 0, 1, 1, 2, 2]);
-  });
-});
-
 describe("incomplete days", () => {
   const points = [
     point("2022-06-01", "100", false),
@@ -58,13 +36,6 @@ describe("incomplete days", () => {
     point("2023-01-01", "1000"),
     point("2023-06-01", "1100"),
   ];
-
-  it("splits the line where the last balance becomes known", () => {
-    assert.deepEqual(completenessRuns(points), [
-      { complete: false, from: 0, to: 2 },
-      { complete: true, from: 2, to: 3 },
-    ]);
-  });
 
   it("does not report a balance that becomes known as a gain", () => {
     assert.deepEqual(rangeDelta(points), { amount: "100", percent: "10.0", from: "2023-01-01" });
@@ -78,7 +49,7 @@ describe("incomplete days", () => {
     assert.equal(render(createElement(WealthGapsNote, { points: points.slice(2), gaps: [gap] })), "");
   });
 
-  it("draws them dashed on the overview and on the history page", async () => {
+  it("draws one solid line on the overview and on the history page", async () => {
     const dashboard = await createPreviewClient().loadDashboard(null);
     const totals = wealthTotals(dashboard);
     const wealth = { points, gaps: [gap] };
@@ -96,8 +67,8 @@ describe("incomplete days", () => {
       }),
     );
     assert.match(home, new RegExp(`aria-pressed="true"[^>]*>${de.history.rangeAll}<`));
-    assert.match(home, /stroke-dasharray="6 6"/);
-    assert.match(home, />Jun 2022</);
+    assert.doesNotMatch(home, /stroke-dasharray/);
+    assert.match(home, />Jun 22</);
     for (const initialMode of ["pillars", "total"] as const) {
       const page = render(
         createElement(HistoryView, {
@@ -113,7 +84,7 @@ describe("incomplete days", () => {
           onMarkMonthly: none,
         }),
       );
-      assert.match(page, /stroke-dasharray="5 6"/, initialMode);
+      assert.doesNotMatch(page, /stroke-dasharray/, initialMode);
       assert.match(page, /seit 01\.01\.2023/, initialMode);
     }
   });

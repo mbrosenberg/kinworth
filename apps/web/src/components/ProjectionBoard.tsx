@@ -7,9 +7,7 @@ import {
   DEFAULT_PROJECTION_ASSUMPTIONS,
   projectWealth,
   QUICK_PROJECTION_HORIZON_YEARS,
-  chartTickMonths,
   type ProjectionAssumptions,
-  type ProjectionPoint,
   type ProjectionResult,
 } from "../lib/projection";
 import { pillar3aMaximum } from "../lib/pillar3a";
@@ -22,10 +20,7 @@ import {
 } from "../projectionAssumptions";
 import { projectionInputsForScope } from "../projectionInputs";
 import type { CashflowView, Dashboard } from "../types";
-
-const START_COLOR = "var(--color-muted)";
-const CONTRIB_COLOR = "var(--color-anl)";
-const RETURN_COLOR = "var(--color-pine)";
+import { Chart, type ChartTick } from "./Chart";
 
 export function ProjectionBoard({
   dashboard,
@@ -161,7 +156,6 @@ function PlanningHero({
   onHorizonChange: (years: number) => void;
 }) {
   const { t, locale } = useI18n();
-  const [hover, setHover] = useState<number | null>(null);
   const end = result.points[result.points.length - 1];
   const start = result.points[0];
   const contributions = Math.max(0, end.totalContributed - start.totalWealth);
@@ -186,22 +180,7 @@ function PlanningHero({
         <HorizonControls years={result.horizonYears} onChange={onHorizonChange} />
       </div>
       <p className="mt-3 text-xs text-muted">{t("projection.basis")}</p>
-      <p className="sr-only">{t("projection.chartTitle")}</p>
-      <ProjectionChart result={result} hover={hover} onHover={setHover} />
-      <div className="mt-3 flex flex-wrap gap-4 text-xs text-muted">
-        <span className="inline-flex items-center gap-2">
-          <span className="h-2.5 w-2.5 rounded-sm" style={{ background: START_COLOR }} />
-          {t("projection.startCapital")}
-        </span>
-        <span className="inline-flex items-center gap-2">
-          <span className="h-2.5 w-2.5 rounded-sm" style={{ background: CONTRIB_COLOR }} />
-          {t("projection.contributionsOnly")}
-        </span>
-        <span className="inline-flex items-center gap-2">
-          <span className="h-2.5 w-2.5 rounded-sm" style={{ background: RETURN_COLOR }} />
-          {t("projection.returnCompound")}
-        </span>
-      </div>
+      <ProjectionChart result={result} />
     </section>
   );
 }
@@ -461,143 +440,48 @@ function YearTable({ result }: { result: ProjectionResult }) {
   );
 }
 
-function ProjectionChart({
-  result,
-  hover,
-  onHover,
-}: {
-  result: ProjectionResult;
-  hover: number | null;
-  onHover: (month: number | null) => void;
-}) {
+function ProjectionChart({ result }: { result: ProjectionResult }) {
   const { t, locale } = useI18n();
-  const width = 640;
-  const height = 280;
-  const pad = { left: 52, right: 28, top: 16, bottom: 32 };
-  const innerW = width - pad.left - pad.right;
-  const innerH = height - pad.top - pad.bottom;
-  const maxWealth = Math.max(...result.points.map((point) => point.totalWealth), 1);
-  const horizonMonths = Math.max(result.horizonMonths, 1);
-  const startWealth = result.points[0]?.totalWealth ?? 0;
-  const x = (month: number) => pad.left + (month / horizonMonths) * innerW;
-  const y = (value: number) => pad.top + innerH - (value / maxWealth) * innerH;
-  const ticks = chartTickMonths(result.horizonYears);
-  // The drawing scales with the page, so a wide page needs a smaller size.
-  const axisText = "fill-muted text-[12px] lg:text-[7px]";
-  const startArea = areaPath(result.points, x, y, () => 0, () => startWealth);
-  const contributed = areaPath(
-    result.points,
-    x,
-    y,
-    () => startWealth,
-    (point) => point.totalContributed,
-  );
-  const returns = areaPath(
-    result.points,
-    x,
-    y,
-    (point) => point.totalContributed,
-    (point) => point.totalWealth,
-  );
-  const hoverPoint = hover === null ? null : result.points[hover];
-
-  function select(clientX: number, rect: DOMRect) {
-    const plotX = ((clientX - rect.left) / rect.width) * width - pad.left;
-    const month = Math.round(Math.max(0, Math.min(1, plotX / innerW)) * horizonMonths);
-    onHover(month);
-  }
-
+  const { points, horizonYears } = result;
+  const months = Math.max(result.horizonMonths, 1);
+  const inYears = (years: number) =>
+    years === 0 ? t("projection.today") : t("projection.yearOffset", { years: String(years) });
+  const middle = Math.round(horizonYears / 2);
+  const ticks: ChartTick[] = [...new Set([0, middle, horizonYears])].map((years) => ({
+    position: (years * 12) / months,
+    label: inYears(years),
+  }));
+  const amount = (value: number) => `${formatMoney(locale, money(value))} ${t("projection.currency")}`;
   return (
-    <div className="relative mt-4 overflow-x-auto">
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="h-auto w-full min-w-[40rem]"
-        role="img"
-        aria-label={t("projection.chartTitle")}
-        onPointerMove={(event) => select(event.clientX, event.currentTarget.getBoundingClientRect())}
-        onPointerLeave={(event) => {
-          if (event.pointerType === "mouse") {
-            onHover(null);
-          }
-        }}
-      >
-        {[0, 0.25, 0.5, 0.75, 1].map((tick) => {
-          const value = maxWealth * tick;
-          return (
-            <g key={tick}>
-              <line
-                x1={pad.left}
-                x2={width - pad.right}
-                y1={y(value)}
-                y2={y(value)}
-                stroke="var(--color-line)"
-                strokeWidth="1"
-              />
-              <text x={pad.left - 6} y={y(value) + 3} textAnchor="end" className={axisText}>
-                {formatCompact(value)}
-              </text>
-            </g>
-          );
-        })}
-        <path d={startArea} fill={START_COLOR} opacity="0.9" />
-        <path d={contributed} fill={CONTRIB_COLOR} opacity="0.85" />
-        <path d={returns} fill={RETURN_COLOR} opacity="0.8" />
-        {ticks.map((month) => (
-          <g key={month}>
-            <line
-              x1={x(month)}
-              x2={x(month)}
-              y1={pad.top}
-              y2={pad.top + innerH}
-              stroke="var(--color-line)"
-              strokeWidth="1"
-              strokeOpacity="0.45"
-            />
-            <text
-              x={x(month)}
-              y={height - 10}
-              textAnchor={month === 0 ? "start" : month === horizonMonths ? "end" : "middle"}
-              className={axisText}
-            >
-              {month === 0 ? t("projection.today") : t("projection.yearOffset", { years: String(month / 12) })}
-            </text>
-          </g>
-        ))}
-        {hoverPoint ? (
-          <line
-            x1={x(hoverPoint.month)}
-            x2={x(hoverPoint.month)}
-            y1={pad.top}
-            y2={pad.top + innerH}
-            stroke="var(--color-ink)"
-            strokeDasharray="3 3"
-          />
-        ) : null}
-      </svg>
-      {hoverPoint ? (
-        <div className="pointer-events-none absolute right-2 top-2 rounded-xl border border-line bg-card px-3 py-2 text-xs shadow-sm">
-          <p className="font-semibold">
-            {hoverPoint.month === 0
-              ? t("projection.today")
-              : t("projection.yearOffset", { years: (hoverPoint.month / 12).toFixed(1) })}
-          </p>
-          <p>
-            {t("projection.tooltipWealth")}: {t("projection.currency")} {formatMoney(locale, money(hoverPoint.totalWealth))}
-          </p>
-          <p>
-            {t("projection.tooltipContributed")}: {t("projection.currency")}{" "}
-            {formatMoney(locale, money(hoverPoint.totalContributed))}
-          </p>
-          <p>
-            {t("projection.tooltipReturn")}: {t("projection.currency")} {formatMoney(locale, money(hoverPoint.returnEffect))}
-          </p>
-        </div>
-      ) : (
-        <p className="absolute right-3 top-2 text-xs font-semibold text-ink">
-          {t("projection.currency")} {formatMoney(locale, money(endWealth(result)))}
-        </p>
-      )}
-    </div>
+    <Chart
+      label={t("projection.chartTitle")}
+      values={points.map((point) => point.totalWealth)}
+      lines={[
+        {
+          key: "contributed",
+          values: points.map((point) => point.totalContributed),
+          color: "var(--color-ink)",
+          dashed: true,
+        },
+      ]}
+      positions={points.map((point) => point.month / months)}
+      ticks={ticks}
+      reading={(index) => {
+        const point = points[index];
+        return {
+          title: inYears(Number((point.month / 12).toFixed(1))),
+          rows: [
+            { label: t("projection.tooltipWealth"), value: amount(point.totalWealth) },
+            { label: t("projection.yearContrib"), value: amount(point.totalContributed) },
+            { label: t("projection.tooltipReturn"), value: amount(point.returnEffect) },
+          ],
+        };
+      }}
+      legend={[
+        { label: t("projection.tooltipWealth"), color: "var(--color-pine)", kind: "line" },
+        { label: t("projection.yearContrib"), color: "var(--color-ink)", kind: "dashed" },
+      ]}
+    />
   );
 }
 
@@ -668,23 +552,6 @@ function NumberInput({
   );
 }
 
-function areaPath(
-  points: ProjectionPoint[],
-  x: (month: number) => number,
-  y: (value: number) => number,
-  lower: (point: ProjectionPoint) => number,
-  upper: (point: ProjectionPoint) => number,
-): string {
-  if (points.length === 0) {
-    return "";
-  }
-  const top = points.map((point, index) => `${index === 0 ? "M" : "L"} ${x(point.month)} ${y(upper(point))}`);
-  const bottom = [...points]
-    .reverse()
-    .map((point) => `L ${x(point.month)} ${y(lower(point))}`);
-  return `${top.join(" ")} ${bottom.join(" ")} Z`;
-}
-
 function money(value: number): string {
   return Number.isFinite(value) ? value.toFixed(2) : "0.00";
 }
@@ -695,14 +562,4 @@ function endWealth(result: ProjectionResult): number {
 
 function roundInput(value: number): number {
   return Math.round(value * 1000) / 1000;
-}
-
-function formatCompact(value: number): string {
-  if (value >= 1_000_000) {
-    return `${(value / 1_000_000).toFixed(1)}m`;
-  }
-  if (value >= 1_000) {
-    return `${Math.round(value / 1_000)}k`;
-  }
-  return String(Math.round(value));
 }

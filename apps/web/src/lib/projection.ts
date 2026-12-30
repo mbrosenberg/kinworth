@@ -102,31 +102,6 @@ export function clampHorizonYears(value: unknown): number {
   );
 }
 
-/**
- * Chart ticks. Short horizons stay yearly. Ten to fifteen years use a two-year
- * step, and longer horizons use four years. Today and the final year are always
- * included. If the final year sits closer than one step to the previous tick,
- * that previous tick is replaced so labels stay apart.
- */
-export function chartTickMonths(horizonYears: number): number[] {
-  const years = clampHorizonYears(horizonYears);
-  const step = years <= 9 ? 1 : years <= 15 ? 2 : 4;
-  const months: number[] = [];
-  for (let year = 0; year <= years; year += step) {
-    months.push(year * 12);
-  }
-  const last = years * 12;
-  if (months[months.length - 1] !== last) {
-    const previousYear = months[months.length - 1] / 12;
-    if (years - previousYear < step) {
-      months[months.length - 1] = last;
-    } else {
-      months.push(last);
-    }
-  }
-  return months;
-}
-
 /** Effective monthly rate: (1 + annual)^(1/12) − 1, never annual / 12. */
 export function effectiveMonthlyRate(annualRate: number): number {
   return (1 + clampAnnualRate(annualRate, 0)) ** (1 / 12) - 1;

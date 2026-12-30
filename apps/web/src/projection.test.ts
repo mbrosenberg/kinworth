@@ -3,7 +3,6 @@ import { describe, it } from "node:test";
 
 import { pillar3aMaximum } from "./lib/pillar3a";
 import {
-  chartTickMonths,
   clampHorizonYears,
   DEFAULT_PROJECTION_ASSUMPTIONS,
   DEFAULT_PROJECTION_HORIZON_YEARS,
@@ -52,13 +51,6 @@ describe("wealth projection engine", () => {
     assert.equal(mergeProjectionAssumptions({ horizonYears: 15 }).horizonYears, 15);
     assert.equal(mergeProjectionAssumptions({}).horizonYears, 5);
     assert.equal(mergeProjectionAssumptions({ horizonYears: 10 }).horizonYears, 10);
-  });
-
-  it("spaces chart ticks so long horizons keep today and the final year", () => {
-    assert.deepEqual(chartTickMonths(5), [0, 12, 24, 36, 48, 60]);
-    assert.deepEqual(chartTickMonths(10), [0, 24, 48, 72, 96, 120]);
-    assert.deepEqual(chartTickMonths(15), [0, 24, 48, 72, 96, 120, 144, 180]);
-    assert.deepEqual(chartTickMonths(20), [0, 48, 96, 144, 192, 240]);
   });
 
   it("compounds twelve months to the exact annual rate when contributions are zero", () => {
