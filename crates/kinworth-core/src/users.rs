@@ -1106,9 +1106,11 @@ mod tests {
         assert_eq!(found("Person.A", ROLE_MEMBER).as_deref(), Some("person.a"));
         assert_eq!(found("person.b", ROLE_ADMIN).as_deref(), Some("person.b"));
         assert_eq!(found("person.b", ROLE_MEMBER), None);
-        for username in ["admin", "person.c", "person.d", "person.e", "nobody"] {
-            assert_eq!(found(username, ROLE_ADMIN), None, "{username}");
-        }
+        let others = ["admin", "person.c", "person.d", "person.e", "nobody"];
+        assert_eq!(
+            others.map(|name| found(name, ROLE_ADMIN)),
+            [const { None }; 5]
+        );
 
         update_user(
             &conn,
