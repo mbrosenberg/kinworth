@@ -1095,9 +1095,9 @@ fn import_history_row(
             ))
         }
     };
-    let owner_id =
-        resolve_history_owner(field_opt(record, owner_idx).map(restore_csv_text), members)?;
-    let note = clean_note(field_opt(record, note_idx).map(restore_csv_text));
+    let owner = field_opt(record, owner_idx).map(restore_csv_text);
+    let owner_id = resolve_history_owner(owner.as_deref(), members)?;
+    let note = clean_note(field_opt(record, note_idx).map(restore_csv_text).as_deref());
     let snapshot = NetWorthSnapshot {
         snapshot_date: date,
         base_currency: base.to_string(),

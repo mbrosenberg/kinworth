@@ -318,13 +318,14 @@ fn require_name(line: u64, raw: &str) -> Result<String> {
     if raw.is_empty() {
         return Err(row_error(line, "security name is required"));
     }
-    if raw.chars().count() > 300 {
+    let name = restore_csv_text(raw);
+    if name.chars().count() > 300 {
         return Err(row_error(
             line,
             "security name is longer than 300 characters",
         ));
     }
-    Ok(restore_csv_text(raw).to_string())
+    Ok(name.into_owned())
 }
 
 fn strip_bom(bytes: &[u8]) -> &[u8] {

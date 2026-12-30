@@ -53,7 +53,7 @@ async fn every_role_downloads_the_ledger_and_nobody_else_does() {
     for (path, name) in [
         (
             "/api/export/transactions?accountKey=Depot",
-            "transactions-depot",
+            "transactions-depot-joint",
         ),
         ("/api/export/holdings", "holdings"),
         ("/api/export/cash", "cash"),

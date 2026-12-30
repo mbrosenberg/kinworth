@@ -4,8 +4,8 @@ Open the profile menu and choose **Export data**. Everyone who can sign in may d
 
 | File | Content |
 | --- | --- |
-| Transactions, one file per depot | Every imported transaction in the columns of the [CSV template](import.md#depot-transactions) |
-| Holdings | Securities and crypto with quantity, price, value, cost, and gain, as the dashboard shows them now |
+| Transactions, one file per depot | Every imported transaction in the columns of the [CSV template](import.md#depot-transactions). The file name has the depot, the institution, and the owner. |
+| Holdings | Securities and crypto with account, pillar, quantity, price, value, cost, and gain, as the dashboard shows them now |
 | Account balances | Every balance with the day it applies from |
 | Net worth history | The stored values of the household and of each person. A row without an `owner` is the household. |
 | Cash flow | Income, expenses, taxes, and savings. `payments_per_year` is `12`, `4`, or `1`, and `13` with a 13th salary. |
@@ -17,7 +17,7 @@ The files are **not encrypted**. Keep them in a safe place, or delete them when 
 
 - UTF-8, commas between the columns, and a point in decimal numbers. Amounts are exact and not rounded. In the holdings, `value_currency` applies to value, cost, gains, and dividends.
 - If Excel shows everything in one column, open the file with **Data → From Text/CSV**.
-- Text that a spreadsheet could run as a formula gets an apostrophe in front, for example a note that begins with `=` or `-`. Numbers stay as they are. The import takes the apostrophe away again.
+- Text that a spreadsheet could run as a formula gets an apostrophe in front, for example a note that begins with `=` or `-`. The same applies after a semicolon, a tab, or a line break inside a text, because some programs begin a new cell there. Numbers stay as they are. The import takes the apostrophes away again.
 
 ## Move to another ledger
 

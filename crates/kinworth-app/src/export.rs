@@ -55,10 +55,11 @@ pub fn export_transactions(
     conn: &Connection,
     account_key: &str,
 ) -> Result<CsvExport, CommandError> {
-    let account = list_ledger_accounts(conn)
-        .map_err(CommandError::from_ledger)?
-        .into_iter()
-        .find(|account| account.label == account_key && account.kind == BROKER_ACCOUNT_KIND)
+    let names = Names::load(conn)?;
+    let account = names
+        .accounts
+        .get(account_key)
+        .filter(|account| account.kind == BROKER_ACCOUNT_KIND)
         .ok_or_else(|| {
             CommandError::new("unknown_account", format!("no depot named '{account_key}'"))
         })?;
@@ -99,7 +100,7 @@ pub fn export_transactions(
         ],
         rows,
     )?;
-    let name = format!("transactions{}", ascii_suffix(&account.display_name));
+    let name = format!("transactions{}", names.depot_suffix(account));
     CsvExport::new(conn, &name, bytes)
 }
 
@@ -115,6 +116,7 @@ fn holdings(conn: &Connection) -> Result<Vec<u8>, CommandError> {
             account.name,
             names.owner(row.owner_id),
             account.institution,
+            account.category,
             text(&row.isin),
             text(&row.security_name),
             row.shares.clone(),
@@ -138,6 +140,7 @@ fn holdings(conn: &Connection) -> Result<Vec<u8>, CommandError> {
             text(&row.wallet_label),
             names.owner(row.owner_id),
             text(row.institution.as_deref().unwrap_or_default()),
+            names.account(&row.account_key).category,
             text(&row.symbol),
             text(&row.name),
             row.quantity.clone(),
@@ -161,6 +164,7 @@ fn holdings(conn: &Connection) -> Result<Vec<u8>, CommandError> {
             "account",
             "owner",
             "institution",
+            "category",
             "instrument",
             "name",
             "quantity",
@@ -451,6 +455,33 @@ impl Names {
             .unwrap_or_default()
     }
 
+    /// The part of a file name that tells a depot from every other one:
+    /// `-depot-a-broker-alpha-person-a`, with a number behind it when another depot
+    /// has the same name, institution, and owner.
+    fn depot_suffix(&self, account: &LedgerAccount) -> String {
+        let suffix = |account: &LedgerAccount| {
+            [
+                account.display_name.as_str(),
+                account.institution.as_deref().unwrap_or_default(),
+                self.member(account.owner_id),
+            ]
+            .map(ascii_suffix)
+            .concat()
+        };
+        let own = suffix(account);
+        let mut same: Vec<&str> = self
+            .accounts
+            .values()
+            .filter(|other| other.kind == BROKER_ACCOUNT_KIND && suffix(other) == own)
+            .map(|other| other.label.as_str())
+            .collect();
+        same.sort_unstable();
+        match same.iter().position(|label| *label == account.label) {
+            Some(index) if same.len() > 1 => format!("{own}_{}", index + 1),
+            _ => own,
+        }
+    }
+
     /// `Person A: 100; Person B: 50`
     fn split(&self, row: &RecurringSaving) -> String {
         row.splits
@@ -628,7 +659,7 @@ mod tests {
         let export = export_transactions(&conn, &key).unwrap();
         assert!(export
             .file_name
-            .starts_with("kinworth-transactions-example-depot-1-20"));
+            .starts_with("kinworth-transactions-example-depot-1-broker-alpha-joint-20"));
         assert!(export.file_name.ends_with(".csv"));
 
         let rows = records(&export);
@@ -658,9 +689,52 @@ mod tests {
     }
 
     #[test]
+    fn depots_of_the_same_name_get_different_file_names() {
+        let conn = open_in_memory().unwrap();
+        let create = |name: &str, owner_id| {
+            let input = AccountInput {
+                name: name.to_string(),
+                kind: "broker".to_string(),
+                owner_id: Some(owner_id),
+                category: Some("pillar3a".to_string()),
+                institution: Some("Broker Alpha".to_string()),
+            };
+            create_account(&conn, input).unwrap().label
+        };
+        let person = |name: &str| {
+            let members = list_family_members(&conn).unwrap();
+            members
+                .iter()
+                .find(|member| member.name == name)
+                .unwrap()
+                .id
+        };
+        let (a, b) = (person("Person A"), person("Person B"));
+        let keys = [
+            create("3a", a),
+            create("3a", b),
+            create("3a", b),
+            create("???", b),
+            create("!!!", b),
+        ];
+        let today = snapshot_today(&conn).unwrap();
+        assert_eq!(
+            keys.map(|key| export_transactions(&conn, &key).unwrap().file_name),
+            [
+                "3a-broker-alpha-person-a",
+                "3a-broker-alpha-person-b_1",
+                "3a-broker-alpha-person-b_2",
+                "broker-alpha-person-b_2",
+                "broker-alpha-person-b_1",
+            ]
+            .map(|name| format!("kinworth-transactions-{name}-{today}.csv"))
+        );
+    }
+
+    #[test]
     fn the_history_import_reads_exported_net_worth_again() {
         let history = "date,owner,total_net_worth,free_assets,pillar_3a,pillar_2,note
-2022-12-31,,144000.55,50000.55,14000,80000,-20% in March
+2022-12-31,,144000.55,50000.55,14000,80000,-20% in March;=1+1
 2022-12-31,Person A,-1200,,,,
 2023-12-31,,150000,,,,
 ";
@@ -671,7 +745,7 @@ mod tests {
         let rows = records(&file);
         assert_eq!(rows.len(), 4);
         let noted = row(&rows, &["2022-12-31", "", "144000.55", "50000.55"]);
-        assert_eq!(noted.last().unwrap(), "'-20% in March");
+        assert_eq!(noted.last().unwrap(), "'-20% in March;'=1+1");
         assert_eq!(row(&rows, &["2022-12-31", "Person A"])[2], "-1200");
 
         let text = std::str::from_utf8(&file.bytes).unwrap();
@@ -684,7 +758,7 @@ mod tests {
     fn every_kind_of_entry_is_in_a_file() {
         let mut conn = open_in_memory().unwrap();
         let person = list_family_members(&conn).unwrap()[0].id;
-        let depot = account(&conn, "Depot", "broker", "free_assets");
+        let depot = account(&conn, "Depot", "broker", "pillar3a");
         import_csv_bytes(&mut conn, &depot, None, DEPOT.as_bytes()).unwrap();
         create_crypto_holding(
             &conn,
@@ -770,12 +844,19 @@ mod tests {
 
         let holdings = export(&conn, "holdings");
         let etf = row(&holdings, &["security", "Depot"]);
-        assert_eq!(etf[4], "XX0000000001");
-        assert_eq!(etf[6], "6");
+        assert_eq!(etf[4..6], ["pillar3a", "XX0000000001"]);
+        assert_eq!(etf[7], "6");
         let coin = row(&holdings, &["crypto", "'+Wallet", "Person A"]);
         assert_eq!(
-            coin[4..9],
-            ["BTC", "Bitcoin", "0.00012345", "20000.5", "USD"]
+            coin[4..10],
+            [
+                "free_assets",
+                "BTC",
+                "Bitcoin",
+                "0.00012345",
+                "20000.5",
+                "USD"
+            ]
         );
 
         let cash = export(&conn, "cash");
