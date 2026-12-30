@@ -2,7 +2,8 @@
 //!
 //! Every event is a line in the server log with the target `audit`. While the
 //! ledger is open, it is stored there as well. Events from the time before wait
-//! in memory until somebody unlocks it.
+//! in memory until somebody unlocks it. A flood of failures is cut short in the
+//! ledger, never in the server log.
 //!
 //! [`Event::record`] takes the ledger lock, so never call it while holding that.
 
@@ -27,10 +28,10 @@ use crate::routes::{require_admin, with_ledger, AppState};
 /// Events kept in memory while the ledger is locked. The oldest go first.
 const MAX_WAITING: usize = 200;
 
-/// Failures of the same kind that are recorded per [`FLOOD_WINDOW`].
+/// Failures of the same kind that the ledger takes per [`FLOOD_WINDOW`].
 ///
 /// The login limiter keeps wrong passwords below this. Refused requests are not
-/// limited, and without this a script could fill the log with them.
+/// limited, and without this a script could fill the ledger with them.
 const FLOOD_LIMIT: u32 = 10;
 const FLOOD_WINDOW: Duration = Duration::from_secs(60);
 
@@ -135,15 +136,13 @@ impl Event {
     ///
     /// Neither can fail the action that is recorded.
     pub(crate) fn record(mut self, state: &AppState) {
-        if self.event.outcome == AuditOutcome::Failure && !state.audit.admit(&mut self.event) {
-            return;
-        }
         write_log_line(&self.event);
         if self.ledger_target.is_some() {
             self.event.target = self.ledger_target;
         }
-        state.audit.push(self.event);
-        store_waiting(state);
+        if state.audit.take(self.event, Instant::now()) {
+            store_waiting(state);
+        }
     }
 }
 
@@ -180,45 +179,78 @@ pub(crate) fn store_waiting(state: &AppState) {
 #[derive(Default)]
 pub struct AuditTrail {
     waiting: Mutex<VecDeque<AuditEvent>>,
-    floods: Mutex<HashMap<(&'static str, Option<String>), Flood>>,
+    floods: Mutex<HashMap<FailureKind, Flood>>,
 }
 
+/// Action, actor, and detail. All of them come from the server or from its
+/// users, so a client cannot make up new kinds.
+type FailureKind = (&'static str, Option<String>, Option<String>);
+
+/// The failures of one kind since the first one of a window.
 struct Flood {
     since: Instant,
     count: u32,
+    /// The last failure over the limit. It is stored when the window ends.
+    last: Option<AuditEvent>,
+}
+
+impl Flood {
+    /// The last failure that was held back, with the number of the others.
+    fn into_summary(self) -> Option<AuditEvent> {
+        let mut last = self.last?;
+        let skipped = self.count.saturating_sub(FLOOD_LIMIT + 1);
+        if skipped > 0 {
+            let detail = last.detail.unwrap_or_default();
+            last.detail = Some(format!("{detail}, skipped={skipped}"));
+        }
+        Some(last)
+    }
 }
 
 impl AuditTrail {
-    /// Whether to record this failure. The first one after a flood tells how
-    /// many were left out.
-    fn admit(&self, event: &mut AuditEvent) -> bool {
-        let Some(skipped) = self.skipped_before(event, Instant::now()) else {
-            return false;
-        };
-        if skipped > 0 {
-            let detail = event.detail.take().unwrap_or_default();
-            event.detail = Some(format!("{detail}, skipped={skipped}"));
+    /// Queue an event for the ledger, unless it is part of a flood. Returns
+    /// whether there is something new to store.
+    fn take(&self, event: AuditEvent, now: Instant) -> bool {
+        let ended = self.end_floods(now);
+        let admitted = event.outcome == AuditOutcome::Success || self.admit(&event, now);
+        if admitted {
+            self.push(event);
         }
-        true
+        ended || admitted
     }
 
-    fn skipped_before(&self, event: &AuditEvent, now: Instant) -> Option<u32> {
-        let key = (event.action.as_str(), event.detail.clone());
+    fn admit(&self, event: &AuditEvent, now: Instant) -> bool {
+        let kind = (
+            event.action.as_str(),
+            event.actor.clone(),
+            event.detail.clone(),
+        );
         let mut floods = lock(&self.floods);
-        let flood = floods.entry(key).or_insert(Flood {
+        let flood = floods.entry(kind).or_insert(Flood {
             since: now,
             count: 0,
+            last: None,
         });
-        let mut skipped = 0;
-        if now.saturating_duration_since(flood.since) >= FLOOD_WINDOW {
-            skipped = flood.count.saturating_sub(FLOOD_LIMIT);
-            *flood = Flood {
-                since: now,
-                count: 0,
-            };
-        }
         flood.count = flood.count.saturating_add(1);
-        (flood.count <= FLOOD_LIMIT).then_some(skipped)
+        let admitted = flood.count <= FLOOD_LIMIT;
+        if !admitted {
+            flood.last = Some(event.clone());
+        }
+        admitted
+    }
+
+    /// Queue the summary of every flood whose window is over. Returns whether
+    /// there was one.
+    fn end_floods(&self, now: Instant) -> bool {
+        let over = |flood: &Flood| now.saturating_duration_since(flood.since) >= FLOOD_WINDOW;
+        let mut summaries: Vec<_> = lock(&self.floods)
+            .extract_if(|_, flood| over(flood))
+            .filter_map(|(_, flood)| flood.into_summary())
+            .collect();
+        summaries.sort_by(|a, b| a.at.cmp(&b.at));
+        let ended = !summaries.is_empty();
+        summaries.into_iter().for_each(|event| self.push(event));
+        ended
     }
 
     fn push(&self, event: AuditEvent) {
@@ -304,6 +336,9 @@ pub(crate) async fn list_admin_audit(
     Query(query): Query<AuditQuery>,
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
+    if state.audit.end_floods(Instant::now()) {
+        store_waiting(&state);
+    }
     let limit = query.limit.unwrap_or(DEFAULT_PAGE);
     let page = with_ledger(&state, |conn| {
         list_audit_log(conn, query.before, limit).map_err(map_user_error)
@@ -319,21 +354,43 @@ mod tests {
         Event::failed(AuditAction::SignIn).detail(detail).event
     }
 
+    fn waiting_details(trail: &AuditTrail) -> Vec<String> {
+        lock(&trail.waiting)
+            .iter()
+            .filter_map(|event| event.detail.clone())
+            .collect()
+    }
+
     #[test]
-    fn a_flood_is_cut_off_and_counted() {
+    fn a_flood_is_cut_off_and_counted_when_its_window_ends() {
         let trail = AuditTrail::default();
         let start = Instant::now();
         for _ in 0..FLOOD_LIMIT {
-            assert_eq!(trail.skipped_before(&refused("sso"), start), Some(0));
+            assert!(trail.take(refused("sso"), start));
         }
-        for _ in 0..3 {
-            assert_eq!(trail.skipped_before(&refused("sso"), start), None);
+        for _ in 0..4 {
+            assert!(!trail.take(refused("sso"), start));
         }
         // Another kind of failure still comes through.
-        assert_eq!(trail.skipped_before(&refused("password"), start), Some(0));
-        let later = start + FLOOD_WINDOW;
-        assert_eq!(trail.skipped_before(&refused("sso"), later), Some(3));
-        assert_eq!(trail.skipped_before(&refused("sso"), later), Some(0));
+        assert!(trail.take(refused("password"), start));
+        assert!(!trail.end_floods(start));
+        // The count does not wait for another failure of this kind.
+        assert!(trail.end_floods(start + FLOOD_WINDOW));
+        let waiting = waiting_details(&trail);
+        assert_eq!(waiting.len(), FLOOD_LIMIT as usize + 2);
+        assert_eq!(waiting.last().unwrap(), "sso, skipped=3");
+        assert!(lock(&trail.floods).is_empty());
+        assert!(!trail.end_floods(start + FLOOD_WINDOW));
+        assert!(trail.take(refused("sso"), start + FLOOD_WINDOW));
+    }
+
+    #[test]
+    fn successes_are_never_held_back() {
+        let trail = AuditTrail::default();
+        let now = Instant::now();
+        for _ in 0..FLOOD_LIMIT * 2 {
+            assert!(trail.take(Event::new(AuditAction::SignIn).event, now));
+        }
     }
 
     #[test]

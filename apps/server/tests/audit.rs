@@ -89,6 +89,16 @@ async fn login(state: &AppState, username: Option<&str>, password: &str) -> (Sta
     (status, cookie.unwrap_or_default())
 }
 
+/// A request without a session that a proxy forwarded for `address`.
+async fn post_from(state: &AppState, address: &str, uri: &str, body: Value) -> StatusCode {
+    let request = Request::post(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", address)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    app(state.clone()).oneshot(request).await.unwrap().status()
+}
+
 async fn change(state: &AppState, method: &str, uri: &str, body: Value, cookie: &str) -> Value {
     let (status, answer, _) =
         json_request(state.clone(), method, uri, Some(body), Some(cookie)).await;
@@ -183,20 +193,29 @@ async fn events_from_a_locked_ledger_are_stored_after_the_unlock() {
 }
 
 #[tokio::test]
-async fn blocked_attempts_are_recorded_but_cannot_flood_the_log() {
+async fn blocked_attempts_are_logged_but_cannot_flood_the_ledger() {
+    server_log();
+    let address = "198.51.100.50";
     let (_dir, state) = setup_state();
     let cookie = setup_admin(&state).await;
     for _ in 0..LOGIN_MAX_FAILURES {
         login(&state, None, "wrong-password").await;
     }
     for _ in 0..50 {
-        let (status, _) = login(&state, None, "wrong-password").await;
+        let body = json!({ "password": "wrong-password" });
+        let status = post_from(&state, address, "/api/auth/login", body).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
     let recorded = summary(&state, &cookie).await;
     let count = |action: &str| recorded.iter().filter(|line| line.contains(action)).count();
     assert_eq!(count(" sign_in failure"), LOGIN_MAX_FAILURES as usize);
     assert_eq!(count(" sign_in_blocked failure"), 10);
+    // The server log has every one of them.
+    let logged = logged_events();
+    let logged = logged
+        .iter()
+        .filter(|event| event["forwarded_for"] == address && event["action"] == "sign_in_blocked");
+    assert_eq!(logged.count(), 50);
 }
 
 #[tokio::test]
@@ -343,6 +362,27 @@ async fn the_recovery_key_is_recorded_on_success_and_failure() {
             "admin recovery_key_used success - method=recovery_key",
         ]
     );
+}
+
+#[tokio::test]
+async fn a_short_new_password_is_no_failed_use_of_a_secret() {
+    server_log();
+    let address = "198.51.100.51";
+    let (_dir, state) = setup_state();
+    let cookie = setup_admin(&state).await;
+    let recover = json!({ "recoveryKey": "AAAA-BBBB-CCCC-DDDD", "newPassword": "x" });
+    let status = post_from(&state, address, "/api/auth/recover", recover).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let passwords = json!({ "currentPassword": "wrong-password", "newPassword": "x" });
+    let uri = "/api/auth/change-password";
+    let (status, body, _) =
+        json_request(state.clone(), "POST", uri, Some(passwords), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "password_too_short");
+    assert_eq!(summary(&state, &cookie).await.len(), 1);
+    assert!(!logged_events()
+        .iter()
+        .any(|event| event["forwarded_for"] == address));
 }
 
 #[tokio::test]
