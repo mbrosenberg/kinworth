@@ -5,10 +5,13 @@ import type { RefreshReport } from "../types";
 export function QuoteStatusBanners({
   refresh,
   unpricedCount,
+  canEdit,
   onDismissRefresh,
 }: {
   refresh: { banner: RefreshBanner; report: RefreshReport } | null;
   unpricedCount: number;
+  /** Someone who may only read is not told to set a price. */
+  canEdit: boolean;
   onDismissRefresh: () => void;
 }) {
   const showUnpriced = shouldShowUnpricedBanner(unpricedCount, refresh?.banner ?? null);
@@ -20,7 +23,7 @@ export function QuoteStatusBanners({
       {refresh ? (
         <RefreshStatusBanner banner={refresh.banner} report={refresh.report} onDismiss={onDismissRefresh} />
       ) : null}
-      {showUnpriced ? <UnpricedPositionsBanner count={unpricedCount} /> : null}
+      {showUnpriced ? <UnpricedPositionsBanner count={unpricedCount} canEdit={canEdit} /> : null}
     </>
   );
 }
@@ -65,13 +68,14 @@ function RefreshStatusBanner({
   );
 }
 
-function UnpricedPositionsBanner({ count }: { count: number }) {
+function UnpricedPositionsBanner({ count, canEdit }: { count: number; canEdit: boolean }) {
   const { t } = useI18n();
   return (
     <p role="status" className="rounded-xl bg-gold-soft px-3 py-2 text-sm text-gold">
       {count === 1
         ? t("holdings.unpricedOne", { count: String(count) })
-        : t("holdings.unpricedMany", { count: String(count) })}
+        : t("holdings.unpricedMany", { count: String(count) })}{" "}
+      {canEdit ? t("holdings.unpricedFix") : null}
     </p>
   );
 }

@@ -67,7 +67,7 @@ export function GearMenu({
           id={menuId}
           role="dialog"
           aria-label={t("header.gearMenu")}
-          className="fixed inset-x-3 top-[calc(env(safe-area-inset-top)+4.25rem)] z-50 rounded-[22px] border border-line bg-card p-4 shadow-lg md:absolute md:inset-x-auto md:right-0 md:top-auto md:mt-2 md:w-[min(22rem,calc(100vw-1.5rem))]"
+          className="fixed inset-x-3 top-[calc(env(safe-area-inset-top)+4.25rem)] z-50 max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-5rem)] overflow-y-auto overscroll-contain rounded-[22px] border border-line bg-card p-4 shadow-lg md:absolute md:inset-x-auto md:right-0 md:top-auto md:mt-2 md:w-[min(22rem,calc(100vw-1.5rem))]"
         >
           <div className="mb-3 flex items-start justify-between gap-3">
             {user ? (

@@ -22,7 +22,7 @@ import { useNotice } from "./app/useNotice";
 import { usePasswordChange } from "./app/usePasswordChange";
 import { usePersonFilter } from "./app/usePersonFilter";
 import { usePositionEdits } from "./app/usePositionEdits";
-import { useSession } from "./app/useSession";
+import { useSession, type Session } from "./app/useSession";
 import { WealthSubpage } from "./app/WealthSubpage";
 import { AccountDrawer } from "./components/AccountDrawer";
 import { BottomNav } from "./components/BottomNav";
@@ -42,9 +42,19 @@ import { WealthHome } from "./components/WealthHome";
 import { useI18n } from "./i18n";
 import { currentMonthName, monthlyUpdateOpen } from "./monthlyUpdate";
 import { groupPillars, positionQuery, wealthTotals } from "./pillars";
+import { readOwnHorizon, writeOwnHorizon } from "./projectionAssumptions";
 import type { Dashboard } from "./types";
 
 export function App() {
+  const session = useSession();
+  return session.step === null ? <SignedInApp session={session} /> : <SignInScreen session={session} />;
+}
+
+/**
+ * The app behind the sign-in card. It starts anew with each session, so nobody
+ * finds the open pages, forms, or notices of the person before.
+ */
+function SignedInApp({ session }: { session: Session }) {
   const { t } = useI18n();
   const [manageOpen, setManageOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -55,11 +65,10 @@ export function App() {
   const notices = useNotice();
   const { notice, setNotice } = notices;
 
-  // The hooks below run their effects in this order: sign in, load the book,
-  // then follow it with the import account, the person, and the open details.
+  // The hooks below run their effects in this order: load the book, then follow
+  // it with the import account, the person, and the open details.
   const book = useBook();
   const { dashboard, cashflow } = book;
-  const session = useSession({ closeBook: book.close, clearNotice: () => setNotice(null) });
   useBookLoad(session, book, notices);
   const importAccount = useImportAccount(dashboard);
   const { person, visibleDashboard, changePerson } = usePersonFilter(dashboard);
@@ -86,10 +95,6 @@ export function App() {
   // A viewer gets no actions that change something. The views leave out what
   // they are not handed, and the server refuses it either way.
   const { canEdit } = session;
-
-  if (session.step !== null) {
-    return <SignInScreen session={session} />;
-  }
 
   /** Switch the main tab and close leftover position or account overlays. */
   function navigateToView(next: DashboardView) {
@@ -241,25 +246,25 @@ export function App() {
             personFilter={person}
             assumptionsOpen={assumptionsOpen}
             onAssumptionsOpen={setAssumptionsOpen}
-            loadHorizon={() =>
-              session.clientRef.current?.loadProjectionHorizon() ??
-              Promise.resolve({ horizonYears: 5, persisted: false })
-            }
-            saveHorizon={
-              canEdit
-                ? async (horizonYears) => {
-                    await session.clientRef.current?.saveProjectionHorizon(horizonYears);
-                  }
-                : undefined
-            }
+            loadHorizon={async () => {
+              const own = canEdit ? null : readOwnHorizon();
+              return own ?? session.clientRef.current?.loadProjectionHorizon() ?? { horizonYears: 5, persisted: false };
+            }}
+            saveHorizon={async (horizonYears) => {
+              if (canEdit) {
+                await session.clientRef.current?.saveProjectionHorizon(horizonYears);
+              } else {
+                writeOwnHorizon(horizonYears);
+              }
+            }}
           />
         ) : view === "cashflow" && cashflow ? (
           <CashflowPage cashflow={cashflow} personFilter={person} edits={canEdit ? cashflowEdits : null} />
         ) : (
           <>
-            {visibleDashboard.accounts.length === 0 ? <EmptyState kind="ledger" onCreate={canEdit ? openManage : undefined} /> : null}
+            {visibleDashboard.accounts.length === 0 ? <EmptyState kind="ledger" canEdit={canEdit} onCreate={canEdit ? openManage : undefined} /> : null}
             {renderWealth(dashboard, visibleDashboard)}
-            {!visibleDashboard.hasTransactions ? <EmptyState /> : null}
+            {!visibleDashboard.hasTransactions ? <EmptyState canEdit={canEdit} /> : null}
           </>
         )}
       </div>
@@ -305,6 +310,7 @@ export function App() {
       <QuoteStatusBanners
         refresh={notice?.kind === "refreshed" ? { banner: notice.banner, report: notice.report } : null}
         unpricedCount={ready && view === "wealth" ? visibleDashboard.unpricedOpenCount : 0}
+        canEdit={canEdit}
         onDismissRefresh={() => setNotice(null)}
       />
       <NoticeBanner notice={notice?.kind === "refreshed" ? null : notice} onRetry={session.reconnect} />

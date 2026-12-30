@@ -5,7 +5,9 @@ import { DEFAULT_PROJECTION_ASSUMPTIONS } from "./lib/projection";
 import {
   projectionAssumptionsAreDefault,
   projectionAssumptionsKey,
+  readOwnHorizon,
   readProjectionAssumptions,
+  writeOwnHorizon,
   writeProjectionAssumptions,
 } from "./projectionAssumptions";
 
@@ -57,6 +59,16 @@ describe("projection assumptions storage", () => {
     assert.equal(readProjectionAssumptions(null, storage).horizonYears, 20);
     storage.setItem(projectionAssumptionsKey(null), JSON.stringify({ horizonYears: 25 }));
     assert.equal(readProjectionAssumptions(null, storage).horizonYears, 20);
+  });
+
+  it("keeps the horizon of someone who may only read, and ignores a broken one", () => {
+    const storage = memoryStorage();
+    assert.equal(readOwnHorizon(storage), null);
+    writeOwnHorizon(12, storage);
+    assert.deepEqual(readOwnHorizon(storage), { horizonYears: 12, persisted: true });
+    const broken = { getItem: () => "soon" };
+    assert.equal(readOwnHorizon(broken), null);
+    assert.equal(readOwnHorizon(null), null);
   });
 });
 

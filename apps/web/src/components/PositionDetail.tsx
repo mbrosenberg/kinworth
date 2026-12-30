@@ -89,7 +89,11 @@ export function PositionDetail({
             : `${formatAccountKeyLabel(accounts, detail.accountKey, detail.accountName, members, locale)} · ${detail.nativeCurrency}`}
         </p>
       </div>
-      {detail.missingPrice ? <p className="text-sm text-gold">{t("detail.missingPrice")}</p> : null}
+      {detail.missingPrice ? (
+        <p className="text-sm text-gold">
+          {t("detail.missingPrice")} {onSaveTicker ? t("detail.missingPriceFix") : null}
+        </p>
+      ) : null}
       {detail.missingFx ? <p className="text-sm text-gold">{t("detail.missingFx")}</p> : null}
       {detail.figuresIncomplete ? (
         <p className="text-sm text-gold">

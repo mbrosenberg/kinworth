@@ -176,7 +176,10 @@ export function HistoryView({
         ) : null}
         {visible.length < 2 ? (
           <div className="mt-6 space-y-3">
-            <p className="text-sm text-muted">{visible.length === 0 ? t("timeline.empty") : t("timeline.single")}</p>
+            <p className="text-sm text-muted">
+              {visible.length === 0 ? t("timeline.empty") : t("timeline.single")}{" "}
+              {onImport ? t(visible.length === 0 ? "timeline.emptyFix" : "timeline.singleFix") : null}
+            </p>
             {visible.length === 1 ? (
               <p className="font-serif text-2xl tracking-tight">
                 <Money value={visible[0].totalNetWorth} /> {baseCurrency}
@@ -198,7 +201,7 @@ export function HistoryView({
         ) : (
           <WealthChart points={visible} mode={mode} baseCurrency={baseCurrency} />
         )}
-        <WealthGapsNote points={visible} gaps={wealth.gaps} />
+        <WealthGapsNote points={visible} gaps={wealth.gaps} canEdit={onMarkMonthly !== undefined} />
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line/80 pt-4">
           <StatusBadge status={status} />
           <div className="flex flex-wrap gap-2">

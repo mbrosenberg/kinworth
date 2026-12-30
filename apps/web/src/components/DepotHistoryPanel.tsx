@@ -152,7 +152,11 @@ export function DepotHistoryPanel({
         </div>
       </div>
       {loading && !visible ? <p className="mt-6 text-sm text-muted">{t("common.loading")}</p> : null}
-      {visible && points.length === 0 ? <p className="mt-6 text-sm text-muted">{t("depot.empty")}</p> : null}
+      {visible && points.length === 0 ? (
+        <p className="mt-6 text-sm text-muted">
+          {t("depot.empty")} {onRefresh ? t("depot.emptyFix") : null}
+        </p>
+      ) : null}
       {visible && points.length > 0 ? (
         <>
           <div className="mt-4 grid gap-3 sm:grid-cols-3">

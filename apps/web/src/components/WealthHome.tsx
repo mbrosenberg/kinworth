@@ -79,6 +79,7 @@ export function WealthHome({
   const holdings = openHoldings(dashboard);
   const missing = dashboard.unpricedOpenCount;
   const asOf = dashboard.headline.pricesAsOf;
+  const canEdit = onMonthly !== undefined;
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -140,8 +141,8 @@ export function WealthHome({
           </div>
           </div>
         </div>
-        <NetWorthChart points={visible} emptyLabel={t("history.empty")} />
-        <WealthGapsNote points={visible} gaps={wealth.gaps} />
+        <NetWorthChart points={visible} emptyLabel={canEdit ? `${t("history.empty")} ${t("history.emptyFix")}` : t("history.empty")} />
+        <WealthGapsNote points={visible} gaps={wealth.gaps} canEdit={canEdit} />
         <AllocationBar buckets={buckets} total={totals.totalWealth} />
         <ul className="mt-2 divide-y divide-line/70">
           {buckets.map((bucket) => {

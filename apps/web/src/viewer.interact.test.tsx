@@ -1,6 +1,6 @@
+import { installTestDom } from "./installTestDom";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -16,20 +16,8 @@ import type { PositionQuery } from "./types";
 const originalFetch = globalThis.fetch;
 
 function installDom() {
-  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-  const { window } = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/" });
-  for (const [name, value] of Object.entries({
-    window,
-    document: window.document,
-    navigator: window.navigator,
-    HTMLElement: window.HTMLElement,
-    Node: window.Node,
-    MutationObserver: window.MutationObserver,
-    getComputedStyle: window.getComputedStyle.bind(window),
-    requestAnimationFrame: (callback: FrameRequestCallback) => setTimeout(() => callback(0), 0),
-  })) {
-    Object.defineProperty(globalThis, name, { value, configurable: true });
-  }
+  const { window } = installTestDom();
+  Object.defineProperty(globalThis, "localStorage", { value: window.localStorage, configurable: true });
 }
 
 /** What the server answers to a `GET`, with the data of the demo. */
@@ -70,29 +58,50 @@ describe("the read-only role", () => {
     globalThis.fetch = originalFetch;
   });
 
-  /** Open the app and return the page and every request that is not a `GET`. */
-  async function open(role: Role) {
+  /**
+   * Open the app and return the page and every request that is not a `GET`.
+   * The username of a later sign-in is the role. `adjust` changes the data of the demo.
+   */
+  async function open(role: Role, adjust: (path: string, data: any) => unknown = (_, data) => data) {
     installDom();
     const demo = createPreviewClient();
     const changes: string[] = [];
+    let signedIn: string | null = role;
+    const health = () => ({
+      ok: true,
+      state: "unlocked",
+      authenticated: signedIn !== null,
+      authRequired: true,
+      vaultKeyMode: "local_password",
+      user: signedIn && {
+        id: signedIn,
+        username: signedIn,
+        displayName: "Person A",
+        role: signedIn,
+        authMode: "local",
+        email: null,
+      },
+    });
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/auth/logout" || url.pathname === "/api/auth/login") {
+        signedIn = url.pathname.endsWith("login") ? JSON.parse(String(init?.body)).username : null;
+        return Response.json(health());
+      }
       if (init?.method && init.method !== "GET") {
         changes.push(`${init.method} ${url.pathname}`);
         return Response.json({ code: "read_only", detail: "" }, { status: 403 });
       }
       if (url.pathname === "/api/health") {
-        return Response.json({
-          ok: true,
-          state: "unlocked",
-          authenticated: true,
-          authRequired: true,
-          vaultKeyMode: "local_password",
-          user: { id: "id-1", username: "person.a", displayName: "Person A", role, authMode: "local", email: null },
-        });
+        return Response.json(health());
       }
-      return Response.json(await answer(demo, url));
+      return Response.json(adjust(url.pathname, await answer(demo, url)));
     }) as typeof fetch;
+    await render();
+    return { changes };
+  }
+
+  async function render() {
     const host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -102,7 +111,6 @@ describe("the read-only role", () => {
       );
     });
     await settle();
-    return { changes };
   }
 
   async function settle() {
@@ -122,6 +130,23 @@ describe("the read-only role", () => {
     assert.ok(button, `no button "${label}"`);
     await act(async () => button.click());
     await settle();
+  }
+
+  /** Sign out from the profile menu, then in again as somebody else. */
+  async function changeUser(role: Role) {
+    await press(de.header.profile);
+    await press(de.header.logout);
+    for (const [id, text] of [
+      ["home-username", role],
+      ["home-password", "person-a-secret"],
+    ]) {
+      const input = document.getElementById(id) as HTMLInputElement;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set?.call(input, text);
+        input.dispatchEvent(new window.Event("input", { bubbles: true }));
+      });
+    }
+    await press(de.auth.login);
   }
 
   /** Visit every page and return the labels of the buttons there. */
@@ -211,8 +236,113 @@ describe("the read-only role", () => {
   it("keeps the planning horizon of a viewer in the browser", async () => {
     const { changes } = await open("viewer");
     await press(de.view.planning);
+    const horizon = (years: number) => new RegExp(de.projection.wealthInYears.replace("{years}", String(years)));
+    const page = () => document.body.textContent ?? "";
+    assert.match(page(), horizon(6));
     await press("10");
+    assert.match(page(), horizon(10));
+    await press(de.view.cashflow);
+    await press(de.view.planning);
+    assert.match(page(), horizon(10));
+    // The person filter starts the board anew.
+    await press("Person A");
+    assert.match(page(), horizon(10));
     assert.deepEqual(changes, []);
+    // Someone who may edit plans with the horizon of the household.
+    await changeUser("member");
+    await press(de.view.planning);
+    assert.match(page(), horizon(6));
+  });
+
+  it("offers no change before the server has said who is signed in", async () => {
+    installDom();
+    globalThis.fetch = (() => new Promise(() => undefined)) as typeof fetch;
+    await render();
+    await press(de.header.profile);
+    const labels = buttons().map((button) => button.textContent ?? "");
+    assert.ok(!labels.some((label) => label.includes(de.header.refresh) || label.includes(de.header.manage)));
+  });
+
+  it("starts anew after another person has signed in", async () => {
+    const { changes } = await open("admin");
+    const opened: [string[], string][] = [
+      [[de.header.profile, de.header.manage], de.manageHub.subtitle],
+      [[de.wealthHome.updateCapture, de.wealthHome.actionManual], de.manageHub.manualsPageHint],
+      [[de.wealthHome.updateCapture, de.wealthHome.actionImport], de.import.description],
+      [[de.header.profile, de.header.manage, de.header.changePassword], de.auth.currentPassword],
+    ];
+    for (const [path, text] of opened) {
+      for (const label of path) {
+        await press(label);
+      }
+      assert.ok(document.body.textContent?.includes(text), text);
+      await changeUser("viewer");
+      assert.ok(!document.body.textContent?.includes(text), text);
+      assert.ok(document.body.textContent?.includes(de.wealthHome.positionsTitle));
+      await changeUser("admin");
+      assert.ok(!document.body.textContent?.includes(text), text);
+    }
+    assert.deepEqual(changes, []);
+  });
+
+  /** A ledger with nothing in it but one position without a price. */
+  function sparse(path: string, data: any): unknown {
+    switch (path) {
+      case "/api/portfolio":
+        return { ...data, accounts: [], hasTransactions: false, unpricedOpenCount: 1 };
+      case "/api/history":
+        return [];
+      case "/api/history/wealth":
+        return { points: [], gaps: [] };
+      case "/api/history/depots":
+        return { ...data, points: [] };
+      case "/api/positions/detail":
+        return { ...data, missingPrice: true };
+      default:
+        return data;
+    }
+  }
+
+  const advice = [
+    de.holdings.unpricedFix,
+    de.detail.missingPriceFix,
+    de.hub.emptyBody,
+    de.empty.body,
+    de.history.emptyFix,
+    de.timeline.emptyFix,
+    de.depot.emptyFix,
+  ];
+
+  /** The advice that somebody reads in an empty ledger. */
+  async function adviceFor(role: Role): Promise<string[]> {
+    await open(role, sparse);
+    let text = document.body.textContent ?? "";
+    assert.ok(text.includes(de.holdings.unpricedOne.replace("{count}", "1")));
+    assert.ok(text.includes(de.empty.title));
+    await press(de.wealthHome.positionsTitle);
+    const position = document.querySelector<HTMLButtonElement>("section button[aria-expanded=false]");
+    assert.ok(position);
+    await act(async () => position.click());
+    await settle();
+    text += document.body.textContent;
+    assert.ok(text.includes(de.detail.missingPrice));
+    await press(de.wealthHome.positionsBack);
+    await press(de.wealthHome.historyTitle);
+    await press(de.depot.seriesWealth);
+    text += document.body.textContent;
+    await press(de.depot.seriesDepots);
+    text += document.body.textContent;
+    assert.ok(text.includes(de.timeline.empty));
+    assert.ok(text.includes(de.depot.empty));
+    return advice.filter((sentence) => text.includes(sentence));
+  }
+
+  it("does not tell a viewer to add or change something", async () => {
+    assert.deepEqual(await adviceFor("viewer"), []);
+  });
+
+  it("tells a member what to do in an empty ledger", async () => {
+    assert.deepEqual(await adviceFor("member"), advice);
   });
 
   it("leaves everything in place for a member", async () => {

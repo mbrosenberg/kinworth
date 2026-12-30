@@ -38,14 +38,12 @@ function needsSignIn(health: AccessState): boolean {
 /**
  * The connection to the server: who is signed in, whether the vault is open,
  * and the steps that change either of them.
- *
- * `closeBook` runs when a session ends, and `clearNotice` when it ends on its own.
  */
-export function useSession({ closeBook, clearNotice }: { closeBook: () => void; clearNotice: () => void }) {
+export function useSession() {
   const { t } = useI18n();
   const clientRef = useRef<LedgerClient | null>(null);
   const [preview, setPreview] = useState(false);
-  const [mode, setMode] = useState<RuntimeMode>("unavailable");
+  const [mode, setMode] = useState<RuntimeMode | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
   const [authenticated, setAuthenticated] = useState(true);
   const [oidcEnabled, setOidcEnabled] = useState(false);
@@ -89,10 +87,9 @@ export function useSession({ closeBook, clearNotice }: { closeBook: () => void; 
     setOpenbaoAvailable(health?.openbaoAvailable === true);
   }
 
-  /** Drop everything the ended session could see. */
+  /** The next sign-in connects anew. The app drops its pages while the sign-in card shows. */
   function forgetSession() {
     setUser(null);
-    closeBook();
     clientRef.current = null;
   }
 
@@ -107,7 +104,6 @@ export function useSession({ closeBook, clearNotice }: { closeBook: () => void; 
           }
           applyHealth(health);
           forgetSession();
-          clearNotice();
           setLoginError(t("auth.sessionEnded"));
         });
       }),
@@ -285,7 +281,8 @@ export function useSession({ closeBook, clearNotice }: { closeBook: () => void; 
   }
 
   const canSignOut = mode === "web" && authRequired;
-  const canEdit = mayEdit(user);
+  // Before the server has answered, nobody knows who is signed in.
+  const canEdit = mode !== null && mayEdit(user);
   return {
     clientRef,
     connection,

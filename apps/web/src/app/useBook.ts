@@ -44,7 +44,6 @@ export function useBook() {
     show,
     showHistory,
     showCashflow: setCashflow,
-    close: () => setDashboard(null),
   };
 }
 

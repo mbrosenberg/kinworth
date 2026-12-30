@@ -4,8 +4,19 @@ import type { WealthGap, WealthPoint } from "../types";
 
 const SHOWN_GAPS = 4;
 
-/** Says from when a wealth chart is complete and names the amounts it lacks before. */
-export function WealthGapsNote({ points, gaps }: { points: WealthPoint[]; gaps: WealthGap[] }) {
+/**
+ * Says from when a wealth chart is complete and names the amounts it lacks before,
+ * and how to add them to someone who may.
+ */
+export function WealthGapsNote({
+  points,
+  gaps,
+  canEdit,
+}: {
+  points: WealthPoint[];
+  gaps: WealthGap[];
+  canEdit: boolean;
+}) {
   const { t, locale } = useI18n();
   const from = points[0]?.snapshotDate;
   if (from === undefined || points.every((point) => point.complete !== false)) {
@@ -24,7 +35,7 @@ export function WealthGapsNote({ points, gaps }: { points: WealthPoint[]; gaps: 
   return (
     <p className="mt-3 text-xs text-muted">
       {t("wealthGaps.incomplete")} {t("wealthGaps.missing", { list: names.join(", ") })}{" "}
-      {missing.some((gap) => gap.kind === "account") ? t("wealthGaps.fix") : null}
+      {canEdit && missing.some((gap) => gap.kind === "account") ? t("wealthGaps.fix") : null}
     </p>
   );
 }

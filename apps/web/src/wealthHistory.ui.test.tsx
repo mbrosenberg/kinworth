@@ -43,10 +43,13 @@ describe("incomplete days", () => {
   });
 
   it("names what is missing, and only while an incomplete day is visible", () => {
-    const note = render(createElement(WealthGapsNote, { points, gaps: [gap] }));
+    const note = render(createElement(WealthGapsNote, { points, gaps: [gap], canEdit: true }));
     assert.match(note, /Savings vor 01\.01\.2023/);
     assert.ok(note.includes(de.wealthGaps.fix));
-    assert.equal(render(createElement(WealthGapsNote, { points: points.slice(2), gaps: [gap] })), "");
+    const viewer = render(createElement(WealthGapsNote, { points, gaps: [gap], canEdit: false }));
+    assert.match(viewer, /Savings vor 01\.01\.2023/);
+    assert.ok(!viewer.includes(de.wealthGaps.fix));
+    assert.equal(render(createElement(WealthGapsNote, { points: points.slice(2), gaps: [gap], canEdit: true })), "");
   });
 
   it("draws one solid line on the overview and on the history page", async () => {
