@@ -15,7 +15,8 @@ export function OpenPosition({
   detail: Detail;
   dashboard: Dashboard;
   aliases: IsinAliasView[];
-  edits: PositionEdits;
+  /** `null` for someone who may only read. */
+  edits: PositionEdits | null;
   onManage: () => void;
   onDeleted: () => void;
   onBack?: () => void;
@@ -27,22 +28,24 @@ export function OpenPosition({
       baseCurrency={dashboard.headline.baseCurrency}
       accounts={dashboard.accounts}
       members={dashboard.familyMembers}
-      pendingTicker={edits.pendingTicker}
-      pendingPrice={edits.pendingPrice}
-      pendingAlias={edits.pendingAlias}
+      pendingTicker={edits?.pendingTicker ?? false}
+      pendingPrice={edits?.pendingPrice ?? false}
+      pendingAlias={edits?.pendingAlias}
       aliases={aliases}
       portfolioIsins={dashboard.holdings.map((row) => row.isin)}
       onBack={onBack}
-      onSaveTicker={(symbol, exchange, currency) => edits.saveTicker(detail, symbol, exchange, currency)}
-      onSavePrice={(price, currency, date) => edits.savePrice(detail, price, currency, date)}
-      onClearPrice={() => edits.clearPrice(detail)}
-      onSaveAlias={(toIsin, note) => edits.saveAlias(detail, toIsin, note)}
-      onDeleteAlias={edits.deleteAlias}
-      onEdit={onManage}
-      onDelete={() => {
-        edits.deletePosition(detail, dashboard);
-        onDeleted();
-      }}
+      {...(edits && {
+        onSaveTicker: (symbol, exchange, currency) => edits.saveTicker(detail, symbol, exchange, currency),
+        onSavePrice: (price, currency, date) => edits.savePrice(detail, price, currency, date),
+        onClearPrice: () => edits.clearPrice(detail),
+        onSaveAlias: (toIsin, note) => edits.saveAlias(detail, toIsin, note),
+        onDeleteAlias: edits.deleteAlias,
+        onEdit: onManage,
+        onDelete: () => {
+          edits.deletePosition(detail, dashboard);
+          onDeleted();
+        },
+      })}
     />
   );
 }

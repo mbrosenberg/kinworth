@@ -81,8 +81,9 @@ export function HistoryView({
   embedded?: boolean;
   onDepotFilters?: (filters: DepotHistoryQuery) => void;
   onRefreshDepot?: () => void;
-  onImport: (csv: string) => void;
-  onMarkMonthly: () => void;
+  /** Left out for someone who may only read, like `onMarkMonthly` and `onRefreshDepot`. */
+  onImport?: (csv: string) => void;
+  onMarkMonthly?: () => void;
 }) {
   const { t, locale } = useI18n();
   const [series, setSeries] = useState<"wealth" | "depots">(initialSeries);
@@ -184,13 +185,15 @@ export function HistoryView({
             <p className="text-sm text-pine">
               {status?.autoSnapshotEnabled === false ? t("timeline.autoDisabled") : t("timeline.autoActive")}
             </p>
-            <button
-              type="button"
-              onClick={() => setImportOpen(true)}
-              className="rounded-xl bg-pine-fill px-3 py-1.5 text-sm font-semibold text-white"
-            >
-              {t("timeline.importHistory")}
-            </button>
+            {onImport ? (
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="rounded-xl bg-pine-fill px-3 py-1.5 text-sm font-semibold text-white"
+              >
+                {t("timeline.importHistory")}
+              </button>
+            ) : null}
           </div>
         ) : (
           <WealthChart points={visible} mode={mode} baseCurrency={baseCurrency} />
@@ -199,21 +202,25 @@ export function HistoryView({
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line/80 pt-4">
           <StatusBadge status={status} />
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => setImportOpen(true)}
-              className="min-h-11 rounded-xl border border-line bg-card px-3 py-2 text-sm font-semibold text-ink hover:bg-sand"
-            >
-              {t("timeline.importHistory")}
-            </button>
-            <button
-              type="button"
-              disabled={pendingMark}
-              onClick={onMarkMonthly}
-              className="min-h-11 rounded-xl bg-pine-fill px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
-            >
-              {pendingMark ? t("timeline.marking") : t("timeline.markMonthly")}
-            </button>
+            {onImport ? (
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="min-h-11 rounded-xl border border-line bg-card px-3 py-2 text-sm font-semibold text-ink hover:bg-sand"
+              >
+                {t("timeline.importHistory")}
+              </button>
+            ) : null}
+            {onMarkMonthly ? (
+              <button
+                type="button"
+                disabled={pendingMark}
+                onClick={onMarkMonthly}
+                className="min-h-11 rounded-xl bg-pine-fill px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
+              >
+                {pendingMark ? t("timeline.marking") : t("timeline.markMonthly")}
+              </button>
+            ) : null}
           </div>
         </div>
       </section>
@@ -295,12 +302,12 @@ export function HistoryView({
           <h3 className="font-serif text-xl tracking-tight">{t("timeline.howTitle")}</h3>
           <ul className="mt-3 space-y-3 text-sm text-muted">
             <li>{t("timeline.howDaily", { time: status?.scheduleTime ?? "22:30", tz: timezoneAbbreviation(locale, status?.scheduleTimezone) })}</li>
-            <li>{t("timeline.howMonthly")}</li>
-            <li>{t("timeline.howImport")}</li>
+            {onMarkMonthly ? <li>{t("timeline.howMonthly")}</li> : null}
+            {onImport ? <li>{t("timeline.howImport")}</li> : null}
           </ul>
         </section>
       </div>
-      {importOpen ? (
+      {importOpen && onImport ? (
         <ImportHistoryModal
           pending={pendingImport}
           onClose={() => setImportOpen(false)}

@@ -15,6 +15,7 @@ import {
 import { useI18n } from "../i18n";
 import { consumeOidcError, oidcErrorKey } from "../oidcError";
 import { probeHealth, type HealthStatus, type SessionUser, type VaultKeyMode, type VaultState } from "../runtime";
+import { mayEdit } from "../roles";
 import { authErrorMessage, MIN_PASSWORD_LENGTH } from "./authErrors";
 
 /** Survives a page reload until the user confirms that the key is stored. */
@@ -284,6 +285,7 @@ export function useSession({ closeBook, clearNotice }: { closeBook: () => void; 
   }
 
   const canSignOut = mode === "web" && authRequired;
+  const canEdit = mayEdit(user);
   return {
     clientRef,
     connection,
@@ -293,9 +295,10 @@ export function useSession({ closeBook, clearNotice }: { closeBook: () => void; 
     preview,
     user,
     isAdmin: user?.role === "admin",
+    canEdit,
     canSignOut,
     /** Only a vault with a local password can be locked by hand or get a new password. */
-    canLock: canSignOut && vaultKeyMode === "local_password",
+    canLock: canSignOut && canEdit && vaultKeyMode === "local_password",
     vaultState,
     vaultKeyMode,
     oidcEnabled,

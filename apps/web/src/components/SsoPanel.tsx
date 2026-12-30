@@ -56,6 +56,7 @@ export function SsoPanel({
   const [clientSecret, setClientSecret] = useState("");
   const [adminGroups, setAdminGroups] = useState(listText(settings.oidcAdminGroups));
   const [memberGroups, setMemberGroups] = useState(listText(settings.oidcMemberGroups));
+  const [viewerGroups, setViewerGroups] = useState(listText(settings.oidcViewerGroups));
   const [allowedEmails, setAllowedEmails] = useState(listText(settings.oidcAllowedEmails));
   // Fixed at the start, so the section does not close while someone empties a field.
   const [moreOpen] = useState(Boolean(internalIssuer || allowedEmails));
@@ -69,6 +70,7 @@ export function SsoPanel({
     clientSecret,
     adminGroups: listOf(adminGroups),
     memberGroups: listOf(memberGroups),
+    viewerGroups: listOf(viewerGroups),
     allowedEmails: listOf(allowedEmails),
   });
 
@@ -124,6 +126,7 @@ export function SsoPanel({
         setClientSecret,
         setAdminGroups,
         setMemberGroups,
+        setViewerGroups,
         setAllowedEmails,
       ]) {
         clear("");
@@ -193,6 +196,15 @@ export function SsoPanel({
                 value={memberGroups}
                 placeholder={t("settings.ssoMemberGroupsExample")}
                 onChange={(event) => setMemberGroups(event.target.value)}
+                className={INPUT}
+              />
+            </Field>
+            <Field id="sso-viewer-groups" label={t("settings.viewerGroups")}>
+              <input
+                id="sso-viewer-groups"
+                value={viewerGroups}
+                placeholder={t("settings.ssoViewerGroupsExample")}
+                onChange={(event) => setViewerGroups(event.target.value)}
                 className={INPUT}
               />
             </Field>
@@ -330,6 +342,7 @@ function EnvironmentProvider({ settings }: { settings: AdminSettings }) {
     [t("settings.clientId"), settings.clientId],
     [t("settings.adminGroups"), listText(settings.oidcAdminGroups)],
     [t("settings.memberGroups"), listText(settings.oidcMemberGroups)],
+    [t("settings.viewerGroups"), listText(settings.oidcViewerGroups)],
     [t("settings.accessMode"), settings.oidcGroupMapping ? t("settings.accessModeGroups") : t("settings.accessModeAllowlist")],
   ];
   return (

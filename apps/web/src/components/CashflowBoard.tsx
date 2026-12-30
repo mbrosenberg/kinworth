@@ -53,10 +53,10 @@ export function CashflowBoard({
   cashflow: CashflowView;
   personFilter?: number | null;
   onEditIncome?: (memberId: number) => void;
-  onEditExpense: (expense: RecurringExpenseView) => void;
+  onEditExpense?: (expense: RecurringExpenseView) => void;
   onEditSaving?: (saving: RecurringSavingView) => void;
   onEditTax?: (tax: RecurringTaxView) => void;
-  onDeleteExpense: (id: number) => void;
+  onDeleteExpense?: (id: number) => void;
   onDeleteSaving?: (id: number) => void;
   onDeleteTax?: (id: number) => void;
   onAddExpense?: () => void;
@@ -454,8 +454,8 @@ export function CashflowBoard({
             membersById={membersById}
             period={period}
             empty={t("cashflow.taxesEmpty")}
-            onEdit={(row) => onEditTax?.(row as RecurringTaxView)}
-            onDelete={(id) => onDeleteTax?.(id)}
+            onEdit={onEditTax && ((row) => onEditTax(row as RecurringTaxView))}
+            onDelete={onDeleteTax}
           />
         ) : null}
         {tab === "savings" ? (
@@ -465,8 +465,8 @@ export function CashflowBoard({
             membersById={membersById}
             period={period}
             empty={t("cashflow.savingsEmpty")}
-            onEdit={(row) => onEditSaving?.(row as RecurringSavingView)}
-            onDelete={(id) => onDeleteSaving?.(id)}
+            onEdit={onEditSaving && ((row) => onEditSaving(row as RecurringSavingView))}
+            onDelete={onDeleteSaving}
           />
         ) : null}
         {tab === "incomes" ? (
@@ -474,7 +474,7 @@ export function CashflowBoard({
             people={scoped.people}
             incomes={scoped.incomes}
             period={period}
-            onEdit={(memberId) => onEditIncome?.(memberId)}
+            onEdit={onEditIncome}
           />
         ) : null}
       </section>
@@ -839,8 +839,8 @@ function EntryTable({
   membersById: Map<number, FamilyMember>;
   period: Period;
   empty: string;
-  onEdit: (row: RecurringExpenseView | RecurringSavingView | RecurringTaxView) => void;
-  onDelete: (id: number) => void;
+  onEdit?: (row: RecurringExpenseView | RecurringSavingView | RecurringTaxView) => void;
+  onDelete?: (id: number) => void;
 }) {
   const { t, locale } = useI18n();
   if (rows.length === 0) {
@@ -860,7 +860,7 @@ function EntryTable({
               {period === "year" ? t("cashflow.perYear") : t("cashflow.perMonth")}
             </th>
             <th className="py-2 font-semibold">
-              <span className="sr-only">{t("cashflow.edit")}</span>
+              {onEdit ? <span className="sr-only">{t("cashflow.edit")}</span> : null}
             </th>
           </tr>
         </thead>
@@ -881,12 +881,16 @@ function EntryTable({
                 </td>
                 <td className="py-2.5 text-right">
                   <div className="flex justify-end gap-2">
-                    <button type="button" onClick={() => onEdit(row)} className="text-sm font-semibold text-pine">
-                      {t("cashflow.edit")}
-                    </button>
-                    <button type="button" onClick={() => onDelete(row.id)} className="text-sm font-semibold text-clay">
-                      {t("cashflow.delete")}
-                    </button>
+                    {onEdit ? (
+                      <button type="button" onClick={() => onEdit(row)} className="text-sm font-semibold text-pine">
+                        {t("cashflow.edit")}
+                      </button>
+                    ) : null}
+                    {onDelete ? (
+                      <button type="button" onClick={() => onDelete(row.id)} className="text-sm font-semibold text-clay">
+                        {t("cashflow.delete")}
+                      </button>
+                    ) : null}
                   </div>
                 </td>
               </tr>
@@ -907,7 +911,7 @@ function IncomeTable({
   people: PersonCashflow[];
   incomes: MemberIncomeView[];
   period: Period;
-  onEdit: (memberId: number) => void;
+  onEdit?: (memberId: number) => void;
 }) {
   const { t, locale } = useI18n();
   return (
@@ -920,7 +924,7 @@ function IncomeTable({
             <th className="py-2 pr-3 text-right font-semibold">{t("cashflowEntry.allowance")}</th>
             <th className="py-2 pr-3 text-right font-semibold">{t("cashflow.months")}</th>
             <th className="py-2 font-semibold">
-              <span className="sr-only">{t("cashflow.edit")}</span>
+              {onEdit ? <span className="sr-only">{t("cashflow.edit")}</span> : null}
             </th>
           </tr>
         </thead>
@@ -950,9 +954,11 @@ function IncomeTable({
                 </td>
                 <td className="py-2.5 pr-3 text-right">{person.salaryMonths}</td>
                 <td className="py-2.5 text-right">
-                  <button type="button" onClick={() => onEdit(person.memberId)} className="text-sm font-semibold text-pine">
-                    {t("cashflow.edit")}
-                  </button>
+                  {onEdit ? (
+                    <button type="button" onClick={() => onEdit(person.memberId)} className="text-sm font-semibold text-pine">
+                      {t("cashflow.edit")}
+                    </button>
+                  ) : null}
                 </td>
               </tr>
             );

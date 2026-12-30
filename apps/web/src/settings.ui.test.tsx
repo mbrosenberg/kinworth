@@ -74,6 +74,7 @@ const settings: AdminSettings = {
   clientId: null,
   oidcAdminGroups: [],
   oidcMemberGroups: [],
+  oidcViewerGroups: [],
   oidcGroupMapping: false,
 };
 

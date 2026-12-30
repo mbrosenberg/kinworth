@@ -22,6 +22,7 @@ import {
 } from "../api";
 import { readFailure } from "../api";
 import { useI18n } from "../i18n";
+import { ROLE_LABELS, ROLES } from "../roles";
 import { AuditPanel } from "./AuditPanel";
 import { BackupPanel } from "./BackupPanel";
 import { NotificationPanel } from "./NotificationPanel";
@@ -271,7 +272,7 @@ function UsersPanel({
             <p className="font-semibold text-ink">{user.displayName}</p>
             <p className="text-xs text-muted">@{user.username}</p>
             <div className="mt-2 flex flex-wrap gap-1">
-              <Pill>{user.role === "admin" ? t("auth.roleAdmin") : t("auth.roleMember")}</Pill>
+              <Pill>{t(ROLE_LABELS[user.role])}</Pill>
               {user.authMode !== "local" ? <Pill>{t("settings.badgeSso")}</Pill> : null}
               {user.authMode !== "oidc" ? <Pill>{t("settings.badgePassword")}</Pill> : null}
               {user.isBreakGlass ? <Pill>{t("settings.breakGlass")}</Pill> : null}
@@ -310,7 +311,7 @@ function UsersPanel({
                   <p className="text-xs text-muted">@{user.username}</p>
                 </td>
                 <td className="px-2 py-3">
-                  <Pill>{user.role === "admin" ? t("auth.roleAdmin") : t("auth.roleMember")}</Pill>
+                  <Pill>{t(ROLE_LABELS[user.role])}</Pill>
                 </td>
                 <td className="px-2 py-3">
                   <div className="flex flex-wrap gap-1">
@@ -866,9 +867,13 @@ function UserModal({
             onChange={(event) => setRole(event.target.value as AdminUser["role"])}
             className="min-h-11 rounded-xl border border-line bg-paper px-3 py-2 text-sm"
           >
-            <option value="admin">{t("auth.roleAdmin")}</option>
-            <option value="member">{t("auth.roleMember")}</option>
+            {ROLES.map((value) => (
+              <option key={value} value={value}>
+                {t(ROLE_LABELS[value])}
+              </option>
+            ))}
           </select>
+          {role === "viewer" ? <p className="text-xs text-muted">{t("settings.viewerHint")}</p> : null}
           <label className="text-xs font-semibold uppercase tracking-[0.14em] text-muted" htmlFor="new-auth">
             {t("settings.login")}
           </label>

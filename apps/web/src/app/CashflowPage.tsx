@@ -9,8 +9,12 @@ export function CashflowPage({
 }: {
   cashflow: CashflowView;
   personFilter: number | null;
-  edits: CashflowEdits;
+  /** `null` for someone who may only read. */
+  edits: CashflowEdits | null;
 }) {
+  if (!edits) {
+    return <CashflowBoard cashflow={cashflow} personFilter={personFilter} />;
+  }
   return (
     <CashflowBoard
       cashflow={cashflow}

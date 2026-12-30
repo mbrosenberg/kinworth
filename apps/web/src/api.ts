@@ -1,3 +1,4 @@
+import type { Role } from "./roles";
 import { parseSessionUser, probeHealth, type HealthStatus } from "./runtime";
 import type {
   CashEntry,
@@ -276,7 +277,7 @@ export interface AdminUser {
   id: string;
   username: string;
   displayName: string;
-  role: "admin" | "member";
+  role: Role;
   authMode: "local" | "oidc" | "both";
   oidcSubject: string | null;
   oidcEmail: string | null;
@@ -287,7 +288,7 @@ export interface AdminUser {
 export interface AdminUserInput {
   username: string;
   displayName: string;
-  role: "admin" | "member";
+  role: Role;
   authMode: "local" | "oidc" | "both";
   password?: string;
   oidcSubject?: string;
@@ -311,6 +312,7 @@ export interface AdminSettings {
   clientId: string | null;
   oidcAdminGroups: string[];
   oidcMemberGroups: string[];
+  oidcViewerGroups: string[];
   oidcAllowedEmails: string[];
   oidcGroupMapping: boolean;
 }
@@ -330,6 +332,7 @@ export interface AdminSsoProvider {
   clientSecret: string;
   adminGroups: string[];
   memberGroups: string[];
+  viewerGroups: string[];
   allowedEmails: string[];
 }
 
@@ -506,8 +509,28 @@ export async function disableAdminOpenBao(
   });
 }
 
-export async function downloadAdminBackup(): Promise<void> {
-  const response = await fetch("/api/admin/backup", { credentials: "same-origin" });
+export type ExportFile = "holdings" | "cash" | "net-worth" | "cash-flow" | "other-assets";
+
+/** One CSV file with the records of the ledger. */
+export function downloadExport(file: ExportFile): Promise<void> {
+  return download(`/api/export/${file}`, `kinworth-${file}.csv`);
+}
+
+/** The transactions of one depot, in the columns that the import reads. */
+export function downloadTransactions(accountKey: string): Promise<void> {
+  return download(
+    `/api/export/transactions?accountKey=${encodeURIComponent(accountKey)}`,
+    "kinworth-transactions.csv",
+  );
+}
+
+export function downloadAdminBackup(): Promise<void> {
+  return download("/api/admin/backup", "kinworth-backup.tar");
+}
+
+/** Fetch a file and hand it to the browser under the name that the server gave it. */
+async function download(path: string, fallbackName: string): Promise<void> {
+  const response = await fetch(path, { credentials: "same-origin" });
   if (!response.ok) {
     const body = await readAuthBody(response);
     noticeLostSession(body.code);
@@ -516,7 +539,7 @@ export async function downloadAdminBackup(): Promise<void> {
   const blob = await response.blob();
   const disposition = response.headers.get("Content-Disposition") ?? "";
   const match = disposition.match(/filename="([^"]+)"/);
-  const filename = match?.[1] ?? "kinworth-backup.tar";
+  const filename = match?.[1] ?? fallbackName;
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

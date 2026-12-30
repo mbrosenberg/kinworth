@@ -24,7 +24,8 @@ export function HistoryPage({
   totals: WealthTotals | null;
   book: Book;
   depot: Depot;
-  jobs: LedgerJobs;
+  /** `null` for someone who may only read. */
+  jobs: LedgerJobs | null;
   /** Another change to the ledger is under way. */
   editing: boolean;
   onBack: () => void;
@@ -38,8 +39,8 @@ export function HistoryPage({
         totals={totals}
         status={book.historyStatus}
         baseCurrency={dashboard.headline.baseCurrency}
-        pendingMark={jobs.savingMonth}
-        pendingImport={jobs.importingHistory}
+        pendingMark={jobs?.savingMonth ?? false}
+        pendingImport={jobs?.importingHistory ?? false}
         embedded
         initialSeries={defaultHistorySeries(
           book.wealth.points.length,
@@ -50,19 +51,23 @@ export function HistoryPage({
         depotLoading={depot.loading}
         depotRefreshing={depot.refreshing}
         onDepotFilters={depot.changeFilters}
-        onRefreshDepot={() => void depot.refresh()}
-        onImport={(csv) => void jobs.importHistoryCsv(csv)}
-        onMarkMonthly={() => void jobs.saveMonthlyUpdate([])}
+        {...(jobs && {
+          onRefreshDepot: () => void depot.refresh(),
+          onImport: (csv) => void jobs.importHistoryCsv(csv),
+          onMarkMonthly: () => void jobs.saveMonthlyUpdate([]),
+        })}
       />
-      <MonthlyUpdateCard
-        accounts={dashboard.accounts}
-        members={dashboard.familyMembers}
-        monthLabel={currentMonthName(t)}
-        yearLabel={String(new Date().getFullYear())}
-        pending={jobs.savingMonth || editing}
-        monthlyOpen={monthlyUpdateOpen(book.history)}
-        onSave={jobs.saveMonthlyUpdate}
-      />
+      {jobs ? (
+        <MonthlyUpdateCard
+          accounts={dashboard.accounts}
+          members={dashboard.familyMembers}
+          monthLabel={currentMonthName(t)}
+          yearLabel={String(new Date().getFullYear())}
+          pending={jobs.savingMonth || editing}
+          monthlyOpen={monthlyUpdateOpen(book.history)}
+          onSave={jobs.saveMonthlyUpdate}
+        />
+      ) : null}
     </WealthSubpage>
   );
 }

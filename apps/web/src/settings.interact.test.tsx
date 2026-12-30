@@ -65,6 +65,7 @@ const settings: AdminSettings = {
   clientId: "kinworth",
   oidcAdminGroups: ["kinworth-admins"],
   oidcMemberGroups: ["kinworth-users"],
+  oidcViewerGroups: [],
   oidcGroupMapping: true,
 };
 
@@ -144,6 +145,7 @@ describe("settings interactions", () => {
             clientId: null,
             oidcAdminGroups: [],
             oidcMemberGroups: [],
+            oidcViewerGroups: [],
             oidcGroupMapping: false,
           },
           initialOpenBao: openbao,
@@ -160,6 +162,7 @@ describe("settings interactions", () => {
 
       await type(host, "#sso-admin-groups", "admins, Print Admins,");
       await type(host, "#sso-member-groups", "family");
+      await type(host, "#sso-viewer-groups", "guests");
       await click(host, de.settings.openbaoTest);
       assert.match(host.textContent ?? "", new RegExp(de.settings.ssoTestRejected));
 
@@ -184,6 +187,7 @@ describe("settings interactions", () => {
         clientSecret: "client-secret",
         adminGroups: ["admins", "Print Admins"],
         memberGroups: ["family"],
+        viewerGroups: ["guests"],
         allowedEmails: [],
       });
     } finally {
