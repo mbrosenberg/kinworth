@@ -83,7 +83,7 @@ fn in_place_migration_keeps_rows_and_schema_version() {
         conn.query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap()
     };
-    assert_eq!(version_before, 26);
+    assert_eq!(version_before, 27);
 
     let created = create_envelope("household-secret").unwrap();
     prepare_encrypted_copy(&path, &created.master_key).unwrap();
@@ -100,7 +100,7 @@ fn in_place_migration_keeps_rows_and_schema_version() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version_after, 26);
+    assert_eq!(version_after, 27);
     let accounts = list_ledger_accounts(&conn).unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].display_name, "Cash Alpha");

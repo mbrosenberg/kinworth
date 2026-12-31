@@ -73,6 +73,7 @@ describe("wealth redesign", () => {
         monthLabel: "Dezember",
         onOpenBucket: () => undefined,
         onOpenPositions: () => undefined,
+        onOpenAnalysis: () => undefined,
         onOpenHistory: () => undefined,
       }),
     );
@@ -103,6 +104,7 @@ describe("wealth redesign", () => {
         initialDetailsOpen: true,
         onOpenBucket: () => undefined,
         onOpenPositions: () => undefined,
+        onOpenAnalysis: () => undefined,
         onOpenHistory: () => undefined,
       }),
     );
@@ -741,6 +743,7 @@ function renderHome(dashboard: Dashboard): string {
       monthLabel: "Dezember",
       onOpenBucket: () => undefined,
       onOpenPositions: () => undefined,
+      onOpenAnalysis: () => undefined,
       onOpenHistory: () => undefined,
     }),
   );

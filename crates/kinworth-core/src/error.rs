@@ -145,6 +145,12 @@ pub enum Error {
     #[error("account '{0}' already belongs to another saving goal")]
     GoalAccountTaken(String),
 
+    #[error("a security takes a known asset class and yearly costs of 0 to 10 percent")]
+    InvalidSecurityProfile,
+
+    #[error("targets name each asset class once and add up to 100 percent")]
+    InvalidAllocationTargets,
+
     #[error("pension details need a person, a plausible birth year, and no negative amount")]
     InvalidPensionPlan,
 

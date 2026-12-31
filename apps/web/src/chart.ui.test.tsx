@@ -143,6 +143,7 @@ describe("every chart", () => {
           monthLabel: "Juni",
           onOpenBucket: none,
           onOpenPositions: none,
+          onOpenAnalysis: none,
           onOpenHistory: none,
         }),
         /01\.04\.2024.*701/,

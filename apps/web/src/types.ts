@@ -884,3 +884,64 @@ export interface PlanningView {
   goals: SavingGoal[];
   people: PensionPlan[];
 }
+
+/** What a security invests in. */
+export type AssetClass =
+  | "stocks_world"
+  | "stocks_swiss"
+  | "bonds"
+  | "real_estate"
+  | "commodities"
+  | "mixed"
+  | "crypto";
+
+export type AnalysisRange = "YTD" | "1Y" | "3Y" | "MAX";
+
+export interface PeriodReturn {
+  totalPct: string;
+  /** Only for a period longer than a year. */
+  perYearPct: string | null;
+}
+
+export interface AnalysisPoint {
+  date: string;
+  depotPct: string;
+  /** `null` on a day for which the index has no close. */
+  indexPct: string | null;
+}
+
+export interface SecurityProfile {
+  isin: string;
+  assetClass: AssetClass;
+  /** The class comes from the name and nobody confirmed it. */
+  guessed: boolean;
+  terPct: string | null;
+}
+
+export interface SecurityProfileInput {
+  assetClass: AssetClass | null;
+  terPct: string | null;
+}
+
+export interface AllocationTarget {
+  assetClass: AssetClass;
+  pct: string;
+}
+
+/** Returns, costs, and targets of the depots over one period. */
+export interface InvestmentAnalysis {
+  range: AnalysisRange;
+  ownerId: number | null;
+  /** First day of the period, or `null` without a transaction. */
+  from: string | null;
+  asOf: string;
+  depotReturn: PeriodReturn | null;
+  personalReturn: PeriodReturn | null;
+  indexReturn: PeriodReturn | null;
+  points: AnalysisPoint[];
+  dividendsChf: string;
+  tradingFeesChf: string;
+  trades: number;
+  securities: SecurityProfile[];
+  targets: AllocationTarget[];
+}

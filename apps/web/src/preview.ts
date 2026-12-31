@@ -57,6 +57,10 @@ import {
   type InstitutionView,
   type DeleteImpact,
   type Pillar2AnnualEntry,
+  type AllocationTarget,
+  type AnalysisRange,
+  type InvestmentAnalysis,
+  type SecurityProfileInput,
   type PensionPlan,
   type SavingGoal,
   type SavingGoalInput,
@@ -143,6 +147,8 @@ interface Book {
   nextMemberId: number;
   institutions: StoredInstitution[];
   nextInstitutionId: number;
+  profiles: Record<string, SecurityProfileInput>;
+  targets: AllocationTarget[];
   goals: SavingGoal[];
   nextGoalId: number;
   pensions: PensionPlan[];
@@ -276,6 +282,12 @@ export function createPreviewClient(): LedgerClient {
       { id: 3, name: "Exchange Gamma", sortOrder: 3 },
     ],
     nextInstitutionId: 4,
+    profiles: { IE00SYNTH003: { assetClass: "stocks_world", terPct: "0.2" } },
+    targets: [
+      { assetClass: "stocks_world", pct: "20" },
+      { assetClass: "bonds", pct: "10" },
+      { assetClass: "crypto", pct: "70" },
+    ],
     goals: [
       {
         id: 1,
@@ -1232,6 +1244,16 @@ export function createPreviewClient(): LedgerClient {
         duplicatesSkipped: 0,
       };
     },
+    async loadAnalysis(range, ownerId) {
+      return previewAnalysis(book, range, ownerId);
+    },
+    async saveSecurityProfile(isin, input) {
+      book.profiles[isin] = { ...input };
+    },
+    async saveAllocationTargets(targets) {
+      book.targets = structuredClone(targets);
+      return targets;
+    },
     async loadPlanning() {
       const people = book.members
         .filter((member) => member.kind === "person")
@@ -1279,6 +1301,46 @@ function storedGoal(input: SavingGoalInput): SavingGoalInput {
     targetChf: normalizeAmount(input.targetChf),
     monthlyChf: normalizeAmount(input.monthlyChf),
     savedChf: normalizeAmount(input.savedChf),
+  };
+}
+
+/** Made-up returns that go up and down a little. Classes and targets are the stored ones. */
+function previewAnalysis(book: Book, range: AnalysisRange, ownerId: number | null): InvestmentAnalysis {
+  const today = new Date();
+  const days = { YTD: 200, "1Y": 365, "3Y": 1096, MAX: 1500 }[range];
+  const steps = 60;
+  const pct = (perYear: number, step: number, swing: number) =>
+    (((perYear * days) / 365) * (step / steps) + swing * Math.sin(step / 4) * (1 - step / steps)).toFixed(2);
+  const points = Array.from({ length: steps + 1 }, (_, step) => {
+    const date = new Date(today.getTime() - Math.round(days * (1 - step / steps)) * 86_400_000);
+    return { date: date.toISOString().slice(0, 10), depotPct: pct(8.4, step, 1.6), indexPct: pct(9.1, step, 2.2) };
+  });
+  const growth = (perYear: number) => ({
+    totalPct: pct(perYear, steps, 0),
+    perYearPct: days > 366 ? String(perYear) : null,
+  });
+  return {
+    range,
+    ownerId,
+    from: points[0].date,
+    asOf: points[steps].date,
+    depotReturn: growth(8.4),
+    personalReturn: growth(7.6),
+    indexReturn: growth(9.1),
+    points,
+    dividendsChf: "4",
+    tradingFeesChf: "12",
+    trades: 3,
+    securities: [...new Set(book.holdings.map((row) => row.isin))].map((isin) => {
+      const profile = book.profiles[isin];
+      return {
+        isin,
+        assetClass: profile?.assetClass ?? (isin === "IE00SYNTH002" ? "bonds" : "stocks_world"),
+        guessed: !profile?.assetClass,
+        terPct: profile?.terPct ?? null,
+      };
+    }),
+    targets: structuredClone(book.targets),
   };
 }
 

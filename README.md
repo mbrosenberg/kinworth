@@ -24,6 +24,7 @@ Kinworth is a self-hosted ledger for one household. It runs on a Raspberry Pi or
 ## What it does
 
 - **Wealth.** Bank accounts, depots, crypto, property, and debt in one total. The chart starts on the first day an amount is known, and it says when something is missing.
+- **Analysis.** The return of your depots next to the world index, the split into asset classes next to your target, and what funds and trades cost.
 - **Cash flow.** Income, taxes, expenses, and savings per person and for the household, with your own categories.
 - **Mortgage.** The highest price you can afford under the usual Swiss rules, what is left after the purchase, and from when a desired price is possible with what you save.
 - **Planning.** Saving goals tied to an account and whether you are on track, the income after work at 63, 65, and 67 next to what you spend today, gaps in pillar 3a, and a projection over 1 to 20 years.

@@ -7,6 +7,7 @@
 
 mod cashflow;
 mod depot;
+mod investment_analysis;
 mod ledger;
 mod planning;
 mod snapshot;
@@ -28,6 +29,11 @@ pub use depot::{
     list_depot_history_view, refresh_depot_history_view, DepotAccountView, DepotCoverageView,
     DepotFallbackView, DepotHistoryPointView, DepotHistoryRequest, DepotHistorySummaryView,
     DepotHistoryView,
+};
+pub use investment_analysis::{
+    investment_analysis_view, save_allocation_targets_view, save_security_profile_view,
+    AllocationTargetView, AllocationTargetsInputView, AnalysisPointView, InvestmentAnalysisView,
+    PeriodReturnView, SecurityProfileInputView, SecurityProfileView,
 };
 pub use ledger::{
     apply_account_cash, create_account_view, create_cash_account_view, create_crypto_view,

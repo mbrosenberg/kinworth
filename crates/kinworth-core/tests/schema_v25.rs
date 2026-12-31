@@ -51,7 +51,7 @@ fn migrates_the_pillar2_values_of_schema_v24_unchanged() {
     // The second round opens the upgraded ledger again.
     for _ in 0..2 {
         let conn = open_path(&path).unwrap();
-        assert_eq!(schema_version(&conn), 26);
+        assert_eq!(schema_version(&conn), 27);
         assert_eq!(
             entries(&conn),
             [

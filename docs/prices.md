@@ -13,10 +13,13 @@ All sources are free and need no key.
 | Securities | Yahoo Finance, Finanz und Wirtschaft, Swiss Fund Data, Onvista |
 | Crypto | CoinGecko, Kraken, Binance, Yahoo Finance |
 | Daily closes for the depot history | Yahoo Finance, Frankfurter |
+| World index | Yahoo Finance |
 
 Several of these are public web interfaces that were not made for this purpose. They can change or stop at any time, and their terms of use apply to you. A price from the fallback sources is used only when it is at most 45 days old. The value from Finanz und Wirtschaft is used only when the exchange price on the same page confirms it.
 
 Yahoo Finance sometimes repeats one price for a listing, mixes two currencies, or stops a chart. The app then compares the closes with other listings of the same security. It changes the listing only if another one reaches back as far, agrees with the last price known to be right, and is still updated. Otherwise it keeps the closes it has. A move that both listings show counts as real. A single close without a trade that is far away from the closes around it is left out. A ticker you set yourself is tried first and follows the same rules.
+
+The world index of the investment analysis is the fund iShares Core MSCI World (IE00B4L5Y983). It keeps its dividends, so its closes contain them, and its yearly costs are deducted. The closes are fetched together with the historical prices once a depot has a transaction, also when nobody owns the fund.
 
 ## What leaves your server
 
@@ -47,6 +50,17 @@ The chart starts on the first day an amount is known and ends with today. It is 
 - **Crypto, property, and debt** have no dated values. They come from the daily snapshots, so their past starts with the first snapshot.
 
 Point at the chart, or touch it, to read the values of a day. If an amount is not known on that day, the total is marked as incomplete, and the note under the chart names what is missing. A change over a period compares only complete days.
+
+## Returns
+
+The investment analysis shows two returns for the chosen period. Both contain dividends, and fees and taxes are deducted.
+
+- **Return of the depots** leaves out when money came in or went out (time-weighted). Compare this one with the world index.
+- **Your personal return** depends on the time of each payment (money-weighted). It is higher when you bought before the prices went up.
+
+A period longer than a year also shows the return per year. If a depot is younger than the period, the period starts on the day before the first transaction. Bank accounts and crypto have no dated transactions and are not part of the returns.
+
+The asset class of a security is a guess from its name until you set it under **Classify investments**. The yearly costs of a fund (TER) are not fetched, because no free source has them for every fund.
 
 ## Gains
 

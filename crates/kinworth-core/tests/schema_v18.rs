@@ -12,7 +12,7 @@ use rusqlite::params;
 fn fresh_database_is_schema_18_with_empty_history_series() {
     let path = temp_dir("schema-v18-fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 26);
+    assert_eq!(schema_version(&conn), 27);
     assert_eq!(count(&conn, "historical_security_series"), 0);
     assert_eq!(count(&conn, "historical_security_prices"), 0);
 }
@@ -42,7 +42,7 @@ fn migrates_schema_v17_without_losing_cached_history() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 26);
+    assert_eq!(schema_version(&conn), 27);
     assert_eq!(count(&conn, "historical_security_prices"), 1);
     assert_eq!(count(&conn, "historical_security_series"), 0);
     let kept: String = conn
@@ -72,7 +72,7 @@ fn migrates_schema_v17_without_losing_cached_history() {
     drop(conn);
 
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 26);
+    assert_eq!(schema_version(&reopened), 27);
     assert_eq!(count(&reopened, "historical_security_prices"), 1);
     assert_eq!(count(&reopened, "historical_security_series"), 1);
     let symbol: String = reopened

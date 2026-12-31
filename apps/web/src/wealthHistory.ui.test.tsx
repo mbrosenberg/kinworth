@@ -66,6 +66,7 @@ describe("incomplete days", () => {
         monthLabel: "Juni",
         onOpenBucket: none,
         onOpenPositions: none,
+        onOpenAnalysis: none,
         onOpenHistory: none,
       }),
     );

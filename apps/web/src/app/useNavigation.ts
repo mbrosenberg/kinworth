@@ -3,7 +3,7 @@ import { useState } from "react";
 import type { DashboardView } from "../components/Header";
 import type { WealthBucketId } from "../pillars";
 
-export type WealthPane = "home" | "positions" | "history" | "manuals" | WealthBucketId;
+export type WealthPane = "home" | "positions" | "history" | "analysis" | "manuals" | WealthBucketId;
 
 /** The page that is open. It names nothing from the ledger, because the browser stores it. */
 export interface OpenPage {

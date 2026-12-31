@@ -34,6 +34,7 @@ mod history;
 mod http;
 mod import_preview;
 mod institutions;
+mod investment_analysis;
 mod isin_alias;
 mod listing_choice;
 mod listings;
@@ -143,7 +144,7 @@ pub use hash::{content_hash, CONTENT_HASH_PREFIX};
 pub use historical_market::{
     ensure_historical_tables, frankfurter_series_url, parse_frankfurter_series,
     parse_yahoo_daily_closes, refresh_historical_market, HistoricalFxPoint, HistoricalPricePoint,
-    HistoricalRefreshReport, FRANKFURTER_SERIES_ROOT,
+    HistoricalRefreshReport, FRANKFURTER_SERIES_ROOT, WORLD_INDEX_ISIN,
 };
 pub use history::{
     household_snapshot_before, household_snapshot_exists, import_history_csv,
@@ -166,6 +167,11 @@ pub use institutions::{
     create_institution, delete_account, delete_institution, get_institution, list_institutions,
     orphaned_account_row_count, preview_account_delete, preview_institution_delete,
     rename_institution, DeleteImpact, Institution,
+};
+pub use investment_analysis::{
+    analyse_depots, analyse_depots_on, list_allocation_targets, list_security_profiles,
+    save_allocation_targets, save_security_profile, AnalysisPoint, AssetClass, DepotAnalysis,
+    PeriodReturn, SecurityProfile,
 };
 pub use isin_alias::{
     alias_map, aliased_from_isins, delete_isin_alias, list_isin_aliases, resolve_isin,

@@ -12,6 +12,7 @@ const FILES: { file: ExportFile; title: MessageKey; hint: MessageKey }[] = [
   { file: "cash-flow", title: "export.cashFlow", hint: "export.cashFlowHint" },
   { file: "other-assets", title: "export.otherAssets", hint: "export.otherAssetsHint" },
   { file: "planning", title: "export.planning", hint: "export.planningHint" },
+  { file: "allocation", title: "export.allocation", hint: "export.allocationHint" },
 ];
 
 /** The CSV files that anyone signed in may take along. */

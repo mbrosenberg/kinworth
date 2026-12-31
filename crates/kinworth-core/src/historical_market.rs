@@ -50,6 +50,11 @@ pub const FRANKFURTER_SERIES_ROOT: &str = "https://api.frankfurter.app";
 /// Source stored on Frankfurter rows.
 pub const FRANKFURTER_SOURCE: &str = "frankfurter";
 
+/// A world fund that keeps its dividends. Its closes stand for the world index.
+pub const WORLD_INDEX_ISIN: &str = "IE00B4L5Y983";
+/// Its listing in Amsterdam, which reaches back to 2009.
+const WORLD_INDEX_SYMBOL: &str = "IWDA.AS";
+
 const FETCHED_AT_KEY: &str = "historical_quotes_fetched_at";
 const INCREMENTAL_OVERLAP_DAYS: u64 = 7;
 
@@ -507,6 +512,10 @@ pub fn refresh_historical_market(
         remember_start(&mut currency_starts, &currency, since);
         currencies.insert(currency);
     }
+    let index_only = !trades.is_empty() && isins.insert(WORLD_INDEX_ISIN.to_string());
+    if index_only {
+        isin_starts.insert(WORLD_INDEX_ISIN.to_string(), start);
+    }
     let mut report = HistoricalRefreshReport::default();
     let mut first_yahoo = true;
     for isin in &isins {
@@ -550,9 +559,13 @@ pub fn refresh_historical_market(
                 if !retired.contains(isin) {
                     replace_outdated_live_quote(conn, isin)?;
                 }
-                report.securities_fetched += 1;
-                report.prices_stored += stored;
+                // The index is not part of the ledger.
+                if !(index_only && isin == WORLD_INDEX_ISIN) {
+                    report.securities_fetched += 1;
+                    report.prices_stored += stored;
+                }
             }
+            Err(_) if index_only && isin == WORLD_INDEX_ISIN => {}
             Err(_) => report.securities_failed += 1,
         }
     }
@@ -768,18 +781,23 @@ fn fetch_security_history(
 ) -> Result<(u64, bool)> {
     let isin = normalize_isin(isin)?;
     let listing = match get_listing(conn, &isin)? {
-        Some(listing) => listing,
-        None => resolve_listing_from_yahoo_search(conn, http, &isin)?,
+        Some(listing) => Some(listing),
+        None if isin == WORLD_INDEX_ISIN => None,
+        None => Some(resolve_listing_from_yahoo_search(conn, http, &isin)?),
     };
     let series = history_series(conn, &isin)?;
     let request = HistoryRequest {
         isin: &isin,
-        primary_symbol: yahoo_symbol(&listing.symbol, &listing.exchange),
+        primary_symbol: listing.as_ref().map_or_else(
+            || WORLD_INDEX_SYMBOL.to_string(),
+            |listing| yahoo_symbol(&listing.symbol, &listing.exchange),
+        ),
         // A ticker set by hand since the last fetch replaces the stored one.
-        set_by_hand: listing_is_override(&listing)
-            && series
-                .as_ref()
-                .is_some_and(|(_, stored_at)| listing.updated_at > *stored_at),
+        set_by_hand: listing.as_ref().zip(series.as_ref()).is_some_and(
+            |(listing, (_, stored_at))| {
+                listing_is_override(listing) && listing.updated_at > *stored_at
+            },
+        ),
         stored_symbol: series.map(|(symbol, _)| symbol),
         checked,
         start: span.series_start,
@@ -1729,6 +1747,56 @@ mod tests {
             params![account_id, trade_date, currency, isin],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_refresh_also_fetches_the_world_index() {
+        let conn = open_in_memory().unwrap();
+        let empty = MapHttp {
+            gets: HashMap::new(),
+            seen: RefCell::new(Vec::new()),
+        };
+        refresh_historical_market(&conn, &empty).unwrap();
+        assert!(empty.seen.borrow().is_empty(), "no trades, no request");
+
+        conn.execute_batch(
+            "INSERT INTO accounts (id, label, broker, kind, category, owner_id, created_at)
+                VALUES (77, 'Depot', '', 'broker', 'free_assets', 1, '2024-06-03T00:00:00Z');
+             INSERT INTO securities (isin, name, as_of)
+                VALUES ('CH00SYNTH001', 'Synthetic Equity', '2024-06-03');
+             INSERT INTO transactions (
+                account_id, content_hash, trade_date, kind, currency, price, shares, amount,
+                isin, value, value_currency, security_name, raw_type, imported_at
+             ) VALUES (77, 'hash-1', '2024-06-03', 'Buy', 'CHF', '10', '2', '20',
+                'CH00SYNTH001', '20', 'CHF', 'Synthetic Equity', 'Buy', '2024-06-03T00:00:00Z');",
+        )
+        .unwrap();
+        let start = NaiveDate::from_ymd_opt(2024, 6, 3).unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let url = yahoo_daily_history_url(
+            WORLD_INDEX_SYMBOL,
+            unix_date(start),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let stamp = unix_date(start);
+        let body = format!(
+            r#"{{"chart":{{"result":[{{"meta":{{"currency":"EUR"}},"timestamp":[{stamp}],"indicators":{{"quote":[{{"close":[90.5]}}]}}}}]}}}}"#
+        );
+        let http = MapHttp {
+            gets: HashMap::from([(url, HttpResponse { status: 200, body })]),
+            seen: RefCell::new(Vec::new()),
+        };
+        let report = refresh_historical_market(&conn, &http).unwrap();
+        assert_eq!((report.securities_fetched, report.prices_stored), (0, 0));
+        assert_eq!(
+            report.securities_failed, 1,
+            "the own security had no answer"
+        );
+        let prices = list_historical_prices(&conn).unwrap();
+        assert_eq!(prices.len(), 1);
+        assert_eq!(prices[0].isin, WORLD_INDEX_ISIN);
+        let fx = frankfurter_series_url(start, today, "EUR");
+        assert!(http.seen.borrow().contains(&fx), "its currency is fetched");
     }
 
     #[test]
