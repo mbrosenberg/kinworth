@@ -49,6 +49,7 @@ export function WealthHome({
   monthLabel,
   onOpenBucket,
   onOpenPositions,
+  onOpenAnalysis,
   onOpenHistory,
   onImport,
   onManual,
@@ -62,6 +63,7 @@ export function WealthHome({
   monthLabel: string;
   onOpenBucket: (id: WealthBucketId) => void;
   onOpenPositions: () => void;
+  onOpenAnalysis: () => void;
   onOpenHistory: () => void;
   onImport?: () => void;
   onManual?: () => void;
@@ -231,44 +233,45 @@ export function WealthHome({
           </dl>
         ) : null}
       </section>
-      <div className="grid gap-3 md:grid-cols-2">
-        <button
-          type="button"
-          onClick={onOpenPositions}
-          className="flex min-h-20 items-center justify-between rounded-[22px] border border-line bg-card px-4 py-4 text-left"
-        >
-          <span>
-            <span className="block font-serif text-xl tracking-tight">{t("wealthHome.positionsTitle")}</span>
-            <span className="mt-1 block text-sm text-muted">
-              {missing > 0
-                ? t(missing === 1 ? "wealthHome.positionsMissing" : "wealthHome.positionsMissingMany", {
-                    count: String(holdings.length),
-                    missing: String(missing),
-                  })
-                : t("wealthHome.positionsCount", { count: String(holdings.length) })}
-            </span>
-          </span>
-          <span className="text-muted" aria-hidden="true">
-            ›
-          </span>
-        </button>
-        <button
-          type="button"
-          onClick={onOpenHistory}
-          className="flex min-h-20 items-center justify-between rounded-[22px] border border-line bg-card px-4 py-4 text-left"
-        >
-          <span>
-            <span className="block font-serif text-xl tracking-tight">{t("wealthHome.historyTitle")}</span>
-            <span className="mt-1 block text-sm text-muted">
-              {monthlyOpen ? t("wealthHome.historyOpen", { month: monthLabel }) : t("wealthHome.historyIdle")}
-            </span>
-          </span>
-          <span className="text-muted" aria-hidden="true">
-            ›
-          </span>
-        </button>
+      <div className="grid gap-3 md:grid-cols-3">
+        <PageLink
+          title={t("wealthHome.positionsTitle")}
+          hint={
+            missing > 0
+              ? t(missing === 1 ? "wealthHome.positionsMissing" : "wealthHome.positionsMissingMany", {
+                  count: String(holdings.length),
+                  missing: String(missing),
+                })
+              : t("wealthHome.positionsCount", { count: String(holdings.length) })
+          }
+          onOpen={onOpenPositions}
+        />
+        <PageLink title={t("analysis.cardTitle")} hint={t("analysis.cardHint")} onOpen={onOpenAnalysis} />
+        <PageLink
+          title={t("wealthHome.historyTitle")}
+          hint={monthlyOpen ? t("wealthHome.historyOpen", { month: monthLabel }) : t("wealthHome.historyIdle")}
+          onOpen={onOpenHistory}
+        />
       </div>
     </div>
+  );
+}
+
+function PageLink({ title, hint, onOpen }: { title: string; hint: string; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="flex min-h-20 items-center justify-between rounded-[22px] border border-line bg-card px-4 py-4 text-left"
+    >
+      <span>
+        <span className="block font-serif text-xl tracking-tight">{title}</span>
+        <span className="mt-1 block text-sm text-muted">{hint}</span>
+      </span>
+      <span className="text-muted" aria-hidden="true">
+        ›
+      </span>
+    </button>
   );
 }
 

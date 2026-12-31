@@ -4,12 +4,12 @@ use std::collections::HashMap;
 
 use kinworth_core::{
     canonical_decimal, get_pension_plan, list_account_cash_history, list_all_pillar2_entries,
-    list_cashflow_categories, list_family_members, list_ledger_accounts, list_manual_items,
-    list_member_incomes, list_net_worth_history_for_scope, list_recurring_expenses,
-    list_recurring_savings, list_recurring_taxes, list_saving_goals, list_transactions,
-    protect_csv_text, snapshot_today, Connection, LedgerAccount, RecurringSaving, TransactionKind,
-    BROKER_ACCOUNT_KIND, FREQUENCY_MONTHLY, FREQUENCY_QUARTERLY, KIND_EXPENSE, KIND_SAVING,
-    KIND_TAX,
+    list_allocation_targets, list_cashflow_categories, list_family_members, list_ledger_accounts,
+    list_manual_items, list_member_incomes, list_net_worth_history_for_scope,
+    list_recurring_expenses, list_recurring_savings, list_recurring_taxes, list_saving_goals,
+    list_security_profiles, list_transactions, protect_csv_text, snapshot_today, Connection,
+    LedgerAccount, RecurringSaving, TransactionKind, BROKER_ACCOUNT_KIND, FREQUENCY_MONTHLY,
+    FREQUENCY_QUARTERLY, KIND_EXPENSE, KIND_SAVING, KIND_TAX,
 };
 use rust_decimal::Decimal;
 
@@ -34,7 +34,8 @@ impl CsvExport {
 }
 
 /// Everything besides the transactions, which come per depot: `holdings`, `cash`,
-/// `net-worth`, `cash-flow`, `other-assets`, or `planning`.
+/// `net-worth`, `cash-flow`, `other-assets`, `planning`, or
+/// `allocation`.
 pub fn export_file(conn: &Connection, name: &str) -> Result<CsvExport, CommandError> {
     let bytes = match name {
         "holdings" => holdings(conn),
@@ -43,6 +44,7 @@ pub fn export_file(conn: &Connection, name: &str) -> Result<CsvExport, CommandEr
         "cash-flow" => cash_flow(conn),
         "other-assets" => other_assets(conn),
         "planning" => planning(conn),
+        "allocation" => allocation(conn),
         _ => Err(CommandError::new(
             "unknown_export",
             format!("there is no export '{name}'"),
@@ -397,6 +399,43 @@ fn other_assets(conn: &Connection) -> Result<Vec<u8>, CommandError> {
             "notes",
         ],
         items.chain(years),
+    )
+}
+
+/// The target of each asset class, then the class and the yearly costs of each security.
+fn allocation(conn: &Connection) -> Result<Vec<u8>, CommandError> {
+    let targets = list_allocation_targets(conn)?
+        .into_iter()
+        .map(|(class, pct)| {
+            [
+                "target".to_string(),
+                String::new(),
+                String::new(),
+                class.as_str().to_string(),
+                String::new(),
+                number(pct),
+            ]
+        });
+    let securities = list_security_profiles(conn)?.into_iter().map(|profile| {
+        [
+            "security".to_string(),
+            text(&profile.isin),
+            text(&profile.name),
+            profile.asset_class.as_str().to_string(),
+            optional(profile.ter_pct),
+            String::new(),
+        ]
+    });
+    csv_bytes(
+        [
+            "type",
+            "isin",
+            "name",
+            "asset_class",
+            "yearly_costs_pct",
+            "target_pct",
+        ],
+        targets.chain(securities),
     )
 }
 

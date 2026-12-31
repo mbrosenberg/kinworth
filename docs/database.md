@@ -29,6 +29,7 @@ Before a migration, the server writes a copy of the old ledger to `kinworth.db.b
 | 24 | Accepts the role `viewer`. The `users` table is rebuilt for that, and every user is copied unchanged with its password, its SSO link, and its dates. |
 | 25 | Adds `created_at` to `pillar2_annual_entries`. It keeps the day a value was first entered, so a later correction does not remove the value from the earlier part of the wealth chart. Existing rows take the day of their last change, the only one the ledger knows. |
 | 26 | Adds `saving_goals`, `pension_plans`, and `pillar3a_payments` for the planning page. They hold plans and never change a total. Deleting an account keeps its goal, and the goals of a deleted person move to the joint owner. |
+| 27 | Adds `security_profiles` with the asset class and the yearly costs of a security, and `allocation_targets` with the target of the household. They hold no amounts and never change a total. |
 
 ## Upgrades that are not tied to a version
 

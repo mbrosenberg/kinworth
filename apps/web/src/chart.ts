@@ -89,9 +89,15 @@ export function scrubIndex(
 type Axis = (value: number) => number;
 
 /** SVG path through all values. */
-export function linePath(values: number[], xAt: Axis, yAt: Axis): string {
+export function linePath(values: Array<number | null>, xAt: Axis, yAt: Axis): string {
   return values
-    .map((value, index) => `${index === 0 ? "M" : "L"}${xAt(index).toFixed(1)} ${yAt(value).toFixed(1)}`)
+    .flatMap((value, index) => {
+      if (value === null) {
+        return [];
+      }
+      const start = index === 0 || values[index - 1] === null;
+      return [`${start ? "M" : "L"}${xAt(index).toFixed(1)} ${yAt(value).toFixed(1)}`];
+    })
     .join(" ");
 }
 

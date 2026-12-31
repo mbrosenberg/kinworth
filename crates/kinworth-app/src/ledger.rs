@@ -102,6 +102,8 @@ impl CommandError {
             Error::UnknownGoal(_) => "unknown_goal",
             Error::InvalidGoal => "invalid_goal",
             Error::GoalAccountTaken(_) => "goal_account_taken",
+            Error::InvalidSecurityProfile => "invalid_security_profile",
+            Error::InvalidAllocationTargets => "invalid_allocation_targets",
             Error::InvalidPensionPlan => "invalid_pension_plan",
             Error::JointIncome => "joint_income",
             Error::InvalidSalaryMonths(_) => "invalid_salary_months",

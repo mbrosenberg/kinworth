@@ -17,7 +17,8 @@ const NONE: never[] = [];
 
 export interface ChartLine {
   key: string;
-  values: number[];
+  /** `null` leaves a gap. */
+  values: Array<number | null>;
   color: string;
   dashed?: boolean;
 }
@@ -65,6 +66,7 @@ export function Chart({
   ticks,
   reading,
   legend = NONE,
+  unit = "",
   compact = false,
 }: {
   label: string;
@@ -81,6 +83,8 @@ export function Chart({
   ticks: ChartTick[];
   reading: (index: number) => ChartReading;
   legend?: ChartLegendItem[];
+  /** Behind each number of the axis. */
+  unit?: string;
   compact?: boolean;
 }) {
   const { locale } = useI18n();
@@ -118,18 +122,18 @@ export function Chart({
 
   const { scale, left, xAt, yAt, grid } = useMemo(() => {
     const scale = chartScale(
-      [...values, ...lines.flatMap((line) => line.values), ...bands.flatMap((band) => [...band.lower, ...band.upper])],
+      [...values, ...lines.flatMap((line) => line.values.filter((value) => value !== null)), ...bands.flatMap((band) => [...band.lower, ...band.upper])],
       bands.length > 0,
     );
     const grid = [scale.max, scale.min + scale.span / 2, scale.min].map((value) => ({
       value,
-      text: formatAmount(locale, String(Math.round(value)), 0),
+      text: formatAmount(locale, String(Math.round(value)), 0) + unit,
     }));
     const left = Math.max(...grid.map((line) => line.text.length)) * DIGIT + 12;
     const xAt = (index: number) => left + (positions[index] ?? 0) * (width - left - RIGHT);
     const yAt = (value: number) => TOP + ((scale.max - value) / scale.span) * (height - TOP - BOTTOM);
     return { scale, left, xAt, yAt, grid };
-  }, [values, lines, bands, positions, width, height, locale]);
+  }, [values, lines, bands, positions, unit, width, height, locale]);
   const active = hover !== null && hover < values.length ? hover : null;
   const current = reading(active ?? values.length - 1);
 

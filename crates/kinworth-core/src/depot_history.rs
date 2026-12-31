@@ -37,6 +37,7 @@ pub enum DepotRange {
     SixMonths,
     YearToDate,
     OneYear,
+    ThreeYears,
     Max,
 }
 
@@ -48,6 +49,7 @@ impl DepotRange {
             "6M" => Some(Self::SixMonths),
             "YTD" => Some(Self::YearToDate),
             "1Y" | "1J" => Some(Self::OneYear),
+            "3Y" | "3J" => Some(Self::ThreeYears),
             "MAX" | "ALL" => Some(Self::Max),
             _ => None,
         }
@@ -60,17 +62,18 @@ impl DepotRange {
             Self::SixMonths => "6M",
             Self::YearToDate => "YTD",
             Self::OneYear => "1Y",
+            Self::ThreeYears => "3Y",
             Self::Max => "MAX",
         }
     }
 
-    fn max_points(self) -> usize {
+    pub(crate) fn max_points(self) -> usize {
         match self {
             Self::OneMonth => 40,
             Self::ThreeMonths => 100,
             Self::SixMonths => 140,
             Self::YearToDate | Self::OneYear => 200,
-            Self::Max => 260,
+            Self::ThreeYears | Self::Max => 260,
         }
     }
 }
@@ -456,11 +459,7 @@ pub(crate) fn daily_depot_values(
     today: NaiveDate,
     fx: &FxToChf,
 ) -> Result<Vec<DepotDay>> {
-    let selected = broker_accounts(conn)?
-        .iter()
-        .filter(|account| owner_matches(account.owner_id, owner_id))
-        .map(|account| account.id)
-        .collect();
+    let selected = owned_depots(conn, owner_id)?;
     let book = load_replay_book(conn, &selected, today, fx)?;
     let mut days = Vec::new();
     replay(&book, today, |day| {
@@ -471,6 +470,57 @@ pub(crate) fn daily_depot_values(
         });
     })?;
     Ok(days)
+}
+
+/// Money that moved on one replayed day, and what the depots were worth after it.
+pub(crate) struct DepotFlow {
+    pub(crate) date: NaiveDate,
+    pub(crate) value: Decimal,
+    /// Yesterday's holdings at today's prices, before today's trades.
+    pub(crate) held: Decimal,
+    pub(crate) bought: Decimal,
+    pub(crate) sold: Decimal,
+    pub(crate) dividends: Decimal,
+}
+
+/// Every day from the first broker transaction to `today`, all in CHF.
+pub(crate) fn daily_depot_flows(
+    conn: &Connection,
+    owner_id: Option<i64>,
+    today: NaiveDate,
+    fx: &FxToChf,
+) -> Result<Vec<DepotFlow>> {
+    let selected = owned_depots(conn, owner_id)?;
+    let book = load_replay_book(conn, &selected, today, fx)?;
+    let mut days = Vec::new();
+    let (mut bought, mut sold, mut dividends) = Default::default();
+    replay(&book, today, |day| {
+        let totals = day.cashflows;
+        let worth = |lots| {
+            value_lots(lots, &book, day.date, today)
+                .point
+                .market_value_chf
+        };
+        let value = worth(day.lots);
+        days.push(DepotFlow {
+            date: day.date,
+            value,
+            held: day.held.as_ref().map_or(value, worth),
+            bought: totals.bought_chf - bought,
+            sold: totals.sold_chf - sold,
+            dividends: totals.dividends_chf - dividends,
+        });
+        (bought, sold, dividends) = (totals.bought_chf, totals.sold_chf, totals.dividends_chf);
+    })?;
+    Ok(days)
+}
+
+fn owned_depots(conn: &Connection, owner_id: Option<i64>) -> Result<BTreeSet<i64>> {
+    Ok(broker_accounts(conn)?
+        .iter()
+        .filter(|account| owner_matches(account.owner_id, owner_id))
+        .map(|account| account.id)
+        .collect())
 }
 
 fn validate_category(category: Option<&str>) -> Result<()> {
@@ -591,6 +641,8 @@ struct DayQuote {
 struct ReplayDay<'a> {
     date: NaiveDate,
     traded: bool,
+    /// The lots before the trades of this day, or `None` without a trade.
+    held: Option<BTreeMap<(i64, String), Lot>>,
     lots: &'a BTreeMap<(i64, String), Lot>,
     cashflows: &'a CashflowTotals,
 }
@@ -604,7 +656,11 @@ fn replay(book: &ReplayBook, today: NaiveDate, mut visit: impl FnMut(ReplayDay<'
     let mut cashflows = CashflowTotals::default();
     let mut cursor = 0usize;
     for date in first.iter_days().take_while(|day| *day <= today) {
-        let start = cursor;
+        let trades_today = book
+            .trades
+            .get(cursor)
+            .is_some_and(|trade| trade.trade_date == date);
+        let held = trades_today.then(|| lots.clone());
         while let Some(trade) = book
             .trades
             .get(cursor)
@@ -615,7 +671,8 @@ fn replay(book: &ReplayBook, today: NaiveDate, mut visit: impl FnMut(ReplayDay<'
         }
         visit(ReplayDay {
             date,
-            traded: cursor > start,
+            traded: trades_today,
+            held,
             lots: &lots,
             cashflows: &cashflows,
         });
@@ -844,6 +901,8 @@ fn usable_price_book(
 struct CashflowTotals {
     realized_gain_chf: Decimal,
     dividends_chf: Decimal,
+    bought_chf: Decimal,
+    sold_chf: Decimal,
     /// Buys minus sells per account.
     net_invested_chf: BTreeMap<i64, Decimal>,
 }
@@ -891,6 +950,7 @@ fn apply_trade(
                 .net_invested_chf
                 .entry(trade.account_id)
                 .or_default() += cost;
+            cashflows.bought_chf += cost;
             cashflows.realized_gain_chf += lot.cost.buy(shares, cost)?;
         }
         (TransactionKind::Sell, Some(proceeds)) => {
@@ -898,6 +958,7 @@ fn apply_trade(
                 .net_invested_chf
                 .entry(trade.account_id)
                 .or_default() -= proceeds;
+            cashflows.sold_chf += proceeds;
             cashflows.realized_gain_chf += lot.cost.sell(shares, proceeds)?;
         }
         (kind, None) => lot.cost.unpriced(kind, shares),
@@ -959,7 +1020,7 @@ fn return_pct(pnl: Decimal, invested: Decimal) -> Decimal {
     (ratio * Decimal::from(100)).round_dp(4)
 }
 
-fn window_start(today: NaiveDate, range: DepotRange, first: NaiveDate) -> NaiveDate {
+pub(crate) fn window_start(today: NaiveDate, range: DepotRange, first: NaiveDate) -> NaiveDate {
     let start = match range {
         DepotRange::Max => first,
         DepotRange::YearToDate => NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap_or(first),
@@ -967,6 +1028,7 @@ fn window_start(today: NaiveDate, range: DepotRange, first: NaiveDate) -> NaiveD
         DepotRange::ThreeMonths => sub_months(today, 3),
         DepotRange::SixMonths => sub_months(today, 6),
         DepotRange::OneYear => sub_months(today, 12),
+        DepotRange::ThreeYears => sub_months(today, 36),
     };
     if start < first {
         first
@@ -979,7 +1041,7 @@ fn sub_months(date: NaiveDate, months: u32) -> NaiveDate {
     date.checked_sub_months(Months::new(months)).unwrap_or(date)
 }
 
-fn downsample(points: Vec<DepotHistoryPoint>, max_points: usize) -> Vec<DepotHistoryPoint> {
+pub(crate) fn downsample<T: Clone>(points: Vec<T>, max_points: usize) -> Vec<T> {
     if points.len() <= max_points || max_points < 2 {
         return points;
     }

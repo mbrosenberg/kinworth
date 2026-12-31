@@ -9,6 +9,8 @@ import { LedgerDrawer } from "./app/LedgerDrawer";
 import { ledgerEdits } from "./app/ledgerEdits";
 import { NoticeBanner } from "./app/NoticeBanner";
 import { OpenPosition } from "./app/OpenPosition";
+import { AnalysisPage } from "./app/AnalysisPage";
+import { useAnalysis } from "./app/useAnalysis";
 import { PlanningPage } from "./app/PlanningPage";
 import { SignInScreen } from "./app/SignInScreen";
 import { useAccountDepot, useDepotHistory } from "./app/useDepotHistory";
@@ -94,6 +96,7 @@ function SignedInApp({ session }: { session: Session }) {
   const jobs = useLedgerJobs(ledger);
   const csvImport = useCsvImport(ledger, importAccount);
   const cashflowEdits = useCashflowEdits(ledger, cashflow);
+  const analysis = useAnalysis(ledger, dashboard, person, view === "wealth" && wealthPane === "analysis");
   const planning = usePlanning(ledger, dashboard, view === "planning");
   const positionEdits = usePositionEdits(ledger, details, edits);
 
@@ -194,6 +197,16 @@ function SignedInApp({ session }: { session: Session }) {
         />
       );
     }
+    if (wealthPane === "analysis") {
+      return (
+        <AnalysisPage
+          dashboard={visibleDashboard}
+          analysis={analysis}
+          canEdit={canEdit}
+          onBack={() => setWealthPane("home")}
+        />
+      );
+    }
     if (!totals) {
       return null;
     }
@@ -219,6 +232,7 @@ function SignedInApp({ session }: { session: Session }) {
         monthLabel={currentMonthName(t)}
         onOpenBucket={setWealthPane}
         onOpenPositions={() => nav.openPositions(null)}
+        onOpenAnalysis={() => setWealthPane("analysis")}
         onOpenHistory={() => setWealthPane("history")}
         {...(canEdit && {
           onImport: () => csvImport.show(),

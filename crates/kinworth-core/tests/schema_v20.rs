@@ -14,7 +14,7 @@ use kinworth_core::{
 fn fresh_database_is_schema_20_with_users_and_settings_tables() {
     let path = temp_dir("schema-v20-fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 26);
+    assert_eq!(schema_version(&conn), 27);
     assert_eq!(count(&conn, "users"), 0);
     assert_eq!(count(&conn, "app_settings"), 0);
     let admin = bootstrap_users(&conn, Some("household-secret")).unwrap();
@@ -40,7 +40,7 @@ fn migrates_schema_v19_without_losing_cashflow_rows() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 26);
+    assert_eq!(schema_version(&conn), 27);
     assert_eq!(count(&conn, "users"), 0);
     assert_eq!(count(&conn, "app_settings"), 0);
     assert!(list_recurring_expenses(&conn).unwrap().is_empty());

@@ -81,6 +81,8 @@ CREATE TABLE security_prices (
 );
 ";
 
+/// Schema version 27: `security_profiles` holds the asset class and the yearly costs of
+/// a security, `allocation_targets` the target of the household.
 /// Schema version 26: `saving_goals`, `pension_plans`, and `pillar3a_payments` hold
 /// plans. Existing rows are never changed.
 /// Schema version 25: `pillar2_annual_entries.created_at` keeps the day a value was
@@ -146,7 +148,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 ";
 
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 27;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Result of writing one parsed file into the ledger.
@@ -803,6 +805,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     ensure_v24(conn)?;
     ensure_v25(conn)?;
     ensure_v26(conn)?;
+    ensure_v27(conn)?;
     set_schema_version(conn)
 }
 
@@ -920,6 +923,11 @@ fn ensure_v25(conn: &Connection) -> Result<()> {
 /// Add saving goals and pension details.
 fn ensure_v26(conn: &Connection) -> Result<()> {
     crate::planning::ensure_planning_tables(conn)
+}
+
+/// Add asset classes, fund costs, and the target allocation.
+fn ensure_v27(conn: &Connection) -> Result<()> {
+    crate::investment_analysis::ensure_analysis_tables(conn)
 }
 
 fn migrate_market_prices_v5(conn: &Connection) -> Result<()> {

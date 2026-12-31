@@ -11,6 +11,7 @@ Open the profile menu and choose **Export data**. Everyone who can sign in may d
 | Cash flow | Income, expenses, taxes, and savings. `payments_per_year` is `12`, `4`, or `1`, and `13` with a 13th salary. |
 | Other assets | Real estate, mortgages, other assets and debts, and the yearly values of pillar 2 |
 | Goals and pension | Saving goals, the pension details of each person, and the payments into pillar 3a |
+| Asset classes and target | The class and the yearly costs of each security, and the target of each asset class |
 
 The files are **not encrypted**. Keep them in a safe place, or delete them when you are done. The [audit log](audit-log.md) shows who downloaded one.
 

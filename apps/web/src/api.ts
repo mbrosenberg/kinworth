@@ -33,6 +33,10 @@ import type {
   HistoryImportReport,
   InstitutionView,
   DeleteImpact,
+  AllocationTarget,
+  AnalysisRange,
+  InvestmentAnalysis,
+  SecurityProfileInput,
   PensionPlan,
   PensionPlanInput,
   Pillar2AnnualEntry,
@@ -119,6 +123,9 @@ export interface LedgerClient {
   deleteTax(id: number): Promise<void>;
   importCsv(accountKey: BrokerAccountKey, file?: File | null): Promise<ImportReport | null>;
   previewCsv(accountKey: BrokerAccountKey, file?: File | null): Promise<ImportPreview | null>;
+  loadAnalysis(range: AnalysisRange, ownerId: number | null): Promise<InvestmentAnalysis>;
+  saveSecurityProfile(isin: string, input: SecurityProfileInput): Promise<void>;
+  saveAllocationTargets(targets: AllocationTarget[]): Promise<AllocationTarget[]>;
   loadPlanning(): Promise<PlanningView>;
   createSavingGoal(input: SavingGoalInput): Promise<SavingGoal>;
   updateSavingGoal(id: number, input: SavingGoalInput): Promise<SavingGoal>;
@@ -482,7 +489,7 @@ export async function disableAdminOpenBao(
   });
 }
 
-export type ExportFile = "holdings" | "cash" | "net-worth" | "cash-flow" | "other-assets" | "planning";
+export type ExportFile = "holdings" | "cash" | "net-worth" | "cash-flow" | "other-assets" | "planning" | "allocation";
 
 /** One CSV file with the records of the ledger. */
 export function downloadExport(file: ExportFile): Promise<void> {
@@ -957,6 +964,22 @@ const httpClient: LedgerClient = {
         filename: file.name,
       }),
     });
+  },
+  loadAnalysis(range, ownerId) {
+    const query = new URLSearchParams({ range });
+    if (ownerId !== null) {
+      query.set("ownerId", String(ownerId));
+    }
+    return request<InvestmentAnalysis>(`/api/analysis?${query.toString()}`);
+  },
+  saveSecurityProfile(isin, input) {
+    return request<void>(`/api/analysis/securities/${encodeURIComponent(isin)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  },
+  saveAllocationTargets(targets) {
+    return request<AllocationTarget[]>("/api/analysis/targets", { method: "PUT", body: JSON.stringify({ targets }) });
   },
   loadPlanning() {
     return request<PlanningView>("/api/planning");

@@ -53,7 +53,7 @@ fn adds_empty_planning_tables_to_a_ledger_of_schema_v25() {
     }
     for _ in 0..2 {
         let conn = open_path(&path).unwrap();
-        assert_eq!(schema_version(&conn), 26);
+        assert_eq!(schema_version(&conn), 27);
         assert!(list_saving_goals(&conn).unwrap().is_empty());
     }
     let conn = open_path(&path).unwrap();

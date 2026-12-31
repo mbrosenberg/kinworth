@@ -2307,7 +2307,7 @@ async fn setup_encrypts_an_existing_plaintext_ledger() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 26);
+    assert_eq!(version, 27);
 }
 
 #[tokio::test]
@@ -2649,4 +2649,53 @@ async fn saving_goals_and_pension_details_over_http() {
     let (status, answer, _) = send("DELETE", path, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(answer["code"], "unknown_goal");
+}
+
+#[tokio::test]
+async fn investment_analysis_over_http() {
+    let (_dir, state) = insecure_state();
+    let send = |method: &'static str, path: &'static str, body: Option<Value>| {
+        let state = state.clone();
+        async move { json_request(state, method, path, body, None).await }
+    };
+    let (status, analysis, _) = send("GET", "/api/analysis?range=3Y&ownerId=all", None).await;
+    assert_eq!(status, StatusCode::OK, "{analysis}");
+    assert_eq!(analysis["range"], "3Y");
+    assert_eq!(analysis["from"], Value::Null);
+    assert_eq!(analysis["depotReturn"], Value::Null);
+    assert_eq!(analysis["dividendsChf"], "0");
+    let (status, _, _) = send("GET", "/api/analysis?range=2W", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let target = |class: &str, pct: &str| json!({ "assetClass": class, "pct": pct });
+    let targets = json!([target("stocks_world", "80"), target("bonds", "20")]);
+    let (status, stored, _) = send(
+        "PUT",
+        "/api/analysis/targets",
+        Some(json!({ "targets": targets })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored, targets);
+    for wrong in [target("stocks_world", "90"), target("art", "100")] {
+        let (status, answer, _) = send(
+            "PUT",
+            "/api/analysis/targets",
+            Some(json!({ "targets": [wrong] })),
+        )
+        .await;
+        assert!(status.is_client_error());
+        assert_eq!(answer["code"], "invalid_allocation_targets");
+    }
+    let (_, analysis, _) = send("GET", "/api/analysis", None).await;
+    assert_eq!(analysis["targets"], targets);
+
+    let (status, answer, _) = send(
+        "PUT",
+        "/api/analysis/securities/IE00SYNTH001",
+        Some(json!({ "assetClass": "bonds", "terPct": "0.2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(answer["code"], "unknown_security");
 }

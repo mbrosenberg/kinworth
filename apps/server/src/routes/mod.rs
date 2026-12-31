@@ -4,6 +4,7 @@
 //! headers and the helpers around the open ledger. The handlers live in the
 //! modules below.
 
+mod analysis;
 mod cashflow;
 mod export;
 mod history;
@@ -46,6 +47,7 @@ use crate::oidc::OidcPendingStore;
 use crate::sso::{delete_admin_sso, put_admin_sso, test_admin_sso};
 use crate::vault::{lock_ledger, Vault, VaultState};
 
+use analysis::{load_analysis, save_allocation_targets, save_security_profile};
 use cashflow::{
     create_cashflow_category, create_recurring_expense, create_recurring_saving,
     create_recurring_tax, delete_cashflow_category, delete_recurring_expense,
@@ -253,6 +255,9 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/export/transactions", get(export_transactions))
         .route("/export/{file}", get(export_file))
+        .route("/analysis", get(load_analysis))
+        .route("/analysis/targets", put(save_allocation_targets))
+        .route("/analysis/securities/{isin}", put(save_security_profile))
         .route("/planning", get(load_planning))
         .route("/planning/goals", post(create_saving_goal))
         .route(
