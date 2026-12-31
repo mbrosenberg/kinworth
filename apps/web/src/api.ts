@@ -33,7 +33,10 @@ import type {
   HistoryImportReport,
   InstitutionView,
   DeleteImpact,
+  PensionPlan,
+  PensionPlanInput,
   Pillar2AnnualEntry,
+  PlanningView,
   HistoryStatus,
   NetWorthSnapshot,
   WealthHistory,
@@ -46,6 +49,8 @@ import type {
   RecurringTaxInput,
   RecurringTaxView,
   RefreshReport,
+  SavingGoal,
+  SavingGoalInput,
 } from "./types";
 
 export type RuntimeMode = "web" | "preview" | "unavailable";
@@ -114,6 +119,11 @@ export interface LedgerClient {
   deleteTax(id: number): Promise<void>;
   importCsv(accountKey: BrokerAccountKey, file?: File | null): Promise<ImportReport | null>;
   previewCsv(accountKey: BrokerAccountKey, file?: File | null): Promise<ImportPreview | null>;
+  loadPlanning(): Promise<PlanningView>;
+  createSavingGoal(input: SavingGoalInput): Promise<SavingGoal>;
+  updateSavingGoal(id: number, input: SavingGoalInput): Promise<SavingGoal>;
+  deleteSavingGoal(id: number): Promise<void>;
+  savePensionPlan(memberId: number, input: PensionPlanInput): Promise<PensionPlan>;
   loadProjectionHorizon(): Promise<{ horizonYears: number; persisted: boolean }>;
   saveProjectionHorizon(horizonYears: number): Promise<{ horizonYears: number; persisted: boolean }>;
 }
@@ -472,7 +482,7 @@ export async function disableAdminOpenBao(
   });
 }
 
-export type ExportFile = "holdings" | "cash" | "net-worth" | "cash-flow" | "other-assets";
+export type ExportFile = "holdings" | "cash" | "net-worth" | "cash-flow" | "other-assets" | "planning";
 
 /** One CSV file with the records of the ledger. */
 export function downloadExport(file: ExportFile): Promise<void> {
@@ -947,6 +957,21 @@ const httpClient: LedgerClient = {
         filename: file.name,
       }),
     });
+  },
+  loadPlanning() {
+    return request<PlanningView>("/api/planning");
+  },
+  createSavingGoal(input) {
+    return request<SavingGoal>("/api/planning/goals", { method: "POST", body: JSON.stringify(input) });
+  },
+  updateSavingGoal(id, input) {
+    return request<SavingGoal>(`/api/planning/goals/${id}`, { method: "PUT", body: JSON.stringify(input) });
+  },
+  deleteSavingGoal(id) {
+    return request<void>(`/api/planning/goals/${id}`, { method: "DELETE" });
+  },
+  savePensionPlan(memberId, input) {
+    return request<PensionPlan>(`/api/planning/people/${memberId}`, { method: "PUT", body: JSON.stringify(input) });
   },
   loadProjectionHorizon() {
     return request<{ horizonYears: number; persisted: boolean }>("/api/projection/horizon");

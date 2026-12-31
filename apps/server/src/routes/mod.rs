@@ -9,6 +9,7 @@ mod export;
 mod history;
 mod ledger;
 mod oidc_login;
+mod planning;
 mod prices;
 mod session;
 
@@ -69,6 +70,9 @@ use ledger::{
     upsert_cash_entry, upsert_pillar2_entry,
 };
 use oidc_login::{oidc_callback, oidc_start, oidc_start_post};
+use planning::{
+    create_saving_goal, delete_saving_goal, load_planning, save_pension_plan, update_saving_goal,
+};
 use prices::{
     clear_manual_price, delete_isin_alias, list_isin_aliases, refresh_prices,
     set_instrument_ticker, set_manual_price, upsert_isin_alias,
@@ -249,6 +253,13 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/export/transactions", get(export_transactions))
         .route("/export/{file}", get(export_file))
+        .route("/planning", get(load_planning))
+        .route("/planning/goals", post(create_saving_goal))
+        .route(
+            "/planning/goals/{id}",
+            put(update_saving_goal).delete(delete_saving_goal),
+        )
+        .route("/planning/people/{member_id}", put(save_pension_plan))
         .route("/cashflow", get(load_cashflow))
         .route("/cashflow/incomes/{member_id}", put(upsert_member_income))
         .route("/cashflow/expenses", post(create_recurring_expense))

@@ -8,6 +8,7 @@
 mod cashflow;
 mod depot;
 mod ledger;
+mod planning;
 mod snapshot;
 mod wealth;
 
@@ -54,6 +55,11 @@ pub use ledger::{
 pub use ledger::{
     clear_manual_price_view, delete_cash_entry_view, refresh_prices_view_with,
     upsert_cash_entry_view, ImportSkippedRow, ManualPriceTarget,
+};
+pub use planning::{
+    create_saving_goal_view, delete_saving_goal_view, load_planning_view, save_pension_plan_view,
+    update_saving_goal_view, PensionPlanInputView, PensionPlanView, Pillar3aPaymentView,
+    PlanningView, SavingGoalInputView, SavingGoalView,
 };
 pub use snapshot::{build_dashboard, Dashboard, Pillar2EntrySnapshot, SnapshotError};
 

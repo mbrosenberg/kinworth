@@ -81,6 +81,8 @@ CREATE TABLE security_prices (
 );
 ";
 
+/// Schema version 26: `saving_goals`, `pension_plans`, and `pillar3a_payments` hold
+/// plans. Existing rows are never changed.
 /// Schema version 25: `pillar2_annual_entries.created_at` keeps the day a value was
 /// first entered.
 /// Schema version 24: `users.role` also accepts `viewer`. Every user is kept.
@@ -144,7 +146,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 ";
 
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Result of writing one parsed file into the ledger.
@@ -800,6 +802,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     ensure_v24(conn)?;
     ensure_v25(conn)?;
+    ensure_v26(conn)?;
     set_schema_version(conn)
 }
 
@@ -912,6 +915,11 @@ fn ensure_v24(conn: &Connection) -> Result<()> {
 /// Keep the day each Pillar 2 value was first entered.
 fn ensure_v25(conn: &Connection) -> Result<()> {
     crate::pillar2::ensure_pillar2_created_at(conn)
+}
+
+/// Add saving goals and pension details.
+fn ensure_v26(conn: &Connection) -> Result<()> {
+    crate::planning::ensure_planning_tables(conn)
 }
 
 fn migrate_market_prices_v5(conn: &Connection) -> Result<()> {

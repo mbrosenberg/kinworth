@@ -63,6 +63,8 @@ export async function demoAnswer(demo: LedgerClient, { path, query }: TestReques
       return demo.loadDashboard(null);
     case "/api/cashflow":
       return demo.loadCashflow();
+    case "/api/planning":
+      return demo.loadPlanning();
     case "/api/history":
       return demo.listHistory(ownerId);
     case "/api/history/wealth":

@@ -48,7 +48,7 @@ describe("data export", () => {
         );
       });
       const buttons = [...host.querySelectorAll("button")];
-      assert.equal(buttons.length, depots.length + 5);
+      assert.equal(buttons.length, depots.length + 6);
       for (const button of buttons) {
         await act(async () => button.click());
       }
@@ -59,6 +59,7 @@ describe("data export", () => {
         "/api/export/net-worth",
         "/api/export/cash-flow",
         "/api/export/other-assets",
+        "/api/export/planning",
       ]);
       assert.equal(saved.length, buttons.length);
       assert.equal(saved[0], "kinworth-cash-2026-01-31.csv");

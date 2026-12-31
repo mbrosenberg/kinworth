@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use kinworth_core::{
-    canonical_decimal, list_account_cash_history, list_all_pillar2_entries,
+    canonical_decimal, get_pension_plan, list_account_cash_history, list_all_pillar2_entries,
     list_cashflow_categories, list_family_members, list_ledger_accounts, list_manual_items,
     list_member_incomes, list_net_worth_history_for_scope, list_recurring_expenses,
-    list_recurring_savings, list_recurring_taxes, list_transactions, protect_csv_text,
-    snapshot_today, Connection, LedgerAccount, RecurringSaving, TransactionKind,
+    list_recurring_savings, list_recurring_taxes, list_saving_goals, list_transactions,
+    protect_csv_text, snapshot_today, Connection, LedgerAccount, RecurringSaving, TransactionKind,
     BROKER_ACCOUNT_KIND, FREQUENCY_MONTHLY, FREQUENCY_QUARTERLY, KIND_EXPENSE, KIND_SAVING,
     KIND_TAX,
 };
@@ -34,7 +34,7 @@ impl CsvExport {
 }
 
 /// Everything besides the transactions, which come per depot: `holdings`, `cash`,
-/// `net-worth`, `cash-flow`, or `other-assets`.
+/// `net-worth`, `cash-flow`, `other-assets`, or `planning`.
 pub fn export_file(conn: &Connection, name: &str) -> Result<CsvExport, CommandError> {
     let bytes = match name {
         "holdings" => holdings(conn),
@@ -42,6 +42,7 @@ pub fn export_file(conn: &Connection, name: &str) -> Result<CsvExport, CommandEr
         "net-worth" => net_worth(conn),
         "cash-flow" => cash_flow(conn),
         "other-assets" => other_assets(conn),
+        "planning" => planning(conn),
         _ => Err(CommandError::new(
             "unknown_export",
             format!("there is no export '{name}'"),
@@ -399,6 +400,78 @@ fn other_assets(conn: &Connection) -> Result<Vec<u8>, CommandError> {
     )
 }
 
+/// Saving goals, then the pension details of each person, one row per amount.
+fn planning(conn: &Connection) -> Result<Vec<u8>, CommandError> {
+    let names = Names::load(conn)?;
+    let mut rows = Vec::new();
+    for goal in list_saving_goals(conn)? {
+        let account = goal.account_label.as_deref();
+        rows.push([
+            "goal".to_string(),
+            names.owner(Some(goal.owner_id)),
+            text(&goal.name),
+            goal.due_month
+                .map(|day| day.format("%Y-%m").to_string())
+                .unwrap_or_default(),
+            number(goal.target_chf),
+            number(goal.monthly_chf),
+            account
+                .map(|label| names.account(label).name)
+                .unwrap_or_default(),
+            if account.is_none() {
+                number(goal.saved_chf)
+            } else {
+                String::new()
+            },
+        ]);
+    }
+    for id in &names.member_ids {
+        let plan = get_pension_plan(conn, *id)?;
+        let mut details = vec![("birth_year", plan.birth_year, String::new())];
+        details.extend(
+            [
+                ("ahv_monthly", plan.ahv_monthly_chf),
+                ("pension_fund_monthly", plan.fund_monthly_chf),
+                ("pension_fund_purchase", plan.buy_in_chf),
+            ]
+            .map(|(name, amount)| (name, None, optional(amount))),
+        );
+        details.extend(
+            plan.pillar3a_payments
+                .iter()
+                .map(|(year, amount)| ("pillar_3a_payment", Some(*year), number(*amount))),
+        );
+        for (name, year, amount) in details {
+            if year.is_none() && amount.is_empty() {
+                continue;
+            }
+            rows.push([
+                "pension".to_string(),
+                names.owner(Some(*id)),
+                name.to_string(),
+                year.map(|year| year.to_string()).unwrap_or_default(),
+                amount,
+                String::new(),
+                String::new(),
+                String::new(),
+            ]);
+        }
+    }
+    csv_bytes(
+        [
+            "type",
+            "owner",
+            "name",
+            "date",
+            "amount",
+            "monthly_saving",
+            "account",
+            "saved",
+        ],
+        rows,
+    )
+}
+
 /// Cells that describe an account.
 #[derive(Default)]
 struct AccountCells {
@@ -577,9 +650,10 @@ mod tests {
     use crate::import_csv_bytes;
     use kinworth_core::{
         create_account, create_crypto_holding, create_manual_item, create_recurring_expense,
-        create_recurring_saving, import_history_csv, open_in_memory, set_account_cash_on,
-        upsert_member_income, upsert_pillar2_entry, AccountInput, CryptoHoldingInput,
-        ManualItemInput, MemberIncomeInput, RecurringExpenseInput, RecurringSavingInput,
+        create_recurring_saving, create_saving_goal, import_history_csv, open_in_memory,
+        parse_month, save_pension_plan, set_account_cash_on, upsert_member_income,
+        upsert_pillar2_entry, AccountInput, CryptoHoldingInput, ManualItemInput, MemberIncomeInput,
+        PensionPlan, RecurringExpenseInput, RecurringSavingInput, SavingGoalInput,
         SavingSplitInput,
     };
 
@@ -882,6 +956,37 @@ mod tests {
         assert_eq!(mortgage[8], "'=HYPERLINK(\"https://example.com\")");
         let year = row(&other, &["pillar2", "Pension"]);
         assert_eq!(year[4..8], ["2023", "50000.1", "CHF", "no"]);
+
+        create_saving_goal(
+            &conn,
+            SavingGoalInput {
+                name: "Journey".to_string(),
+                target_chf: dec("45000"),
+                monthly_chf: dec("900"),
+                due_month: parse_month("2028-12").ok(),
+                account_label: Some("Savings".to_string()),
+                saved_chf: Decimal::ZERO,
+                owner_id: None,
+            },
+        )
+        .unwrap();
+        let plan = PensionPlan {
+            birth_year: Some(1988),
+            ahv_monthly_chf: Some(dec("2300")),
+            pillar3a_payments: vec![(2025, Decimal::ZERO)],
+            ..PensionPlan::default()
+        };
+        save_pension_plan(&conn, person, &plan).unwrap();
+        let planning = export(&conn, "planning");
+        let goal = row(&planning, &["goal", "Joint", "Journey", "2028-12"]);
+        assert_eq!(goal[4..], ["45000", "900", "Savings", ""]);
+        let year = row(&planning, &["pension", "Person A", "birth_year"]);
+        assert_eq!(year[3..5], ["1988", ""]);
+        let ahv = row(&planning, &["pension", "Person A", "ahv_monthly"]);
+        assert_eq!(ahv[3..5], ["", "2300"]);
+        let paid = row(&planning, &["pension", "Person A", "pillar_3a_payment"]);
+        assert_eq!(paid[3..5], ["2025", "0"]);
+        assert!(!planning.iter().any(|row| row[2] == "pension_fund_monthly"));
 
         let err = export_file(&conn, "users").unwrap_err();
         assert_eq!(err.code, "unknown_export");

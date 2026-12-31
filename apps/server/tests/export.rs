@@ -60,6 +60,7 @@ async fn every_role_downloads_the_ledger_and_nobody_else_does() {
         ("/api/export/net-worth", "net-worth"),
         ("/api/export/cash-flow", "cash-flow"),
         ("/api/export/other-assets", "other-assets"),
+        ("/api/export/planning", "planning"),
     ] {
         for cookie in &cookies {
             let (status, body, headers) =

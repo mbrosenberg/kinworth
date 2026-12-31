@@ -9,6 +9,7 @@ import { LedgerDrawer } from "./app/LedgerDrawer";
 import { ledgerEdits } from "./app/ledgerEdits";
 import { NoticeBanner } from "./app/NoticeBanner";
 import { OpenPosition } from "./app/OpenPosition";
+import { PlanningPage } from "./app/PlanningPage";
 import { SignInScreen } from "./app/SignInScreen";
 import { useAccountDepot, useDepotHistory } from "./app/useDepotHistory";
 import { useBook, useBookLoad, usePersonHistory } from "./app/useBook";
@@ -22,6 +23,7 @@ import { useNotice } from "./app/useNotice";
 import { useOpenPage } from "./app/useOpenPage";
 import { usePasswordChange } from "./app/usePasswordChange";
 import { usePersonFilter } from "./app/usePersonFilter";
+import { usePlanning } from "./app/usePlanning";
 import { usePositionEdits } from "./app/usePositionEdits";
 import { useSession, type Session } from "./app/useSession";
 import { WealthSubpage } from "./app/WealthSubpage";
@@ -35,7 +37,6 @@ import { ManualItemsPanel } from "./components/ManualItemsPanel";
 import { MortgageBoard } from "./components/MortgageBoard";
 import { PillarDrilldown } from "./components/PillarDrilldown";
 import { PositionsView } from "./components/PositionsView";
-import { ProjectionBoard } from "./components/ProjectionBoard";
 import { QuoteStatusBanners } from "./components/QuoteStatusBanners";
 import { SettingsPage } from "./components/SettingsPage";
 import { UndoToast } from "./components/UndoToast";
@@ -93,6 +94,7 @@ function SignedInApp({ session }: { session: Session }) {
   const jobs = useLedgerJobs(ledger);
   const csvImport = useCsvImport(ledger, importAccount);
   const cashflowEdits = useCashflowEdits(ledger, cashflow);
+  const planning = usePlanning(ledger, dashboard, view === "planning");
   const positionEdits = usePositionEdits(ledger, details, edits);
 
   // A viewer gets no actions that change something. The views leave out what
@@ -242,8 +244,9 @@ function SignedInApp({ session }: { session: Session }) {
             onAssumptionsOpen={setAssumptionsOpen}
           />
         ) : view === "planning" ? (
-          <ProjectionBoard
-            key={person ?? "all"}
+          <PlanningPage
+            planning={planning}
+            canEdit={canEdit}
             dashboard={dashboard}
             cashflow={cashflow}
             personFilter={person}

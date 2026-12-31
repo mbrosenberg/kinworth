@@ -204,6 +204,7 @@ pub fn delete_family_member(conn: &Connection, id: i64) -> Result<()> {
             params![id],
         )?;
     }
+    crate::planning::move_goals(&tx, id, joint)?;
     tx.execute("DELETE FROM family_members WHERE id = ?1", params![id])?;
     tx.commit()?;
     Ok(())

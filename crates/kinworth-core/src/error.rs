@@ -136,6 +136,18 @@ pub enum Error {
     #[error("manual item category '{0}' is not supported")]
     InvalidManualCategory(String),
 
+    #[error("saving goal {0} was not found")]
+    UnknownGoal(i64),
+
+    #[error("a saving goal needs a name of 1 to 64 characters, a target above zero, and no negative amount")]
+    InvalidGoal,
+
+    #[error("account '{0}' already belongs to another saving goal")]
+    GoalAccountTaken(String),
+
+    #[error("pension details need a person, a plausible birth year, and no negative amount")]
+    InvalidPensionPlan,
+
     #[error("income can be stored only for a person, not the joint owner")]
     JointIncome,
 
