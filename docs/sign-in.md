@@ -37,9 +37,9 @@ Kinworth supports OpenID Connect, for example with Pocket ID, Keycloak, Authenti
 3. Enter the groups whose members may sign in. Kinworth does not store a provider without groups or a list, because every account at the provider could sign in otherwise.
 4. Choose **Test connection**, then **Save**. The button appears on the sign-in card at once.
 
-The provider is stored in the encrypted ledger, and its secret is never shown again. If you change the issuer, the internal issuer, or the client ID, enter the secret again. A changed provider or changed groups sign out everyone who came in through SSO, except for you.
+The provider is stored in the encrypted ledger, and its secret is never shown again. If you change the issuer, the internal issuer, or the client ID, enter the secret again. A changed provider or changed groups sign out everyone who came in through SSO, except for you. Your own session has to pass the new groups at its next check, after up to 15 minutes. At another provider it is not checked and ends after 12 hours.
 
-**With groups**, the identity provider decides at every sign-in. Someone in an admin group is an administrator, someone in a member group is a member, someone in a viewer group is a viewer, and everyone else is turned away, even with an existing user. With several groups, the strongest role counts. The last active administrator is never demoted. The provider has to send a `groups` claim with the names of the groups. In Keycloak, add a client scope named `groups` with a group mapper for that.
+**With groups**, the identity provider decides at every sign-in and [while a session is open](#open-sessions). Someone in an admin group is an administrator, someone in a member group is a member, someone in a viewer group is a viewer, and everyone else is turned away, even with an existing user. With several groups, the strongest role counts. The last active administrator is never demoted. The provider has to send a `groups` claim with the names of the groups. In Keycloak, add a client scope named `groups` with a group mapper for that.
 
 **With a list**, the allowed email addresses under **More settings** name the people. They become administrators at their first sign-in. An email address only counts when the provider sends `email_verified: true`. To remove a person, take them off the list, and then delete their user. The list only decides who gets a new user, so an existing user can still sign in without being on it. A deleted user who is still on the list comes back at the next sign-in.
 
@@ -52,11 +52,46 @@ You do not have to create anyone. A user appears at the first sign-in, with the 
 
 A prepared user gets the role that the groups say, whatever you chose. A prepared administrator is only linked by username when the provider's groups make this person an administrator too. To link an existing user with a password, choose **SSO + local** and enter the email address.
 
-Kinworth asks the provider when somebody signs in, and not in between. So a person who leaves a group keeps an open session until it ends. Delete the user in Kinworth to sign them out at once.
-
 If you move to another provider, Kinworth links everyone again at their next sign-in, in the same two ways. Before you move, check that each user with **SSO + local** has the email address that the new provider confirms.
 
-With [OpenBao](openbao.md), the household password does not open a session. Kinworth then refuses to turn single sign-on off while no administrator has a password.
+With [OpenBao](openbao.md), the household password does not open a session. While no administrator has a password, Kinworth then refuses to turn single sign-on off. It also refuses new groups that would no longer make you an administrator, because nobody could correct a mistyped group.
+
+### Open sessions
+
+A session lasts up to 30 days. During that time, Kinworth asks the provider about every open SSO session again, about every 15 minutes. It uses the refresh token from the sign-in, which it only keeps in memory. Sessions that were opened with a password are not checked, not even those of users with **SSO + local**.
+
+| Answer of the provider | What happens |
+| --- | --- |
+| The person is in none of the groups any more | All SSO sessions of this person end. |
+| The person is in another group | The role changes. The last active administrator stays one. |
+| The account is disabled or deleted, or the provider has withdrawn the access | The session ends. If it is the person's latest sign-in, all their other SSO sessions end too. |
+| No answer, or the client is rejected | The session goes on, but ends after 24 hours without a confirmation. |
+| The provider gave no refresh token | The session ends 12 hours after the sign-in. Signing in again is one click. |
+
+With a list of email addresses, it is enough that the provider still accepts the refresh token.
+
+While single sign-on is turned off, Kinworth asks nobody and changes no role. The open sessions then end after 24 hours at the latest, and those without a refresh token after 12.
+
+Kinworth asks for the scope `offline_access` at the sign-in if the provider lists it, except at Keycloak. With it, the check keeps working after the browser session at the provider has ended. The provider may ask for consent once more. If it refuses the scope, Kinworth signs in without it.
+
+Signing out at the provider alone therefore does not end the session in Kinworth: to end it, disable the user or remove them from the groups there, or sign out in Kinworth.
+
+| Provider | What to do |
+| --- | --- |
+| Pocket ID | Nothing. Leave `offline_access` selected when Pocket ID asks for consent. Without it, the session ends with the one in Pocket ID, which can be after 20 minutes without using it. |
+| Keycloak | Nothing. Kinworth never asks for the scope there, because Keycloak would keep an offline session after the sign-out. The session in Kinworth ends with the one in Keycloak, by default after 10 hours at the latest. |
+| Authentik | Add the scope mapping `offline_access` to the provider. |
+| Authelia | Add the scope `offline_access` and the grant type `refresh_token` to the client. |
+| Dex | Nothing, if the connector supports refresh tokens. |
+
+Every sign-in is checked by itself. Dex is different, because it keeps only one refresh token for each person and client. There, a sign-in on a second device replaces the token of the first, and both sessions then depend on the same check: they go on together, and they end together. Kinworth recognizes Dex by the addresses of its endpoints. At every other provider, a refused token always ends its session, even if the person has signed in again on another device since.
+
+Know the limits:
+
+- A removed right takes effect after up to 15 minutes. Delete the user in Kinworth to sign them out at once.
+- At Dex, give each Kinworth server a client of its own. A sign-in at one would otherwise end the sessions at the other.
+- Kinworth only learns what the provider says. Dex, for example, repeats the groups of the last sign-in with some connectors, or when its own sessions are turned on.
+- Kinworth does not withdraw the refresh token at the provider when somebody signs out. It only forgets it.
 
 ### After a restart
 

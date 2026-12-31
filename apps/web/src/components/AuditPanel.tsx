@@ -17,6 +17,7 @@ const ACTIONS = {
   user_created: "audit.userCreated",
   user_changed: "audit.userChanged",
   user_deleted: "audit.userDeleted",
+  sso_session_ended: "audit.ssoSessionEnded",
   sso_provider_saved: "audit.ssoProviderSaved",
   sso_provider_removed: "audit.ssoProviderRemoved",
   settings_changed: "audit.settingsChanged",

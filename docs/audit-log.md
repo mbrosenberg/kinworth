@@ -15,6 +15,7 @@ Kinworth records who signs in, who changes users or settings, and who downloads 
 | `password_reset` | An administrator set the password of a user |
 | `recovery_key_used` | The recovery key set a new household password. It also signs the administrator in. |
 | `user_created`, `user_changed`, `user_deleted` | Users, also when SSO created or changed them |
+| `sso_session_ended` | The [check of open sessions](sign-in.md#open-sessions) signed a person out. The reason is `refused` by the provider, `no_group`, or `not_allowed`, because the user in Kinworth is inactive or no longer linked. |
 | `sso_provider_saved`, `sso_provider_removed` | The identity provider in the settings |
 | `settings_changed` | Automation, automatic backups, notifications, and the switch and the name of SSO |
 | `openbao_enabled`, `openbao_disabled` | Change of the key management |
@@ -68,7 +69,7 @@ Docker keeps container logs without a limit by default. Anyone who can reach the
 
 As a service, the lines are in the journal: `journalctl -u kinworth -o cat`.
 
-Useful alerts are `sign_in_blocked`, `recovery_key_used`, `backup_downloaded`, `data_exported`, and `user_changed` with `role=member->admin`.
+Useful alerts are `sign_in_blocked`, `recovery_key_used`, `backup_downloaded`, `data_exported`, `sso_session_ended`, and `user_changed` with `role=member->admin`.
 
 ## API
 

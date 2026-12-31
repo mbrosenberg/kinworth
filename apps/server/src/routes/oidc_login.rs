@@ -10,7 +10,7 @@ use kinworth_core::AuditAction;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{user_summary, Changes, Client, Event};
-use crate::auth::{cookie_secure, set_session_cookie};
+use crate::auth::{cookie_secure, set_session_cookie, SsoSignIn};
 use crate::config::OidcConfig;
 use crate::error::ApiError;
 use crate::oidc::{
@@ -52,7 +52,11 @@ pub(super) async fn oidc_start(
     client: Client,
     headers: HeaderMap,
 ) -> Response {
-    match begin_oidc_start(&state, client, &headers).await {
+    oidc_start_redirect(begin_oidc_start(&state, client, &headers, true).await)
+}
+
+fn oidc_start_redirect(prepared: Result<PreparedOidcStart, OidcStartFailure>) -> Response {
+    match prepared {
         Ok(prepared) => with_no_store(redirect_with_cookies(
             &prepared.authorization_url,
             [prepared.cookie],
@@ -67,7 +71,7 @@ pub(super) async fn oidc_start_post(
     client: Client,
     headers: HeaderMap,
 ) -> Response {
-    match begin_oidc_start(&state, client, &headers).await {
+    match begin_oidc_start(&state, client, &headers, true).await {
         Ok(prepared) => {
             let mut response = Json(OidcStartView {
                 authorization_url: prepared.authorization_url,
@@ -138,15 +142,19 @@ async fn begin_oidc_start(
     state: &AppState,
     client: Client,
     headers: &HeaderMap,
+    offline_access: bool,
 ) -> Result<PreparedOidcStart, OidcStartFailure> {
-    prepare_oidc_start(state, headers)
+    prepare_oidc_start(state, headers, offline_access)
         .await
         .inspect_err(|failure| record_refusal(state, client, failure.reason(), None))
 }
 
+/// Begin a sign-in. With `offline_access`, it asks for that scope where the
+/// provider lists it.
 async fn prepare_oidc_start(
     state: &AppState,
     headers: &HeaderMap,
+    offline_access: bool,
 ) -> Result<PreparedOidcStart, OidcStartFailure> {
     let host = request_host(headers);
     let scheme = request_scheme(headers);
@@ -190,7 +198,6 @@ async fn prepare_oidc_start(
             return Err(OidcStartFailure::InvalidRequest);
         }
     };
-    let started = start_login(redirect_uri);
     let endpoints = match tokio::task::spawn_blocking({
         let config = config.clone();
         move || resolve_endpoints(&config)
@@ -219,6 +226,7 @@ async fn prepare_oidc_start(
             return Err(OidcStartFailure::Provider);
         }
     };
+    let started = start_login(redirect_uri, offline_access && endpoints.add_offline_access);
     state.oidc_pending.insert(&started);
     let authorization_url = authorization_url(&endpoints, &config, &started);
     tracing::info!(host, scheme, outcome = "started", "OIDC login started");
@@ -269,6 +277,14 @@ pub(super) async fn oidc_callback(
         return refuse("disabled", None);
     };
     if let Some(error) = query.error.as_deref().filter(|value| !value.is_empty()) {
+        if error == "invalid_scope" && take_offline_login(&state, &headers, &query) {
+            tracing::info!(
+                host,
+                scheme,
+                "the provider refuses offline_access, asking again without it"
+            );
+            return oidc_start_redirect(begin_oidc_start(&state, client, &headers, false).await);
+        }
         tracing::warn!(
             host,
             scheme,
@@ -308,7 +324,7 @@ pub(super) async fn oidc_callback(
         );
         return refuse("invalid_state", None);
     }
-    let Some((nonce, code_verifier, redirect_uri)) = state.oidc_pending.take(query_state) else {
+    let Some(login) = state.oidc_pending.take(query_state) else {
         tracing::warn!(
             host,
             scheme,
@@ -332,21 +348,26 @@ pub(super) async fn oidc_callback(
         let code = code.to_string();
         move || {
             let endpoints = resolve_endpoints(&config)?;
-            let (id_token, access_token) =
-                exchange_code(&config, &endpoints, &code, &code_verifier, &redirect_uri)?;
-            let identity = validate_identity(
+            let mut tokens = exchange_code(
                 &config,
                 &endpoints,
-                &id_token,
-                &nonce,
-                access_token.as_deref(),
+                &code,
+                &login.code_verifier,
+                &login.redirect_uri,
             )?;
-            Ok::<_, String>((identity, endpoints))
+            let identity = validate_identity(&config, &endpoints, &tokens, &login.nonce)?;
+            let sign_in = SsoSignIn {
+                subject: identity.subject.clone(),
+                groups: identity.groups.clone(),
+                refresh_token: tokens.take_refresh_token(),
+                replaces_older_tokens: endpoints.keeps_one_refresh_token,
+            };
+            Ok::<_, String>((identity, sign_in))
         }
     })
     .await;
-    let identity = match exchanged {
-        Ok(Ok((identity, _))) => identity,
+    let (identity, sign_in) = match exchanged {
+        Ok(Ok(confirmed)) => confirmed,
         Ok(Err(err)) => {
             tracing::warn!(
                 host,
@@ -377,7 +398,7 @@ pub(super) async fn oidc_callback(
         );
         return refuse("vault_locked", None);
     }
-    let Some(signed_in) = authorize_oidc_user(&state, &config, &identity) else {
+    let Some(signed_in) = authorize_oidc_user(&state, &config, &identity, sign_in) else {
         tracing::warn!(
             host,
             scheme,
@@ -395,6 +416,21 @@ pub(super) async fn oidc_callback(
             clear_oidc_state_cookie(),
         ],
     )
+}
+
+/// Consume the pending login of a refused callback. True when it asked for
+/// `offline_access` on top of the configured scopes.
+///
+/// Some providers list the scope but refuse a client that is not allowed to use it.
+fn take_offline_login(state: &AppState, headers: &HeaderMap, query: &OidcCallbackQuery) -> bool {
+    let Some(query_state) = query.state.as_deref() else {
+        return false;
+    };
+    oidc_state_cookie(headers).as_deref() == Some(query_state)
+        && state
+            .oidc_pending
+            .take(query_state)
+            .is_some_and(|login| login.offline_access)
 }
 
 fn oidc_error_redirect(code: &str) -> Response {
@@ -521,14 +557,14 @@ fn oidc_provider_name(state: &AppState) -> String {
 }
 
 /// A session opened through the identity provider.
-struct SsoSignIn {
+struct SignedIn {
     token: String,
     user: kinworth_core::User,
     /// The user before this sign-in, unless it is a new one.
     before: Option<kinworth_core::User>,
 }
 
-impl SsoSignIn {
+impl SignedIn {
     /// Record the sign-in, and what the provider changed about the user.
     fn record(&self, state: &AppState, client: Client) {
         let by_provider = |action, detail: String| {
@@ -573,7 +609,8 @@ fn authorize_oidc_user(
     state: &AppState,
     config: &OidcConfig,
     identity: &OidcIdentity,
-) -> Option<SsoSignIn> {
+    sign_in: SsoSignIn,
+) -> Option<SignedIn> {
     with_ledger_core(state, |conn| {
         if !oidc_login_enabled(state) || state.oidc_config().as_ref() != Some(config) {
             return Err(kinworth_core::Error::InvalidPassword);
@@ -584,8 +621,8 @@ fn authorize_oidc_user(
         } else {
             authorize_oidc_listed_user(conn, config, identity)?
         };
-        Ok(SsoSignIn {
-            token: state.sessions.issue_for(&user.id),
+        Ok(SignedIn {
+            token: state.sessions.issue_sso(&user.id, sign_in),
             before: known.into_iter().find(|known| known.id == user.id),
             user,
         })

@@ -61,7 +61,7 @@ You can enter the identity provider under **Settings → SSO / OIDC** instead, a
 | `KINWORTH_OIDC_VIEWER_GROUPS` | unset | Groups that become viewers, who can only read |
 | `KINWORTH_OIDC_ALLOWED_SUBJECTS` | unset | Allowed `sub` values, when no groups are used |
 | `KINWORTH_OIDC_ALLOWED_EMAILS` | unset | Allowed verified email addresses, when no groups are used |
-| `KINWORTH_OIDC_SCOPES` | `openid profile email groups` | Requested scopes |
+| `KINWORTH_OIDC_SCOPES` | `openid profile email groups` | Requested scopes. Kinworth adds `offline_access` if the provider lists it, except at Keycloak, see [Open sessions](sign-in.md#open-sessions). |
 
 ## OpenBao
 
@@ -87,4 +87,4 @@ The script does not read `/etc/kinworth.env`. Set these in front of the command 
 
 ## Fixed limits
 
-A password has at least 10 characters. Five wrong passwords block further attempts for up to 15 minutes. A session lasts 30 days, or until the server restarts. An import file may have up to 8 MiB.
+A password has at least 10 characters. Five wrong passwords block further attempts for up to 15 minutes. A session lasts 30 days, or until the server restarts. One through SSO [can end earlier](sign-in.md#open-sessions). An import file may have up to 8 MiB.
