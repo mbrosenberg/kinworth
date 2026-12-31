@@ -42,6 +42,7 @@ mod model;
 mod notification_settings;
 mod openfigi;
 mod pillar2;
+mod planning;
 mod position_detail;
 mod positions;
 mod pricing;
@@ -191,6 +192,11 @@ pub use pillar2::{
     latest_pillar2_values, ledger_has_pillar2_entries, list_all_pillar2_entries,
     list_pillar2_entries, merge_pillar2_annual_history, upsert_pillar2_entry, Pillar2AnnualEntry,
     Pillar2LatestValue, PILLAR2_YEAR_MAX, PILLAR2_YEAR_MIN,
+};
+pub use planning::{
+    create_saving_goal, delete_saving_goal, get_pension_plan, get_saving_goal, list_saving_goals,
+    parse_month, save_pension_plan, update_saving_goal, PensionPlan, SavingGoal, SavingGoalInput,
+    PILLAR3A_FIRST_GAP_YEAR,
 };
 pub use position_detail::{get_position_detail, PositionDetail, PositionLedgerRow, PositionQuery};
 pub use positions::{compute_positions, Fill, Position};

@@ -845,3 +845,42 @@ export interface CashflowView {
   allowanceMonthly: string | null;
   missingFx: boolean;
 }
+
+/** Something the household saves for. */
+export interface SavingGoal {
+  id: number;
+  name: string;
+  targetChf: string;
+  monthlyChf: string;
+  /** Month in which the money is needed, as `2028-12`. */
+  dueMonth: string | null;
+  /** Account that holds the money. */
+  accountKey: string | null;
+  /** Amount already saved. It counts only without an account. */
+  savedChf: string;
+  ownerId: number;
+}
+
+export type SavingGoalInput = Omit<SavingGoal, "id">;
+
+export interface Pillar3aPayment {
+  year: number;
+  amountChf: string;
+}
+
+/** Pension details of one person. A missing value is `null`. */
+export interface PensionPlan {
+  memberId: number;
+  birthYear: number | null;
+  ahvMonthlyChf: string | null;
+  fundMonthlyChf: string | null;
+  buyInChf: string | null;
+  pillar3aPayments: Pillar3aPayment[];
+}
+
+export type PensionPlanInput = Omit<PensionPlan, "memberId">;
+
+export interface PlanningView {
+  goals: SavingGoal[];
+  people: PensionPlan[];
+}

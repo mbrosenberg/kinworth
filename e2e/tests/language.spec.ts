@@ -36,7 +36,7 @@ test.describe("interface language", () => {
     for (const [name, heading] of [
       ["Cash flow", "Cash flow"],
       ["Mortgage", "What can you afford?"],
-      ["Planning", "Planning"],
+      ["Planning", "Goals and pension"],
     ]) {
       await views.getByRole("button", { name }).click();
       await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();

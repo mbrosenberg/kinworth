@@ -2307,7 +2307,7 @@ async fn setup_encrypts_an_existing_plaintext_ledger() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
 }
 
 #[tokio::test]
@@ -2575,4 +2575,78 @@ async fn hashed_assets_are_compressed_and_cached_but_pages_are_not() {
     assert_eq!(cached(&page).as_deref(), Some("no-store"));
     let missing = get("/assets/index-old.js", "gzip").await;
     assert_eq!(cached(&missing).as_deref(), Some("no-store"));
+}
+
+#[tokio::test]
+async fn saving_goals_and_pension_details_over_http() {
+    let (_dir, state) = insecure_state();
+    let send = |method: &'static str, path: String, body: Option<Value>| {
+        let state = state.clone();
+        async move { json_request(state, method, &path, body, None).await }
+    };
+    let (_, planning, _) = send("GET", "/api/planning".into(), None).await;
+    assert_eq!(planning["goals"], json!([]));
+    let people = planning["people"].as_array().unwrap();
+    assert_eq!(people.len(), 2, "one entry per person, none for Joint");
+    let person = people[0]["memberId"].as_i64().unwrap();
+    assert_eq!(people[0]["ahvMonthlyChf"], Value::Null);
+
+    let goal = json!({
+        "name": "Journey",
+        "targetChf": "45'000",
+        "monthlyChf": "900",
+        "dueMonth": "2028-12",
+        "accountKey": null,
+        "savedChf": "",
+        "ownerId": null
+    });
+    let (status, stored, _) = send("POST", "/api/planning/goals".into(), Some(goal.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored["targetChf"], "45000");
+    assert_eq!(stored["savedChf"], "0");
+    assert_eq!(stored["dueMonth"], "2028-12");
+    let path = format!("/api/planning/goals/{}", stored["id"]);
+    let mut changed = goal.clone();
+    changed["dueMonth"] = Value::Null;
+    let (status, stored, _) = send("PUT", path.clone(), Some(changed)).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored["dueMonth"], Value::Null);
+
+    for (field, value, code) in [
+        ("name", " ", "invalid_goal"),
+        ("targetChf", "0", "invalid_goal"),
+        ("targetChf", "", "invalid_amount"),
+        ("dueMonth", "soon", "invalid_date"),
+        ("accountKey", "nowhere", "unknown_account"),
+    ] {
+        let mut wrong = goal.clone();
+        wrong[field] = json!(value);
+        let (status, answer, _) = send("POST", "/api/planning/goals".into(), Some(wrong)).await;
+        assert!(status.is_client_error(), "{field}: {status}");
+        assert_eq!(answer["code"], code, "{field}");
+    }
+
+    let plan = json!({
+        "birthYear": 1988,
+        "ahvMonthlyChf": "2300",
+        "fundMonthlyChf": "",
+        "buyInChf": null,
+        "pillar3aPayments": [{ "year": 2025, "amountChf": "5000" }]
+    });
+    let people = format!("/api/planning/people/{person}");
+    let (status, stored, _) = send("PUT", people.clone(), Some(plan.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored["fundMonthlyChf"], Value::Null);
+    assert_eq!(stored["pillar3aPayments"], plan["pillar3aPayments"]);
+    let mut early = plan;
+    early["pillar3aPayments"][0]["year"] = json!(2024);
+    let (status, answer, _) = send("PUT", people, Some(early)).await;
+    assert!(status.is_client_error());
+    assert_eq!(answer["code"], "invalid_pension_plan");
+
+    let (status, _, _) = send("DELETE", path.clone(), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, answer, _) = send("DELETE", path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(answer["code"], "unknown_goal");
 }

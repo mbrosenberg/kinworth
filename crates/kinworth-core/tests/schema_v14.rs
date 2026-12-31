@@ -17,7 +17,7 @@ fn fresh_database_starts_empty() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
     assert!(list_institutions(&conn).unwrap().is_empty());
     assert!(list_ledger_accounts(&conn).unwrap().is_empty());
 }
@@ -36,7 +36,7 @@ fn migrates_schema_v13_institutions_without_losing_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
 
     let institutions = list_institutions(&conn).unwrap();
     assert_eq!(institutions.len(), 2);

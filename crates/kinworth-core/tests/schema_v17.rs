@@ -16,7 +16,7 @@ use std::str::FromStr;
 fn fresh_database_is_schema_17_with_empty_pillar2_entries() {
     let path = temp_dir("schema-v17-fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 25);
+    assert_eq!(schema_version(&conn), 26);
     assert_eq!(count(&conn, "pillar2_annual_entries"), 0);
     assert_eq!(count(&conn, "accounts"), 0);
 }
@@ -57,7 +57,7 @@ fn migrates_schema_v16_without_losing_rows() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 25);
+    assert_eq!(schema_version(&conn), 26);
     assert_eq!(count(&conn, "accounts"), 1);
     assert_eq!(count(&conn, "account_cash_balances"), 1);
     assert_eq!(count(&conn, "pillar2_annual_entries"), 0);
@@ -82,7 +82,7 @@ fn migrates_schema_v16_without_losing_rows() {
     drop(conn);
 
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 25);
+    assert_eq!(schema_version(&reopened), 26);
     assert_eq!(count(&reopened, "pillar2_annual_entries"), 1);
     assert_eq!(
         list_pillar2_entries(&reopened, "Vested benefits").unwrap()[0]

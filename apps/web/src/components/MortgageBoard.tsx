@@ -18,6 +18,7 @@ import {
   type MortgageAssumptions,
   type MortgageScenario,
 } from "../lib/mortgage";
+import { monthAfter } from "../lib/months";
 import {
   assumptionsAreDefault,
   readMortgageAssumptions,
@@ -803,11 +804,6 @@ function priceRange(maxPrice: number, price: number): { min: number; max: number
 }
 
 /** First day of the month that lies some months after a day. */
-function monthAfter(isoDate: string, months: number): string {
-  const [year, month] = isoDate.split("-").map(Number);
-  return new Date(Date.UTC(year, month - 1 + months, 1)).toISOString().slice(0, 10);
-}
-
 function limitingLabel(t: (key: MessageKey) => string, factor: LimitingFactor): string {
   if (factor === "hard_equity") {
     return t("mortgage.limitingHardEquity");

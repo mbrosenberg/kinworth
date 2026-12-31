@@ -12,6 +12,7 @@ import {
   type StoredTax,
 } from "./cashflowPreview";
 import { DEFAULT_EXPENSE_CATEGORIES, DEFAULT_SAVING_CATEGORIES, DEFAULT_TAX_CATEGORIES } from "./cashflowCategories";
+import { normalizeAmount } from "./components/hubFormat";
 import { addDecimal, divideDecimal, multiplyDecimal, negateDecimal, subtractDecimal } from "./decimal";
 import { wealthTotals } from "./pillars";
 import { filterDashboardForOwner } from "./portfolio";
@@ -56,6 +57,9 @@ import {
   type InstitutionView,
   type DeleteImpact,
   type Pillar2AnnualEntry,
+  type PensionPlan,
+  type SavingGoal,
+  type SavingGoalInput,
 } from "./types";
 
 interface Flows {
@@ -139,6 +143,9 @@ interface Book {
   nextMemberId: number;
   institutions: StoredInstitution[];
   nextInstitutionId: number;
+  goals: SavingGoal[];
+  nextGoalId: number;
+  pensions: PensionPlan[];
   incomes: StoredIncome[];
   expenses: StoredExpense[];
   savings: StoredSaving[];
@@ -269,6 +276,47 @@ export function createPreviewClient(): LedgerClient {
       { id: 3, name: "Exchange Gamma", sortOrder: 3 },
     ],
     nextInstitutionId: 4,
+    goals: [
+      {
+        id: 1,
+        name: "Emergency fund",
+        targetChf: "20000",
+        monthlyChf: "400",
+        dueMonth: null,
+        accountKey: "Joint Savings",
+        savedChf: "0",
+        ownerId: 3,
+      },
+      {
+        id: 2,
+        name: "Journey",
+        targetChf: "45000",
+        monthlyChf: "600",
+        dueMonth: `${new Date().getFullYear() + 3}-06`,
+        accountKey: null,
+        savedChf: "18000",
+        ownerId: 3,
+      },
+    ],
+    nextGoalId: 3,
+    pensions: [
+      {
+        memberId: 1,
+        birthYear: 1985,
+        ahvMonthlyChf: "2400",
+        fundMonthlyChf: "2100",
+        buyInChf: "48000",
+        pillar3aPayments: [{ year: 2025, amountChf: "7258" }],
+      },
+      {
+        memberId: 2,
+        birthYear: 1987,
+        ahvMonthlyChf: "2100",
+        fundMonthlyChf: "1400",
+        buyInChf: null,
+        pillar3aPayments: [{ year: 2025, amountChf: "5000" }],
+      },
+    ],
     incomes: [
       {
         memberId: 1,
@@ -879,6 +927,12 @@ export function createPreviewClient(): LedgerClient {
           item.ownerId = joint;
         }
       }
+      book.pensions = book.pensions.filter((plan) => plan.memberId !== id);
+      for (const goal of book.goals) {
+        if (goal.ownerId === id) {
+          goal.ownerId = joint;
+        }
+      }
       book.incomes = book.incomes.filter((income) => income.memberId !== id);
       for (const item of book.expenses) {
         if (item.ownerId === id) {
@@ -1178,6 +1232,35 @@ export function createPreviewClient(): LedgerClient {
         duplicatesSkipped: 0,
       };
     },
+    async loadPlanning() {
+      const people = book.members
+        .filter((member) => member.kind === "person")
+        .map((member) => book.pensions.find((plan) => plan.memberId === member.id) ?? emptyPension(member.id));
+      return structuredClone({ goals: book.goals, people });
+    },
+    async createSavingGoal(input) {
+      const goal = { ...storedGoal(input), id: book.nextGoalId++ };
+      book.goals.push(goal);
+      return { ...goal };
+    },
+    async updateSavingGoal(id, input) {
+      if (!book.goals.some((goal) => goal.id === id)) {
+        throw { code: "unknown_goal", detail: "" };
+      }
+      book.goals = book.goals.map((goal) => (goal.id === id ? { ...storedGoal(input), id } : goal));
+      return { ...storedGoal(input), id };
+    },
+    async deleteSavingGoal(id) {
+      if (!book.goals.some((goal) => goal.id === id)) {
+        throw { code: "unknown_goal", detail: "" };
+      }
+      book.goals = book.goals.filter((goal) => goal.id !== id);
+    },
+    async savePensionPlan(memberId, input) {
+      const plan = { ...input, memberId };
+      book.pensions = [...book.pensions.filter((item) => item.memberId !== memberId), plan];
+      return structuredClone(plan);
+    },
     async loadProjectionHorizon() {
       return { horizonYears: previewHorizonYears, persisted: previewHorizonPersisted };
     },
@@ -1186,6 +1269,27 @@ export function createPreviewClient(): LedgerClient {
       previewHorizonPersisted = true;
       return { horizonYears: previewHorizonYears, persisted: true };
     },
+  };
+}
+
+/** The server stores plain decimals, whatever was typed. */
+function storedGoal(input: SavingGoalInput): SavingGoalInput {
+  return {
+    ...input,
+    targetChf: normalizeAmount(input.targetChf),
+    monthlyChf: normalizeAmount(input.monthlyChf),
+    savedChf: normalizeAmount(input.savedChf),
+  };
+}
+
+function emptyPension(memberId: number): PensionPlan {
+  return {
+    memberId,
+    birthYear: null,
+    ahvMonthlyChf: null,
+    fundMonthlyChf: null,
+    buyInChf: null,
+    pillar3aPayments: [],
   };
 }
 
@@ -2143,6 +2247,11 @@ function removePreviewAccounts(book: Book, keys: string[]) {
   book.accounts = book.accounts.filter((account) => !keys.includes(account.key));
   book.holdings = book.holdings.filter((row) => !keys.includes(row.accountKey));
   book.crypto = book.crypto.filter((row) => !keys.includes(row.accountKey));
+  for (const goal of book.goals) {
+    if (goal.accountKey !== null && keys.includes(goal.accountKey)) {
+      goal.accountKey = null;
+    }
+  }
   for (const key of keys) {
     delete book.pillar2[key];
   }

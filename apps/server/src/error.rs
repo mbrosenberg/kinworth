@@ -135,6 +135,7 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "unknown_member"
         | "unknown_manual"
         | "unknown_expense"
+        | "unknown_goal"
         | "unknown_saving"
         | "unknown_cashflow_category"
         | "unknown_institution"

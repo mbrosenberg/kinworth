@@ -151,6 +151,7 @@ describe("the read-only role", () => {
   it("keeps the planning horizon of a viewer in the browser", async () => {
     const { changes } = await open("viewer");
     await press(de.view.planning);
+    await press(de.planning.tabCompound);
     const horizon = (years: number) => new RegExp(de.projection.wealthInYears.replace("{years}", String(years)));
     const page = () => document.body.textContent ?? "";
     assert.match(page(), horizon(6));
@@ -158,6 +159,7 @@ describe("the read-only role", () => {
     assert.match(page(), horizon(10));
     await press(de.view.cashflow);
     await press(de.view.planning);
+    await press(de.planning.tabCompound);
     assert.match(page(), horizon(10));
     // The person filter starts the board anew.
     await press("Person A");
@@ -166,6 +168,7 @@ describe("the read-only role", () => {
     // Someone who may edit plans with the horizon of the household.
     await changeUser("member");
     await press(de.view.planning);
+    await press(de.planning.tabCompound);
     assert.match(page(), horizon(6));
   });
 

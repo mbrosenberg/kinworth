@@ -44,7 +44,7 @@ fn migrates_the_users_of_schema_v23_unchanged() {
     // The second round opens the upgraded ledger again.
     for _ in 0..2 {
         let conn = open_path_with_key(&path, &key).unwrap();
-        assert_eq!(schema_version(&conn), 25);
+        assert_eq!(schema_version(&conn), 26);
         assert_eq!(users(&conn), before);
     }
 

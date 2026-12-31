@@ -23,6 +23,7 @@ test.describe("planning projection", () => {
 
     const views = page.getByRole("group", { name: "Ansicht", exact: true });
     await views.getByRole("button", { name: "Planung" }).click();
+    await page.getByRole("button", { name: "Zinseszins", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Planung", exact: true })).toBeVisible();
     await expect(page.getByText("Ein Zinseszins-Rechner für unser Vermögen.")).toBeVisible();
     await expect(page.getByText("Sparplan & Zinseszins")).toBeVisible();

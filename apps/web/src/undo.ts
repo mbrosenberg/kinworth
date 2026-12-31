@@ -13,6 +13,8 @@ import type {
   RecurringExpenseView,
   RecurringSavingInput,
   RecurringSavingView,
+  SavingGoal,
+  SavingGoalInput,
 } from "./types";
 
 export const UNDO_TIMEOUT_MS = 9000;
@@ -34,6 +36,8 @@ export type UndoAction =
   | { type: "allocationUpdate"; kind: AllocationKind; id: number; previous: RecurringSavingInput }
   | { type: "allocationDelete"; kind: AllocationKind; previous: RecurringSavingInput }
   | { type: "cashEntry"; accountKey: string; previous: CashEntry }
+  | { type: "goalUpdate"; id: number; previous: SavingGoalInput }
+  | { type: "goalDelete"; previous: SavingGoalInput }
   | { type: "pillar2Entry"; accountKey: string; year: number; previousChf: string };
 
 export interface UndoOffer {
@@ -57,6 +61,8 @@ type UndoClient = Pick<
   | "createTax"
   | "saveCashEntry"
   | "upsertPillar2Entry"
+  | "updateSavingGoal"
+  | "createSavingGoal"
 >;
 
 export function isZeroAmount(raw: string): boolean {
@@ -139,6 +145,10 @@ export function allocationToInput(row: RecurringSavingView): RecurringSavingInpu
   };
 }
 
+export function goalToInput({ id: _id, ...input }: SavingGoal): SavingGoalInput {
+  return input;
+}
+
 export function incomeUndoRows(
   saved: Array<{ memberId: number; input: MemberIncomeInput }>,
   incomes: MemberIncomeView[],
@@ -192,6 +202,12 @@ export async function restoreUndo(client: UndoClient, action: UndoAction): Promi
       return;
     case "cashEntry":
       await client.saveCashEntry(action.accountKey, action.previous);
+      return;
+    case "goalUpdate":
+      await client.updateSavingGoal(action.id, action.previous);
+      return;
+    case "goalDelete":
+      await client.createSavingGoal(action.previous);
       return;
     case "pillar2Entry":
       await client.upsertPillar2Entry(action.accountKey, action.year, action.previousChf);
