@@ -14,7 +14,7 @@ use rusqlite::{params, Connection};
 fn fresh_database_is_schema_21_with_tax_kind() {
     let path = tempfile_dir("fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
     let taxes = list_cashflow_categories(&conn, KIND_TAX).unwrap();
     assert_eq!(taxes.len(), 1);
     assert_eq!(taxes[0].slug, CATEGORY_TAXES);
@@ -79,7 +79,7 @@ fn migrates_steuern_savings_to_tax_without_losing_rows() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
     let category = list_cashflow_categories(&conn, KIND_TAX)
         .unwrap()
         .into_iter()
@@ -100,7 +100,7 @@ fn migrates_steuern_savings_to_tax_without_losing_rows() {
     );
 
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 23);
+    assert_eq!(schema_version(&reopened), 24);
     assert_eq!(list_recurring_taxes(&reopened).unwrap().len(), 1);
 }
 

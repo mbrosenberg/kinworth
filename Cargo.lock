@@ -1059,9 +1059,10 @@ dependencies = [
 
 [[package]]
 name = "kinworth-app"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "chrono",
+ "csv",
  "kinworth-core",
  "rust_decimal",
  "serde",
@@ -1069,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "kinworth-cli"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "chrono",
  "clap",
@@ -1079,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "kinworth-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1101,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "kinworth-server"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "base64",

@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 fn fresh_database_is_schema_16_with_empty_history_tables() {
     let path = tempfile_dir("fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
     assert_eq!(count(&conn, "historical_security_prices"), 0);
     assert_eq!(count(&conn, "historical_fx_rates"), 0);
     assert_eq!(count(&conn, "transactions"), 0);
@@ -74,7 +74,7 @@ fn migrates_schema_v15_without_losing_rows_or_cached_history() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
     assert_eq!(list_transactions(&conn).unwrap().len(), 1);
     assert_eq!(count(&conn, "market_prices"), 1);
     assert_eq!(count(&conn, "securities"), 1);
@@ -107,7 +107,7 @@ fn migrates_schema_v15_without_losing_rows_or_cached_history() {
     drop(conn);
 
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 23);
+    assert_eq!(schema_version(&reopened), 24);
     assert_eq!(count(&reopened, "historical_security_prices"), 1);
     assert_eq!(count(&reopened, "historical_fx_rates"), 1);
     assert_eq!(count(&reopened, "transactions"), 1);

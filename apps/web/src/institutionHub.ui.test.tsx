@@ -363,7 +363,7 @@ describe("institution hub", () => {
   it("renders a dashboard empty state without NaN totals", () => {
     const html = renderToStaticMarkup(
       createElement(I18nProvider, { initial: "de" },
-        createElement(EmptyState, { kind: "ledger", onCreate: () => undefined }),
+        createElement(EmptyState, { kind: "ledger", canEdit: true, onCreate: () => undefined }),
       ),
     );
     assert.match(html, new RegExp(de.hub.emptyTitle));

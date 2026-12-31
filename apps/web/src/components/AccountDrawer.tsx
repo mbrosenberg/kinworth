@@ -57,7 +57,7 @@ export function AccountDrawer({
   onBack?: () => void;
   onOpenPosition: (position: AccountPositionRow) => void;
   /** Opens the manage drawer, where accounts, cash, coins, and manual items are edited. */
-  onManage: () => void;
+  onManage?: () => void;
   children?: ReactNode;
 }) {
   const { t, locale } = useI18n();
@@ -157,7 +157,7 @@ export function AccountDrawer({
               )}
             </div>
             <div className="mt-4 flex flex-wrap gap-2">
-              {cashScoped && row.kind !== "crypto" && row.kind !== "manual" ? (
+              {onManage && cashScoped && row.kind !== "crypto" && row.kind !== "manual" ? (
                 <button
                   type="button"
                   onClick={onManage}
@@ -166,7 +166,7 @@ export function AccountDrawer({
                   {t("accountDrawer.editCash")}
                 </button>
               ) : null}
-              {row.kind === "crypto" ? (
+              {onManage && row.kind === "crypto" ? (
                 <button
                   type="button"
                   onClick={onManage}
@@ -175,7 +175,7 @@ export function AccountDrawer({
                   {t("accountDrawer.editCrypto")}
                 </button>
               ) : null}
-              {row.kind === "manual" ? (
+              {onManage && row.kind === "manual" ? (
                 <button
                   type="button"
                   onClick={onManage}

@@ -1,9 +1,12 @@
 import { useI18n } from "../i18n";
 
 export function EmptyState({
+  canEdit,
   onCreate,
   kind = "positions",
 }: {
+  /** Someone who may only read is not told to add something. */
+  canEdit: boolean;
   onCreate?: () => void;
   kind?: "positions" | "ledger";
 }) {
@@ -15,7 +18,7 @@ export function EmptyState({
     <section className="rounded-2xl border border-line bg-card px-6 py-8">
       <div className="empty-mark" aria-hidden="true" />
       <h2 className="mt-4 font-serif text-2xl tracking-tight">{title}</h2>
-      <p className="mt-2 max-w-xl text-sm text-muted">{body}</p>
+      {canEdit ? <p className="mt-2 max-w-xl text-sm text-muted">{body}</p> : null}
       {onCreate ? (
         <button
           type="button"

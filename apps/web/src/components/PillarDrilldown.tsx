@@ -31,7 +31,7 @@ export function PillarDrilldown({
   onBack: () => void;
   onOpenAccount: (row: PillarAccountRow) => void;
   onOpenPositions: (accountKey?: string) => void;
-  onImport: (accountKey: string) => void;
+  onImport?: (accountKey: string) => void;
 }) {
   const { t, locale } = useI18n();
   const totals = wealthTotals(dashboard);
@@ -190,7 +190,7 @@ export function PillarDrilldown({
                         >
                           {t("wealthHome.openPositions")}
                         </button>
-                        {row.kind === "broker" ? (
+                        {row.kind === "broker" && onImport ? (
                           <button
                             type="button"
                             onClick={() => onImport(row.accountKey)}

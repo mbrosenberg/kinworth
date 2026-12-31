@@ -43,6 +43,8 @@ date,free_assets,pillar_3a,pillar_2
 
 or only `date,total_net_worth`. Two more columns are optional: `owner` with the name of a person, and `note`. The result says how many rows were skipped because they could not be read.
 
+The [export](export.md) writes transactions and net worth in these formats, so both files can be imported again.
+
 ## Another format
 
 A parser is one file in [`crates/kinworth-core/src/broker`](../crates/kinworth-core/src/broker). It turns the export into normalized transactions, and everything after that is shared. Please open an issue first, and use made-up data in the fixture.

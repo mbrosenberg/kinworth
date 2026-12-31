@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import { CashflowDrawers } from "./app/CashflowDrawers";
 import { CashflowPage } from "./app/CashflowPage";
+import { ExportDrawer } from "./app/ExportDrawer";
 import { HistoryPage } from "./app/HistoryPage";
 import { ImportDrawer } from "./app/ImportDrawer";
 import { LedgerDrawer } from "./app/LedgerDrawer";
@@ -21,7 +22,7 @@ import { useNotice } from "./app/useNotice";
 import { usePasswordChange } from "./app/usePasswordChange";
 import { usePersonFilter } from "./app/usePersonFilter";
 import { usePositionEdits } from "./app/usePositionEdits";
-import { useSession } from "./app/useSession";
+import { useSession, type Session } from "./app/useSession";
 import { WealthSubpage } from "./app/WealthSubpage";
 import { AccountDrawer } from "./components/AccountDrawer";
 import { BottomNav } from "./components/BottomNav";
@@ -41,11 +42,22 @@ import { WealthHome } from "./components/WealthHome";
 import { useI18n } from "./i18n";
 import { currentMonthName, monthlyUpdateOpen } from "./monthlyUpdate";
 import { groupPillars, positionQuery, wealthTotals } from "./pillars";
+import { readOwnHorizon, writeOwnHorizon } from "./projectionAssumptions";
 import type { Dashboard } from "./types";
 
 export function App() {
+  const session = useSession();
+  return session.step === null ? <SignedInApp session={session} /> : <SignInScreen session={session} />;
+}
+
+/**
+ * The app behind the sign-in card. It starts anew with each session, so nobody
+ * finds the open pages, forms, or notices of the person before.
+ */
+function SignedInApp({ session }: { session: Session }) {
   const { t } = useI18n();
   const [manageOpen, setManageOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [assumptionsOpen, setAssumptionsOpen] = useState(false);
   const nav = useNavigation();
   const { view, wealthPane, setWealthPane } = nav;
@@ -53,11 +65,10 @@ export function App() {
   const notices = useNotice();
   const { notice, setNotice } = notices;
 
-  // The hooks below run their effects in this order: sign in, load the book,
-  // then follow it with the import account, the person, and the open details.
+  // The hooks below run their effects in this order: load the book, then follow
+  // it with the import account, the person, and the open details.
   const book = useBook();
   const { dashboard, cashflow } = book;
-  const session = useSession({ closeBook: book.close, clearNotice: () => setNotice(null) });
   useBookLoad(session, book, notices);
   const importAccount = useImportAccount(dashboard);
   const { person, visibleDashboard, changePerson } = usePersonFilter(dashboard);
@@ -81,9 +92,9 @@ export function App() {
   const cashflowEdits = useCashflowEdits(ledger, cashflow);
   const positionEdits = usePositionEdits(ledger, details, edits);
 
-  if (session.step !== null) {
-    return <SignInScreen session={session} />;
-  }
+  // A viewer gets no actions that change something. The views leave out what
+  // they are not handed, and the server refuses it either way.
+  const { canEdit } = session;
 
   /** Switch the main tab and close leftover position or account overlays. */
   function navigateToView(next: DashboardView) {
@@ -118,7 +129,7 @@ export function App() {
         detail={detail}
         dashboard={dashboard}
         aliases={details.aliases}
-        edits={positionEdits}
+        edits={canEdit ? positionEdits : null}
         onManage={manageFromDetail}
         onDeleted={onDeleted}
         onBack={onBack}
@@ -172,7 +183,7 @@ export function App() {
           totals={totals}
           book={book}
           depot={depot}
-          jobs={jobs}
+          jobs={canEdit ? jobs : null}
           editing={ledger.pending}
           onBack={() => setWealthPane("home")}
         />
@@ -190,7 +201,7 @@ export function App() {
           onBack={() => setWealthPane("home")}
           onOpenAccount={details.openAccount}
           onOpenPositions={(accountKey) => nav.openPositions(accountKey ?? null)}
-          onImport={csvImport.show}
+          onImport={canEdit ? csvImport.show : undefined}
         />
       );
     }
@@ -199,14 +210,16 @@ export function App() {
         dashboard={visibleDashboard}
         totals={totals}
         wealth={book.wealth}
-        monthlyOpen={monthlyUpdateOpen(book.history)}
+        monthlyOpen={canEdit && monthlyUpdateOpen(book.history)}
         monthLabel={currentMonthName(t)}
         onOpenBucket={setWealthPane}
         onOpenPositions={() => nav.openPositions(null)}
         onOpenHistory={() => setWealthPane("history")}
-        onImport={() => csvImport.show()}
-        onManual={() => setWealthPane("manuals")}
-        onMonthly={() => setWealthPane("history")}
+        {...(canEdit && {
+          onImport: () => csvImport.show(),
+          onManual: () => setWealthPane("manuals"),
+          onMonthly: () => setWealthPane("history"),
+        })}
       />
     );
   }
@@ -233,21 +246,25 @@ export function App() {
             personFilter={person}
             assumptionsOpen={assumptionsOpen}
             onAssumptionsOpen={setAssumptionsOpen}
-            loadHorizon={() =>
-              session.clientRef.current?.loadProjectionHorizon() ??
-              Promise.resolve({ horizonYears: 5, persisted: false })
-            }
+            loadHorizon={async () => {
+              const own = canEdit ? null : readOwnHorizon();
+              return own ?? session.clientRef.current?.loadProjectionHorizon() ?? { horizonYears: 5, persisted: false };
+            }}
             saveHorizon={async (horizonYears) => {
-              await session.clientRef.current?.saveProjectionHorizon(horizonYears);
+              if (canEdit) {
+                await session.clientRef.current?.saveProjectionHorizon(horizonYears);
+              } else {
+                writeOwnHorizon(horizonYears);
+              }
             }}
           />
         ) : view === "cashflow" && cashflow ? (
-          <CashflowPage cashflow={cashflow} personFilter={person} edits={cashflowEdits} />
+          <CashflowPage cashflow={cashflow} personFilter={person} edits={canEdit ? cashflowEdits : null} />
         ) : (
           <>
-            {visibleDashboard.accounts.length === 0 ? <EmptyState kind="ledger" onCreate={openManage} /> : null}
+            {visibleDashboard.accounts.length === 0 ? <EmptyState kind="ledger" canEdit={canEdit} onCreate={canEdit ? openManage : undefined} /> : null}
             {renderWealth(dashboard, visibleDashboard)}
-            {!visibleDashboard.hasTransactions ? <EmptyState /> : null}
+            {!visibleDashboard.hasTransactions ? <EmptyState canEdit={canEdit} /> : null}
           </>
         )}
       </div>
@@ -269,8 +286,9 @@ export function App() {
         fallbackQuoteCount={dashboard?.fallbackQuoteCount ?? 0}
         onView={navigateToView}
         onPersonFilter={changePerson}
-        onRefresh={() => void jobs.refreshMarket()}
-        onManage={openManage}
+        onRefresh={canEdit ? () => void jobs.refreshMarket() : undefined}
+        onManage={canEdit ? openManage : undefined}
+        onExport={session.preview ? undefined : () => setExportOpen(true)}
         onSettings={session.isAdmin ? () => navigateToView("settings") : undefined}
         onLogout={session.canSignOut ? () => void session.signOut() : undefined}
         onLockVault={lockVault}
@@ -292,6 +310,7 @@ export function App() {
       <QuoteStatusBanners
         refresh={notice?.kind === "refreshed" ? { banner: notice.banner, report: notice.report } : null}
         unpricedCount={ready && view === "wealth" ? visibleDashboard.unpricedOpenCount : 0}
+        canEdit={canEdit}
         onDismissRefresh={() => setNotice(null)}
       />
       <NoticeBanner notice={notice?.kind === "refreshed" ? null : notice} onRetry={session.reconnect} />
@@ -348,6 +367,7 @@ export function App() {
       />
       <CashflowDrawers cashflow={cashflow} edits={cashflowEdits} />
       <ImportDrawer csvImport={csvImport} dashboard={dashboard} />
+      <ExportDrawer open={exportOpen} onClose={() => setExportOpen(false)} dashboard={dashboard} />
       {accountRow && visibleDashboard ? (
         <AccountDrawer
           dashboard={visibleDashboard}
@@ -360,13 +380,15 @@ export function App() {
           depotRefreshing={accountDepot.refreshing}
           pendingPillar2={ledger.pending}
           onDepotFilters={accountDepot.changeFilters}
-          onRefreshDepot={accountDepot.refresh}
-          onSavePillar2Entry={edits.savePillar2Entry}
-          onDeletePillar2Entry={(accountKey, year) => void edits.deletePillar2Entry(accountKey, year)}
+          {...(canEdit && {
+            onRefreshDepot: accountDepot.refresh,
+            onSavePillar2Entry: edits.savePillar2Entry,
+            onDeletePillar2Entry: (accountKey, year) => void edits.deletePillar2Entry(accountKey, year),
+            onManage: manageFromDetail,
+          })}
           onClose={details.closeAccount}
           onBack={details.closePosition}
           onOpenPosition={(position) => void details.openPosition(positionQuery(position), true)}
-          onManage={manageFromDetail}
         >
           {details.fromAccount ? renderOpenPosition(details.leaveAccountOrigin, details.closePosition) : null}
         </AccountDrawer>

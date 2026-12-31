@@ -36,6 +36,7 @@ services:
       # KINWORTH_OIDC_ALLOWED_EMAILS: "person@example.com"
       # KINWORTH_OIDC_ADMIN_GROUPS: "kinworth-admins"
       # KINWORTH_OIDC_MEMBER_GROUPS: "kinworth-users"
+      # KINWORTH_OIDC_VIEWER_GROUPS: "kinworth-viewers"
       # KINWORTH_OIDC_SCOPES: "openid profile email groups"
     restart: unless-stopped
 

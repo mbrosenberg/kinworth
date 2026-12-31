@@ -66,6 +66,9 @@ pub use projection::{
     ProjectionHorizonView,
 };
 
+mod export;
+pub use export::{export_file, export_transactions, CsvExport};
+
 /// Stored account key for free assets. The on-screen label comes from translations.
 pub const FREE_ASSETS_ACCOUNT: &str = "Freies";
 /// Stored account key for pillar 3a. The on-screen label comes from translations.

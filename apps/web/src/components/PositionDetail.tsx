@@ -36,10 +36,11 @@ export function PositionDetail({
   portfolioIsins?: string[];
   accounts?: AccountSnapshot[];
   members?: FamilyMember[];
-  onEdit: () => void;
-  onDelete: () => void;
-  onSaveTicker: (symbol: string, exchange: string, currency: string) => void;
-  onSavePrice: (price: string, currency: string, date: string) => void;
+  /** Without these, the detail is for reading only. */
+  onEdit?: () => void;
+  onDelete?: () => void;
+  onSaveTicker?: (symbol: string, exchange: string, currency: string) => void;
+  onSavePrice?: (price: string, currency: string, date: string) => void;
   onClearPrice?: () => void;
   onSaveAlias?: (toIsin: string, note: string) => void;
   onDeleteAlias?: (fromIsin: string) => void;
@@ -60,8 +61,8 @@ export function PositionDetail({
   const [successor, setSuccessor] = useState("");
   const [aliasNote, setAliasNote] = useState("");
   const [aliasInvalid, setAliasInvalid] = useState(false);
-  const showTicker = detail.kind === "security";
-  const showPrice = detail.kind === "security" || detail.kind === "crypto";
+  const isSecurity = detail.kind === "security";
+  const isPriced = isSecurity || detail.kind === "crypto";
   const incoming = incomingAliases(aliases, detail.instrument);
   const choices = successorChoices(portfolioIsins, detail.instrument);
   const [aliasOpen, setAliasOpen] = useState(incoming.length > 0);
@@ -88,7 +89,11 @@ export function PositionDetail({
             : `${formatAccountKeyLabel(accounts, detail.accountKey, detail.accountName, members, locale)} · ${detail.nativeCurrency}`}
         </p>
       </div>
-      {detail.missingPrice ? <p className="text-sm text-gold">{t("detail.missingPrice")}</p> : null}
+      {detail.missingPrice ? (
+        <p className="text-sm text-gold">
+          {t("detail.missingPrice")} {onSaveTicker ? t("detail.missingPriceFix") : null}
+        </p>
+      ) : null}
       {detail.missingFx ? <p className="text-sm text-gold">{t("detail.missingFx")}</p> : null}
       {detail.figuresIncomplete ? (
         <p className="text-sm text-gold">
@@ -133,7 +138,7 @@ export function PositionDetail({
           value={detail.portfolioWeightPct === null ? null : formatPercent(locale, detail.portfolioWeightPct)}
         />
       </dl>
-      {showTicker ? (
+      {isSecurity && onSaveTicker ? (
         <form
           className="space-y-3 rounded-2xl border border-line bg-sand/40 p-4"
           onSubmit={(event) => {
@@ -184,7 +189,7 @@ export function PositionDetail({
           </button>
         </form>
       ) : null}
-      {showPrice ? (
+      {isPriced && onSavePrice ? (
         <form
           className="space-y-3 rounded-2xl border border-line bg-sand/40 p-4"
           onSubmit={(event) => {
@@ -252,7 +257,7 @@ export function PositionDetail({
           </button>
         </form>
       ) : null}
-      {showTicker ? (
+      {isSecurity && onSaveAlias ? (
         <section className="space-y-3 rounded-2xl border border-line bg-sand/40 p-4">
           <button
             type="button"
@@ -275,7 +280,7 @@ export function PositionDetail({
                     return;
                   }
                   setAliasInvalid(false);
-                  onSaveAlias?.(next, aliasNote.trim());
+                  onSaveAlias(next, aliasNote.trim());
                 }}
               >
                 <label className="block text-sm">
@@ -338,7 +343,7 @@ export function PositionDetail({
           ) : null}
         </section>
       ) : null}
-      {detail.editable ? (
+      {detail.editable && onEdit && onDelete ? (
         <div className="flex gap-2">
           <button type="button" onClick={onEdit} className="min-h-11 rounded-xl bg-pine-fill px-3 py-2 text-sm font-semibold text-white">
             {t("detail.edit")}

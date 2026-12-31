@@ -17,6 +17,7 @@ use rust_decimal::Decimal;
 
 use crate::accounts::{list_ledger_accounts, CATEGORY_PILLAR3A};
 use crate::crypto::list_crypto_holdings;
+use crate::csv_text::restore_csv_text;
 use crate::db_util::{column_exists, parse_date, parse_decimal, timestamp};
 use crate::decimal_util::{canonical_decimal, parse_localized_decimal};
 use crate::error::{Error, Result};
@@ -1094,8 +1095,9 @@ fn import_history_row(
             ))
         }
     };
-    let owner_id = resolve_history_owner(field_opt(record, owner_idx), members)?;
-    let note = clean_note(field_opt(record, note_idx));
+    let owner = field_opt(record, owner_idx).map(restore_csv_text);
+    let owner_id = resolve_history_owner(owner.as_deref(), members)?;
+    let note = clean_note(field_opt(record, note_idx).map(restore_csv_text).as_deref());
     let snapshot = NetWorthSnapshot {
         snapshot_date: date,
         base_currency: base.to_string(),

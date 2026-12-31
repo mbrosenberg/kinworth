@@ -1,3 +1,5 @@
+import { isRole, type Role } from "./roles";
+
 export type VaultState = "needs_setup" | "locked" | "unlocked";
 
 export type VaultKeyMode = "local_password" | "openbao_kms";
@@ -6,7 +8,7 @@ export interface SessionUser {
   id: string;
   username: string;
   displayName: string;
-  role: "admin" | "member";
+  role: Role;
   authMode: "local" | "oidc" | "both";
   email: string | null;
 }
@@ -29,7 +31,7 @@ export function parseSessionUser(value: unknown): SessionUser | null {
     return null;
   }
   const record = value as Record<string, unknown>;
-  const role = record.role === "admin" || record.role === "member" ? record.role : null;
+  const role = isRole(record.role) ? record.role : null;
   const authMode =
     record.authMode === "local" || record.authMode === "oidc" || record.authMode === "both"
       ? record.authMode

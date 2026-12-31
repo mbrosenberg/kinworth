@@ -30,6 +30,7 @@ pub(crate) struct ProviderBody {
     client_secret: String,
     admin_groups: Vec<String>,
     member_groups: Vec<String>,
+    viewer_groups: Vec<String>,
     allowed_emails: Vec<String>,
 }
 
@@ -154,6 +155,7 @@ fn provider_changes(before: &RuntimeSettings, after: &RuntimeSettings) -> Change
     changes.field("client_secret", before.client_secret, after.client_secret);
     changes.field("admin_groups", before.admin_groups, after.admin_groups);
     changes.field("member_groups", before.member_groups, after.member_groups);
+    changes.field("viewer_groups", before.viewer_groups, after.viewer_groups);
     changes.field(
         "allowed_emails",
         before.allowed_emails,
@@ -187,6 +189,7 @@ fn provider_from(state: &AppState, body: ProviderBody) -> ApiResult<OidcConfig> 
         client_secret,
         admin_groups: body.admin_groups,
         member_groups: body.member_groups,
+        viewer_groups: body.viewer_groups,
         allowed_emails: body.allowed_emails,
     })
     .map_err(config_error)?;

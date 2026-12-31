@@ -16,6 +16,7 @@ mod cash;
 mod cashflow;
 mod crypto;
 mod crypto_price;
+mod csv_text;
 mod currency;
 mod db_util;
 mod decimal_util;
@@ -104,6 +105,7 @@ pub use crypto_price::{
     fetch_and_store_crypto_price, parse_binance_price, parse_coingecko_price, parse_kraken_price,
     BINANCE_SOURCE, COINGECKO_SOURCE, KRAKEN_SOURCE,
 };
+pub use csv_text::{protect_csv_text, restore_csv_text};
 pub use currency::{crypto_instrument_id, normalize_crypto_symbol, CRYPTO_INSTRUMENT_PREFIX};
 pub use decimal_util::{canonical_decimal, parse_localized_decimal};
 pub use depot_history::{
@@ -230,7 +232,7 @@ pub use users::{
     list_users, provision_oidc_admin, provision_oidc_user, replace_household_password,
     set_user_password, sync_oidc_role, touch_login, update_user, verify_password, OidcRoleSync,
     SessionUser, User, UserCreate, UserUpdate, AUTH_MODE_BOTH, AUTH_MODE_LOCAL, AUTH_MODE_OIDC,
-    BOOTSTRAP_ADMIN_DISPLAY_NAME, BOOTSTRAP_ADMIN_USERNAME, ROLE_ADMIN, ROLE_MEMBER,
+    BOOTSTRAP_ADMIN_DISPLAY_NAME, BOOTSTRAP_ADMIN_USERNAME, ROLE_ADMIN, ROLE_MEMBER, ROLE_VIEWER,
 };
 pub use wealth_history::{
     list_wealth_history, list_wealth_history_on, WealthGap, WealthGapKind, WealthHistory,

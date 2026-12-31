@@ -18,8 +18,11 @@ Every person can have a user with a password of their own. Administrators add th
 | --- | --- |
 | Administrator | See and change the ledger, manage users, settings, key management, and backups |
 | Member | See and change the ledger |
+| Viewer | See the ledger, and nothing else |
 
 Everyone who can sign in sees the whole household. The person filter is a view and not a permission.
+
+A viewer cannot import, update prices, lock the vault, or change the household password. The server refuses every request that would change something, whatever the browser shows. Do not give a viewer the household password: it opens the ledger as the administrator.
 
 The [audit log](audit-log.md) shows administrators who signed in and who changed a user.
 
@@ -36,7 +39,7 @@ Kinworth supports OpenID Connect, for example with Pocket ID, Keycloak, Authenti
 
 The provider is stored in the encrypted ledger, and its secret is never shown again. If you change the issuer, the internal issuer, or the client ID, enter the secret again. A changed provider or changed groups sign out everyone who came in through SSO, except for you.
 
-**With groups**, the identity provider decides at every sign-in. Someone in an admin group is an administrator, someone in a member group is a member, and everyone else is turned away, even with an existing user. The last active administrator is never demoted. The provider has to send a `groups` claim with the names of the groups. In Keycloak, add a client scope named `groups` with a group mapper for that.
+**With groups**, the identity provider decides at every sign-in. Someone in an admin group is an administrator, someone in a member group is a member, someone in a viewer group is a viewer, and everyone else is turned away, even with an existing user. With several groups, the strongest role counts. The last active administrator is never demoted. The provider has to send a `groups` claim with the names of the groups. In Keycloak, add a client scope named `groups` with a group mapper for that.
 
 **With a list**, the allowed email addresses under **More settings** name the people. They become administrators at their first sign-in. An email address only counts when the provider sends `email_verified: true`. To remove a person, take them off the list, and then delete their user. The list only decides who gets a new user, so an existing user can still sign in without being on it. A deleted user who is still on the list comes back at the next sign-in.
 
@@ -47,7 +50,7 @@ You do not have to create anyone. A user appears at the first sign-in, with the 
 - through the username, if groups decide who may sign in and the user has no email address,
 - or through the email address, if the provider has verified it.
 
-A prepared administrator is only linked by username when the provider's groups make this person an administrator too. To link an existing user with a password, choose **SSO + local** and enter the email address.
+A prepared user gets the role that the groups say, whatever you chose. A prepared administrator is only linked by username when the provider's groups make this person an administrator too. To link an existing user with a password, choose **SSO + local** and enter the email address.
 
 Kinworth asks the provider when somebody signs in, and not in between. So a person who leaves a group keeps an open session until it ends. Delete the user in Kinworth to sign them out at once.
 
@@ -69,6 +72,7 @@ KINWORTH_OIDC_CLIENT_ID: "kinworth"
 KINWORTH_OIDC_CLIENT_SECRET: "<secret>"
 KINWORTH_OIDC_ADMIN_GROUPS: "kinworth-admins"
 KINWORTH_OIDC_MEMBER_GROUPS: "kinworth-users"
+KINWORTH_OIDC_VIEWER_GROUPS: "kinworth-viewers"
 ```
 
 The server does not start with an incomplete set. If the ledger already existed, turn on **Enable SSO sign-in** under **Settings → SSO / OIDC** as well. [Configuration](configuration.md#single-sign-on) lists all variables.

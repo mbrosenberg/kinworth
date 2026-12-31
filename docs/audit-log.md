@@ -1,6 +1,6 @@
 # Audit log
 
-Kinworth records who signs in, who changes users or settings, and who downloads a backup. Administrators read the log under **Settings → Audit log**. It is stored in the encrypted ledger, and the server writes every event to its own log as well.
+Kinworth records who signs in, who changes users or settings, and who downloads a backup or an export. Administrators read the log under **Settings → Audit log**. It is stored in the encrypted ledger, and the server writes every event to its own log as well.
 
 ## What is recorded
 
@@ -20,6 +20,7 @@ Kinworth records who signs in, who changes users or settings, and who downloads 
 | `openbao_enabled`, `openbao_disabled` | Change of the key management |
 | `backup_created` | A backup was written to the backup folder. Every night the server does this without a user. |
 | `backup_downloaded` | An administrator downloaded a backup |
+| `data_exported` | Somebody downloaded a CSV file with data from the ledger |
 | `statement_imported`, `history_imported` | Import of a file |
 | `account_deleted` | An account was deleted, alone or with its institution |
 
@@ -67,7 +68,7 @@ Docker keeps container logs without a limit by default. Anyone who can reach the
 
 As a service, the lines are in the journal: `journalctl -u kinworth -o cat`.
 
-Useful alerts are `sign_in_blocked`, `recovery_key_used`, `backup_downloaded`, and `user_changed` with `role=member->admin`.
+Useful alerts are `sign_in_blocked`, `recovery_key_used`, `backup_downloaded`, `data_exported`, and `user_changed` with `role=member->admin`.
 
 ## API
 

@@ -342,6 +342,35 @@ async fn backups_and_their_settings_are_recorded() {
 }
 
 #[tokio::test]
+async fn exports_are_recorded() {
+    server_log();
+    let (_dir, state) = setup_state();
+    let cookie = setup_admin(&state).await;
+    let depot = json!({ "name": "Exported depot", "kind": "broker" });
+    change(&state, "POST", "/api/accounts", depot, &cookie).await;
+    for (file, expected) in [
+        ("cash", StatusCode::OK),
+        ("unknown", StatusCode::NOT_FOUND),
+        ("transactions?accountKey=Exported%20depot", StatusCode::OK),
+    ] {
+        let request = Request::get(format!("/api/export/{file}"))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let answer = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), expected, "{file}");
+    }
+    assert_eq!(
+        summary(&state, &cookie).await.split_off(1),
+        [
+            "admin data_exported success - file=cash",
+            "admin data_exported success Exported depot file=transactions",
+        ]
+    );
+    assert!(!logged_text().contains("Exported depot"));
+}
+
+#[tokio::test]
 async fn ledger_names_are_stored_but_not_written_to_the_server_log() {
     server_log();
     let (_dir, state) = setup_state();

@@ -14,7 +14,7 @@ use rusqlite::{params, Connection};
 fn fresh_database_is_schema_19_with_seeded_categories() {
     let path = tempfile_dir("fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
     assert_eq!(count(&conn, "cashflow_categories"), 14);
     assert_eq!(count(&conn, "recurring_savings"), 0);
     assert!(column_exists(&conn, "member_incomes", "monthly_allowance"));
@@ -90,7 +90,7 @@ fn migrates_schema_v18_without_losing_cashflow_rows() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 23);
+    assert_eq!(schema_version(&conn), 24);
     let expenses = list_recurring_expenses(&conn).unwrap();
     assert_eq!(expenses.len(), 1);
     assert_eq!(expenses[0].id, 7);

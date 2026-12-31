@@ -39,6 +39,7 @@ function renderBanners(refreshReport: RefreshReport | null, unpricedCount: numbe
       createElement(QuoteStatusBanners, {
         refresh,
         unpricedCount,
+        canEdit: true,
         onDismissRefresh: () => undefined,
       }),
     ),

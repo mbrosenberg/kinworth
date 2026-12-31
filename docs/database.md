@@ -26,6 +26,7 @@ Before a migration, the server writes a copy of the old ledger to `kinworth.db.b
 | 21 | Makes tax a first-class cash-flow kind. Existing `Steuern` categories and their entries move in place from savings or expenses, and a default tax category is seeded when none exists. |
 | 22 | Adds `account_cash_history` with dated balances per account and currency, and `historical_coverage`, which records how far back each cached series was requested. Each current balance becomes the first entry, dated to the day it was last changed. |
 | 23 | Removes the cached daily closes in pounds once. Earlier builds divided all of them by 100, also those quoted in pounds. The next refresh of the depot history fetches them again. |
+| 24 | Accepts the role `viewer`. The `users` table is rebuilt for that, and every user is copied unchanged with its password, its SSO link, and its dates. |
 
 ## Upgrades that are not tied to a version
 

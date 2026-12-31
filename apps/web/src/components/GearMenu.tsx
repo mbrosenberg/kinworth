@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 
 import { useI18n } from "../i18n";
+import { ROLE_LABELS } from "../roles";
 import type { SessionUser } from "../runtime";
 import { formatZurichClock } from "../timezone";
 import { LanguageToggle } from "./LanguageToggle";
@@ -13,6 +14,7 @@ export function GearMenu({
   quotesLive,
   onRefresh,
   onManage,
+  onExport,
   onSettings,
   onLockVault,
   onLogout,
@@ -22,8 +24,10 @@ export function GearMenu({
   lastMarketRefreshAt: string | null;
   pendingRefresh: boolean;
   quotesLive: boolean;
-  onRefresh: () => void;
-  onManage: () => void;
+  /** Left out for someone who may only read, like `onManage` and `onLockVault`. */
+  onRefresh?: () => void;
+  onManage?: () => void;
+  onExport?: () => void;
   onSettings?: () => void;
   onLockVault?: () => void;
   onLogout?: () => void;
@@ -63,7 +67,7 @@ export function GearMenu({
           id={menuId}
           role="dialog"
           aria-label={t("header.gearMenu")}
-          className="fixed inset-x-3 top-[calc(env(safe-area-inset-top)+4.25rem)] z-50 rounded-[22px] border border-line bg-card p-4 shadow-lg md:absolute md:inset-x-auto md:right-0 md:top-auto md:mt-2 md:w-[min(22rem,calc(100vw-1.5rem))]"
+          className="fixed inset-x-3 top-[calc(env(safe-area-inset-top)+4.25rem)] z-50 max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-5rem)] overflow-y-auto overscroll-contain rounded-[22px] border border-line bg-card p-4 shadow-lg md:absolute md:inset-x-auto md:right-0 md:top-auto md:mt-2 md:w-[min(22rem,calc(100vw-1.5rem))]"
         >
           <div className="mb-3 flex items-start justify-between gap-3">
             {user ? (
@@ -71,7 +75,7 @@ export function GearMenu({
                 <p className="truncate font-serif text-xl tracking-tight text-ink">{user.displayName}</p>
                 <p className="mt-1 break-all text-sm text-muted">{user.email ?? t("header.emailMissing")}</p>
                 <span className="mt-2 inline-flex rounded-full bg-sand px-2 py-1 text-xs font-semibold text-ink">
-                  {user.role === "admin" ? t("auth.roleAdmin") : t("auth.roleMember")}
+                  {t(ROLE_LABELS[user.role])}
                 </span>
               </div>
             ) : (
@@ -90,16 +94,18 @@ export function GearMenu({
             <span className={`h-2 w-2 rounded-full ${quotesLive ? "bg-pine-fill" : "bg-gold"}`} />
             {time ? t("header.quotesLive", { time }) : t("header.quotesMissing")}
           </p>
-          <button
-            type="button"
-            disabled={pendingRefresh}
-            onClick={() => {
-              onRefresh();
-            }}
-            className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-line bg-sand/50 px-3 py-2 text-sm font-semibold text-ink hover:bg-sand disabled:opacity-60"
-          >
-            {pendingRefresh ? t("header.refreshing") : t("header.refresh")}
-          </button>
+          {onRefresh ? (
+            <button
+              type="button"
+              disabled={pendingRefresh}
+              onClick={() => {
+                onRefresh();
+              }}
+              className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-line bg-sand/50 px-3 py-2 text-sm font-semibold text-ink hover:bg-sand disabled:opacity-60"
+            >
+              {pendingRefresh ? t("header.refreshing") : t("header.refresh")}
+            </button>
+          ) : null}
           <div className="mt-4 flex items-center justify-between gap-3">
             <p className="text-sm font-semibold">{t("theme.label")}</p>
             <ThemeToggle />
@@ -108,17 +114,32 @@ export function GearMenu({
             <p className="text-sm font-semibold">{t("language.label")}</p>
             <LanguageToggle />
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setOpen(false);
-              onManage();
-            }}
-            className="mt-3 flex min-h-11 w-full items-center justify-between rounded-xl px-1 py-2 text-left text-sm font-semibold text-ink hover:bg-sand"
-          >
-            <span>{t("header.manage")}</span>
-            <span aria-hidden="true">›</span>
-          </button>
+          {onManage ? (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onManage();
+              }}
+              className="mt-3 flex min-h-11 w-full items-center justify-between rounded-xl px-1 py-2 text-left text-sm font-semibold text-ink hover:bg-sand"
+            >
+              <span>{t("header.manage")}</span>
+              <span aria-hidden="true">›</span>
+            </button>
+          ) : null}
+          {onExport ? (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onExport();
+              }}
+              className="flex min-h-11 w-full items-center justify-between rounded-xl px-1 py-2 text-left text-sm font-semibold text-ink hover:bg-sand"
+            >
+              <span>{t("export.title")}</span>
+              <span aria-hidden="true">›</span>
+            </button>
+          ) : null}
           {onSettings ? (
             <button
               type="button"

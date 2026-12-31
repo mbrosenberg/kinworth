@@ -347,7 +347,7 @@ fn migrates_schema_v9_to_v11_without_losing_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 23);
+    assert_eq!(version, 24);
     assert_preserved(&conn);
     upsert_isin_alias(&conn, "IE00SYNTH001", "IE00SYNTH002", Some("fund merger")).unwrap();
     assert_eq!(kinworth_core::list_isin_aliases(&conn).unwrap().len(), 1);
@@ -378,7 +378,7 @@ fn migrates_schema_v10_to_v11_and_keeps_isin_aliases() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 23);
+    assert_eq!(version, 24);
     assert_preserved(&conn);
     let aliases = kinworth_core::list_isin_aliases(&conn).unwrap();
     assert_eq!(aliases.len(), 1);

@@ -19,6 +19,7 @@ export function Header({
   onPersonFilter,
   onRefresh,
   onManage,
+  onExport,
   onSettings,
   onLogout,
   onLockVault,
@@ -33,8 +34,9 @@ export function Header({
   fallbackQuoteCount?: number;
   onView: (view: DashboardView) => void;
   onPersonFilter: (ownerId: number | null) => void;
-  onRefresh: () => void;
-  onManage: () => void;
+  onRefresh?: () => void;
+  onManage?: () => void;
+  onExport?: () => void;
   onSettings?: () => void;
   onLogout?: () => void;
   onLockVault?: () => void;
@@ -79,6 +81,7 @@ export function Header({
             quotesLive={quotesLive}
             onRefresh={onRefresh}
             onManage={onManage}
+            onExport={onExport}
             onSettings={onSettings}
             onLockVault={onLockVault}
             onLogout={onLogout}

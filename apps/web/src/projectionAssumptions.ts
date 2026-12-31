@@ -9,6 +9,7 @@ import {
 } from "./lib/projection";
 
 export const PROJECTION_ASSUMPTIONS_STORAGE_KEY = "kinworth-projection-assumptions";
+const OWN_HORIZON_STORAGE_KEY = "kinworth-projection-horizon";
 
 export interface ProjectionHorizonState {
   horizonYears: number;
@@ -54,6 +55,29 @@ export function writeProjectionAssumptions(
     storage.setItem(projectionAssumptionsKey(scope), JSON.stringify(mergeProjectionAssumptions(assumptions)));
   } catch {
     // Ignore quota or private-mode failures; the in-memory values still apply.
+  }
+}
+
+/** The horizon that someone who may only read chose in this browser, for every person view. */
+export function readOwnHorizon(
+  storage: Pick<Storage, "getItem"> | null = defaultStorage(),
+): ProjectionHorizonState | null {
+  try {
+    const horizonYears = Number(storage?.getItem(OWN_HORIZON_STORAGE_KEY));
+    return Number.isInteger(horizonYears) && horizonYears > 0 ? { horizonYears, persisted: true } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeOwnHorizon(
+  horizonYears: number,
+  storage: Pick<Storage, "setItem"> | null = defaultStorage(),
+): void {
+  try {
+    storage?.setItem(OWN_HORIZON_STORAGE_KEY, String(horizonYears));
+  } catch {
+    // Ignore quota or private-mode failures; the open board still keeps the choice.
   }
 }
 

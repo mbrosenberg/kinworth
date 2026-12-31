@@ -311,6 +311,8 @@ describe("wealth redesign", () => {
     assert.match(html, new RegExp(de.theme.dark));
     assert.match(html, /Verwalten/);
     assert.match(html, /Darstellung/);
+    // On a small phone the last row must stay in reach.
+    assert.match(html, /max-h-\[calc\(100dvh[^"]*overflow-y-auto/);
     assert.doesNotMatch(html, /Sicherheit &amp; Tresor sperren/);
   });
 

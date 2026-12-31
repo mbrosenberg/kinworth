@@ -84,6 +84,7 @@ An importer for your broker's export is a good first contribution. [Contributing
 | [Sign-in](docs/sign-in.md) | Passwords, users, and single sign-on |
 | [OpenBao](docs/openbao.md) | Unlock the ledger without a password after a restart |
 | [Import](docs/import.md) | File formats and duplicates |
+| [Export](docs/export.md) | Your data as CSV files |
 | [Prices and history](docs/prices.md) | Where the numbers come from |
 | [Database](docs/database.md) | Schema versions and upgrades |
 | [Development](docs/development.md) | Architecture, tests, command line, and releases |

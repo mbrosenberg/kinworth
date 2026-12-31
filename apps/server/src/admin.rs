@@ -80,6 +80,7 @@ struct SettingsView {
     client_id: Option<String>,
     oidc_admin_groups: Vec<String>,
     oidc_member_groups: Vec<String>,
+    oidc_viewer_groups: Vec<String>,
     oidc_allowed_emails: Vec<String>,
     oidc_group_mapping: bool,
 }
@@ -428,6 +429,7 @@ pub(crate) fn settings_view(state: &AppState, headers: &HeaderMap) -> impl Seria
         client_id: None,
         oidc_admin_groups: Vec::new(),
         oidc_member_groups: Vec::new(),
+        oidc_viewer_groups: Vec::new(),
         oidc_allowed_emails: Vec::new(),
         oidc_group_mapping: false,
     };
@@ -439,6 +441,7 @@ pub(crate) fn settings_view(state: &AppState, headers: &HeaderMap) -> impl Seria
         view.client_id = Some(oidc.client_id);
         view.oidc_admin_groups = oidc.admin_groups;
         view.oidc_member_groups = oidc.member_groups;
+        view.oidc_viewer_groups = oidc.viewer_groups;
         view.oidc_allowed_emails = oidc.allowed_emails;
     }
     view

@@ -13,11 +13,14 @@ use serde::Serialize;
 use crate::db_util::timestamp;
 use crate::encryption::{validate_password, MIN_PASSWORD_LEN};
 use crate::error::{Error, Result};
+use crate::storage::atomically;
 
 /// Role that may open `/api/admin/*`.
 pub const ROLE_ADMIN: &str = "admin";
 /// Role with finance access and no admin console.
 pub const ROLE_MEMBER: &str = "member";
+/// Role that sees everything a member sees and changes nothing.
+pub const ROLE_VIEWER: &str = "viewer";
 
 /// Password login only.
 pub const AUTH_MODE_LOCAL: &str = "local";
@@ -36,7 +39,7 @@ CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
     display_name TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+    role TEXT NOT NULL CHECK (role IN ('admin', 'member', 'viewer')),
     auth_mode TEXT NOT NULL CHECK (auth_mode IN ('local', 'oidc', 'both')),
     password_hash TEXT,
     oidc_subject TEXT UNIQUE,
@@ -124,6 +127,39 @@ pub struct UserUpdate {
 pub fn ensure_users_table(conn: &Connection) -> Result<()> {
     conn.execute_batch(USERS_SCHEMA)?;
     Ok(())
+}
+
+/// Rebuild a `users` table from before the viewer role with the current rule.
+///
+/// SQLite cannot change a `CHECK` in place. Every column of every row is copied
+/// as it is, so ids, password hashes, and SSO links stay valid.
+pub(crate) fn ensure_viewer_role(conn: &Connection) -> Result<()> {
+    let stored: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'",
+        [],
+        |row| row.get(0),
+    )?;
+    if stored.contains("'viewer'") {
+        return Ok(());
+    }
+    atomically(conn, |tx| {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_users_oidc_email;
+             ALTER TABLE users RENAME TO users_before_viewer;",
+        )?;
+        tx.execute_batch(USERS_SCHEMA)?;
+        tx.execute_batch(
+            "INSERT INTO users (
+                id, username, display_name, role, auth_mode, password_hash, oidc_subject,
+                oidc_email, is_active, is_break_glass, created_at, updated_at, last_login_at)
+             SELECT id, username, display_name, role, auth_mode, password_hash, oidc_subject,
+                oidc_email, is_active, is_break_glass, created_at, updated_at, last_login_at
+             FROM users_before_viewer
+             ORDER BY rowid;
+             DROP TABLE users_before_viewer;",
+        )?;
+        Ok(())
+    })
 }
 
 /// Seed the break-glass administrator when the table is empty.
@@ -468,8 +504,10 @@ pub fn find_oidc_account(
 /// The username is a weak link, because some providers let people change their
 /// own. So it only counts for an SSO-only user that is not linked yet and has no
 /// email address on file. An administrator is only matched when the provider's
-/// groups make this person one anyway (`role`). Inactive rows are included, so
-/// a deactivated person is turned away and not created again.
+/// groups make this person one anyway (`role`), because the last one keeps that
+/// role even when the groups say otherwise. A member or a viewer always gets the
+/// role of the groups, so a link cannot give anyone more rights. Inactive rows
+/// are included, so a deactivated person is turned away and not created again.
 pub fn find_unlinked_sso_user(
     conn: &Connection,
     username: &str,
@@ -775,6 +813,7 @@ fn normalize_role(raw: &str) -> Result<String> {
     match raw.trim() {
         ROLE_ADMIN => Ok(ROLE_ADMIN.to_string()),
         ROLE_MEMBER => Ok(ROLE_MEMBER.to_string()),
+        ROLE_VIEWER => Ok(ROLE_VIEWER.to_string()),
         other => Err(Error::InvalidUser(format!("unknown role '{other}'"))),
     }
 }
@@ -1053,9 +1092,11 @@ mod tests {
             },
         )
         .unwrap();
-        let skipped = sync_oidc_role(&conn, &oidc_admin.id, ROLE_MEMBER).unwrap();
-        assert!(skipped.demotion_skipped);
-        assert_eq!(skipped.user.role, ROLE_ADMIN);
+        for role in [ROLE_MEMBER, ROLE_VIEWER] {
+            let skipped = sync_oidc_role(&conn, &oidc_admin.id, role).unwrap();
+            assert!(skipped.demotion_skipped);
+            assert_eq!(skipped.user.role, ROLE_ADMIN);
+        }
 
         update_user(
             &conn,
@@ -1066,9 +1107,11 @@ mod tests {
             },
         )
         .unwrap();
-        let synced = sync_oidc_role(&conn, &oidc_admin.id, ROLE_MEMBER).unwrap();
-        assert!(!synced.demotion_skipped);
-        assert_eq!(synced.user.role, ROLE_MEMBER);
+        for role in [ROLE_MEMBER, ROLE_VIEWER, ROLE_ADMIN, ROLE_VIEWER] {
+            let synced = sync_oidc_role(&conn, &oidc_admin.id, role).unwrap();
+            assert!(!synced.demotion_skipped);
+            assert_eq!(synced.user.role, role);
+        }
     }
 
     #[test]
@@ -1105,7 +1148,10 @@ mod tests {
 
         assert_eq!(found("Person.A", ROLE_MEMBER).as_deref(), Some("person.a"));
         assert_eq!(found("person.b", ROLE_ADMIN).as_deref(), Some("person.b"));
-        assert_eq!(found("person.b", ROLE_MEMBER), None);
+        for role in [ROLE_MEMBER, ROLE_VIEWER] {
+            assert_eq!(found("person.b", role), None);
+        }
+        assert_eq!(found("person.a", ROLE_VIEWER).as_deref(), Some("person.a"));
         let others = ["admin", "person.c", "person.d", "person.e", "nobody"];
         assert_eq!(
             others.map(|name| found(name, ROLE_ADMIN)),

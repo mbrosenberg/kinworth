@@ -31,6 +31,14 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "forbidden", "admin access required")
     }
 
+    pub fn read_only() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "read_only",
+            "this account may look at the ledger and not change it",
+        )
+    }
+
     pub fn invalid_password() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
@@ -125,7 +133,8 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "unknown_security"
         | "unknown_isin_alias"
         | "unknown_pillar2_entry"
-        | "unknown_cash_entry" => StatusCode::NOT_FOUND,
+        | "unknown_cash_entry"
+        | "unknown_export" => StatusCode::NOT_FOUND,
         "database" | "unsupported_schema" => StatusCode::INTERNAL_SERVER_ERROR,
         "provider_unavailable" => StatusCode::BAD_GATEWAY,
         "too_many_attempts" => StatusCode::TOO_MANY_REQUESTS,

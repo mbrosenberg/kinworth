@@ -5,6 +5,7 @@
 //! modules below.
 
 mod cashflow;
+mod export;
 mod history;
 mod ledger;
 mod oidc_login;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -50,6 +51,7 @@ use cashflow::{
     save_projection_horizon, update_cashflow_category, update_recurring_expense,
     update_recurring_saving, update_recurring_tax, upsert_member_income,
 };
+use export::{export_file, export_transactions};
 use history::{
     history_status, import_history, list_depot_history, list_history, list_wealth_history,
     record_history_snapshot, refresh_depot_history,
@@ -244,6 +246,8 @@ pub fn app(state: AppState) -> Router {
             "/projection/horizon",
             get(load_projection_horizon).put(save_projection_horizon),
         )
+        .route("/export/transactions", get(export_transactions))
+        .route("/export/{file}", get(export_file))
         .route("/cashflow", get(load_cashflow))
         .route("/cashflow/incomes/{member_id}", put(upsert_member_income))
         .route("/cashflow/expenses", post(create_recurring_expense))
@@ -331,15 +335,38 @@ async fn auth_gate(
         return ApiError::locked(state_name(status.state)).into_response();
     }
     // Loads the user, so a deleted or deactivated account loses access at once.
-    let allowed = if is_admin_api(path) {
-        require_admin(&state, request.headers())
-    } else {
-        current_user(&state, request.headers())
+    let user = match current_user(&state, request.headers()) {
+        Ok(user) => user,
+        Err(err) => return err.into_response(),
     };
-    match allowed {
-        Ok(_) => next.run(request).await,
-        Err(err) => err.into_response(),
+    if !may_write(&user) && !only_reads(request.method(), path) {
+        return ApiError::read_only().into_response();
     }
+    if is_admin_api(path) && user.role != kinworth_core::ROLE_ADMIN {
+        return ApiError::forbidden().into_response();
+    }
+    next.run(request).await
+}
+
+/// Names the roles that may change the ledger, so any other one may not.
+fn may_write(user: &kinworth_core::User) -> bool {
+    matches!(
+        user.role.as_str(),
+        kinworth_core::ROLE_ADMIN | kinworth_core::ROLE_MEMBER
+    )
+}
+
+/// Requests that change nothing. A viewer is refused everything else, so a new
+/// route that writes needs no check of its own. A `GET` must never write anything
+/// but its audit event.
+///
+/// Sign-in and sign-out are public and do not get here. Locking the ledger and
+/// changing the household password affect everyone, so they are refused.
+fn only_reads(method: &Method, path: &str) -> bool {
+    *method == Method::GET
+        || *method == Method::HEAD
+        || (*method == Method::POST
+            && matches!(path, "/positions/detail" | "/api/positions/detail"))
 }
 
 fn is_admin_api(path: &str) -> bool {
