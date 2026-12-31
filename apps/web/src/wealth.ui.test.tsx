@@ -528,11 +528,11 @@ describe("wealth redesign", () => {
         }),
       );
     };
-    assert.doesNotMatch(open(), new RegExp(de.hub.pillar2Value.replace(/[()]/g, "\\$&")));
+    assert.ok(!open().includes(de.hub.pillar2Value));
 
     depot.pillar2Entries = [{ year: 2023, valueChf: "80000", updatedAt: "2023-12-31T00:00:00Z" }];
     const drawer = open();
-    assert.doesNotMatch(drawer, new RegExp(de.hub.pillar2Value.replace(/[()]/g, "\\$&")));
+    assert.ok(!drawer.includes(de.hub.pillar2Value));
     assert.ok(drawer.includes(`${de.accountDrawer.pillar2DepotHint} ${de.accountDrawer.pillar2DepotDelete}`));
     assert.ok(drawer.includes(de.hub.pillar2Delete.replace("{year}", "2023")));
 
