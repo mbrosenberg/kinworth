@@ -33,9 +33,13 @@ test.describe("interface language", () => {
   test("shows every view in English", async ({ browser }) => {
     const page = await signInInEnglish(browser);
     const views = page.getByRole("group", { name: "View", exact: true });
-    for (const name of ["Cash flow", "Mortgage", "Planning"]) {
+    for (const [name, heading] of [
+      ["Cash flow", "Cash flow"],
+      ["Mortgage", "What can you afford?"],
+      ["Planning", "Planning"],
+    ]) {
       await views.getByRole("button", { name }).click();
-      await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
       expect(await page.locator("body").innerText()).not.toMatch(/Säule|Vermögen|Hypothek|Geldfluss/);
     }
     await page.context().close();

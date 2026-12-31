@@ -113,6 +113,13 @@ export function formatDate(locale: Locale, isoDate: string): string {
   }).format(date);
 }
 
+/** Month and year of an ISO date, such as "February 2029". */
+export function formatMonth(locale: Locale, isoDate: string): string {
+  return new Intl.DateTimeFormat(DATE_LOCALES[locale], { month: "long", year: "numeric", timeZone: "UTC" }).format(
+    new Date(`${isoDate.slice(0, 7)}-01T00:00:00Z`),
+  );
+}
+
 /** Date and time of a UTC timestamp, on the clock of this device. */
 export function formatDateTime(locale: Locale, timestamp: string): string {
   const date = new Date(timestamp);

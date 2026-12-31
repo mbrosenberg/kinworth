@@ -36,7 +36,9 @@ describe("mortgage board", () => {
     assert.doesNotMatch(html, /Person A/);
     assert.doesNotMatch(html, /Person B/);
     assert.equal(html.includes(de.mortgage.firstOnlyRef), true);
-    assert.equal(html.includes(de.mortgage.fromWealth), true);
+    assert.equal(html.includes(de.mortgage.fundsTitle), true);
+    assert.equal(html.includes(de.mortgage.leftAfter), true);
+    assert.equal(html.includes(de.mortgage.pathNoSaving), true);
     assert.equal(html.includes(de.mortgage.sideCosts), true);
     assert.equal(html.includes(de.mortgage.liquidityReserve), true);
     assert.equal(html.includes(de.mortgage.withdrawalTax), true);

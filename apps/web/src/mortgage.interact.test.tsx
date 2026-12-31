@@ -13,6 +13,7 @@ import {
   sampleCashflow,
   sampleDashboard,
   samplePerson,
+  savingEntry,
 } from "./testData";
 import { FREE_ASSETS_ACCOUNT, type CashflowView, type Dashboard } from "./types";
 
@@ -35,6 +36,30 @@ describe("mortgage interactions", () => {
       setNativeValue(input, "");
     });
     assert.equal(window.localStorage.getItem(key("all")), null);
+  });
+
+  it("says from when a price is possible and draws the way there", async () => {
+    const cashflow = { ...testCashflow(), savings: [savingEntry(1, "etf_investments", "2000", 1)] };
+    const { host } = await renderClient(createElement(MortgageBoard, { dashboard: testDashboard(), cashflow }));
+    const input = host.querySelector(`input[type="text"][aria-label="${de.mortgage.desiredPrice}"]`) as HTMLInputElement;
+    const slider = host.querySelector('input[type="range"]') as HTMLInputElement;
+    const possible = () =>
+      [...host.querySelectorAll("dt")].find((term) => term.textContent === de.mortgage.possibleFrom)?.nextSibling
+        ?.textContent;
+    await act(async () => {
+      setNativeValue(input, "100000");
+    });
+    assert.equal(possible(), de.mortgage.possibleToday);
+    await act(async () => {
+      setNativeValue(slider, "1800000");
+    });
+    assert.equal(input.value, "1'800'000");
+    assert.match(possible() ?? "", /^\p{L}+ 20\d\d$/u);
+    assert.ok(host.querySelector(`svg[aria-label="${de.mortgage.pathTitle}"]`));
+    await act(async () => {
+      setNativeValue(input, "90000000");
+    });
+    assert.equal(possible(), de.mortgage.possibleNever.replace("{years}", "30"));
   });
 
   it("checks today's purchase price, toggles pension sources, and edits assumptions", async () => {
