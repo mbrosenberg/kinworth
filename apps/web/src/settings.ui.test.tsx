@@ -1,19 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import type { AdminSettings, AdminUser } from "./api";
 import { Header } from "./components/Header";
 import { SettingsPage } from "./components/SettingsPage";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
 import type { SessionUser } from "./runtime";
-import { ThemeProvider } from "./theme";
-
-function render(node: ReturnType<typeof createElement>): string {
-  return renderToStaticMarkup(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-}
+import { render } from "./testMarkup";
 
 const admin: SessionUser = {
   id: "user-admin",
@@ -83,6 +77,7 @@ describe("settings console", () => {
     const html = render(
       createElement(SettingsPage, {
         vaultUnlocked: true,
+        onKeySwitched: () => undefined,
         initialUsers: users,
         initialSettings: settings,
       }),

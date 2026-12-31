@@ -2,21 +2,24 @@
 //!
 //! A version 17 ledger upgrades in place. No existing table is rewritten or emptied.
 
+mod common;
+
+use common::{count, schema_version, temp_dir};
 use kinworth_core::open_path;
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
 #[test]
 fn fresh_database_is_schema_18_with_empty_history_series() {
-    let path = tempfile_dir("fresh").join("fresh.db");
+    let path = temp_dir("schema-v18-fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     assert_eq!(count(&conn, "historical_security_series"), 0);
     assert_eq!(count(&conn, "historical_security_prices"), 0);
 }
 
 #[test]
 fn migrates_schema_v17_without_losing_cached_history() {
-    let path = tempfile_dir("upgrade").join("ledger-v17.db");
+    let path = temp_dir("schema-v18-upgrade").join("ledger-v17.db");
     {
         let conn = open_path(&path).unwrap();
         conn.execute(
@@ -39,7 +42,7 @@ fn migrates_schema_v17_without_losing_cached_history() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     assert_eq!(count(&conn, "historical_security_prices"), 1);
     assert_eq!(count(&conn, "historical_security_series"), 0);
     let kept: String = conn
@@ -69,7 +72,7 @@ fn migrates_schema_v17_without_losing_cached_history() {
     drop(conn);
 
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 24);
+    assert_eq!(schema_version(&reopened), 25);
     assert_eq!(count(&reopened, "historical_security_prices"), 1);
     assert_eq!(count(&reopened, "historical_security_series"), 1);
     let symbol: String = reopened
@@ -80,28 +83,4 @@ fn migrates_schema_v17_without_losing_cached_history() {
         )
         .unwrap();
     assert_eq!(symbol, "SYN1.DE");
-}
-
-fn schema_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap()
-}
-
-fn count(conn: &Connection, table: &str) -> i64 {
-    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
-    })
-    .unwrap()
-}
-
-fn tempfile_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v18-{name}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

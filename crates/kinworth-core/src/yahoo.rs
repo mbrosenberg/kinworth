@@ -74,20 +74,8 @@ fn fetch_chart(http: &impl MarketHttp, listing: &InstrumentListing) -> Result<Pr
 
 fn fetch_chart_symbol(http: &impl MarketHttp, isin: &str, symbol: &str) -> Result<PriceQuote> {
     let url = format!("{YAHOO_CHART_URL}/{symbol}?interval=1d&range=5d");
-    let response = get_retrying(http, &url)?;
-    if response.status == 429 {
-        return Err(Error::Provider {
-            provider: YAHOO_SOURCE,
-            message: "rate limited".to_string(),
-        });
-    }
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider: YAHOO_SOURCE,
-            message: format!("HTTP {}", response.status),
-        });
-    }
-    parse_chart_close(isin, &response.body)
+    let body = get_retrying(http, &url)?.ok_body_or_rate_limited(YAHOO_SOURCE)?;
+    parse_chart_close(isin, &body)
 }
 
 fn yahoo_pause() {
@@ -256,20 +244,8 @@ fn retry_with_yahoo_search(
 /// Search Yahoo Finance by ISIN and return every parsed listing.
 pub(crate) fn search_isin(http: &impl MarketHttp, isin: &str) -> Result<Vec<YahooSearchQuote>> {
     let url = yahoo_search_url(isin);
-    let response = get_retrying(http, &url)?;
-    if response.status == 429 {
-        return Err(Error::Provider {
-            provider: YAHOO_SOURCE,
-            message: "rate limited".to_string(),
-        });
-    }
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider: YAHOO_SOURCE,
-            message: format!("HTTP {}", response.status),
-        });
-    }
-    parse_search_quotes(&response.body)
+    let body = get_retrying(http, &url)?.ok_body_or_rate_limited(YAHOO_SOURCE)?;
+    parse_search_quotes(&body)
 }
 
 fn persist_yahoo_quote(

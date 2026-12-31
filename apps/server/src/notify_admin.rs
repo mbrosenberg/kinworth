@@ -5,15 +5,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::Utc;
+use kinworth_app::CommandError;
 use kinworth_core::{AuditAction, NotificationKind, NotificationSettings};
 use serde::{Deserialize, Serialize};
 
-use crate::admin::{admin_json, map_user_error};
+use crate::admin::admin_json;
 use crate::audit::{Changes, Client, Event};
-use crate::backup_admin::blocking;
 use crate::error::{ApiError, ApiResult};
 use crate::notify::{send, SendError, TEST_MESSAGE};
-use crate::routes::{require_admin, with_ledger, AppState};
+use crate::routes::{blocking, require_admin, with_ledger, AppState};
 
 #[derive(Deserialize)]
 pub(crate) struct ReceiverBody {
@@ -68,7 +68,8 @@ pub(crate) async fn put_admin_notifications(
         Some(receiver_from(&state, body)?)
     };
     with_ledger(&state, |conn| {
-        kinworth_core::save_notification_settings(conn, receiver.as_ref()).map_err(map_user_error)
+        kinworth_core::save_notification_settings(conn, receiver.as_ref())
+            .map_err(CommandError::from_ledger)
     })?;
     state.notifier.reset();
     let changes = receiver_changes(&before, &receiver.unwrap_or_default());
@@ -106,7 +107,10 @@ pub(crate) async fn test_admin_notifications(
             enabled: stored.enabled,
             ..receiver.clone()
         };
-    let sent = blocking(move || Ok(send(&receiver, &TEST_MESSAGE, Utc::now()))).await?;
+    let sent = blocking("background task failed", move || {
+        Ok(send(&receiver, &TEST_MESSAGE, Utc::now()))
+    })
+    .await?;
     if sent.is_ok() && is_stored {
         // The receiver works again, so a message that waits can go out now.
         state.notifier.reset();
@@ -132,7 +136,7 @@ fn stored_receiver(state: &AppState) -> ApiResult<NotificationSettings> {
                 tracing::error!("{err}");
                 Ok(NotificationSettings::default())
             }
-            Err(err) => Err(map_user_error(err)),
+            Err(err) => Err(CommandError::from_ledger(err)),
         }
     })
 }

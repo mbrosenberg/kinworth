@@ -1,5 +1,5 @@
 import type { Role } from "./roles";
-import { parseSessionUser, probeHealth, type HealthStatus } from "./runtime";
+import { parseHealth, probeHealth, type HealthStatus, type VaultKeyMode } from "./runtime";
 import type {
   CashEntry,
   AccountInput,
@@ -112,16 +112,8 @@ export interface LedgerClient {
   createTax(input: RecurringTaxInput): Promise<RecurringTaxView>;
   updateTax(id: number, input: RecurringTaxInput): Promise<RecurringTaxView>;
   deleteTax(id: number): Promise<void>;
-  importCsv(
-    accountKey: BrokerAccountKey,
-    fileFilter: string,
-    file?: File | null,
-  ): Promise<ImportReport | null>;
-  previewCsv(
-    accountKey: BrokerAccountKey,
-    fileFilter: string,
-    file?: File | null,
-  ): Promise<ImportPreview | null>;
+  importCsv(accountKey: BrokerAccountKey, file?: File | null): Promise<ImportReport | null>;
+  previewCsv(accountKey: BrokerAccountKey, file?: File | null): Promise<ImportPreview | null>;
   loadProjectionHorizon(): Promise<{ horizonYears: number; persisted: boolean }>;
   saveProjectionHorizon(horizonYears: number): Promise<{ horizonYears: number; persisted: boolean }>;
 }
@@ -197,32 +189,15 @@ async function authPost(
   return body;
 }
 
-function healthFromBody(body: Record<string, unknown>): HealthStatus {
-  const state = body.state;
-  return {
-    ok: body.ok !== false,
-    state: state === "needs_setup" || state === "locked" || state === "unlocked" ? state : "unlocked",
-    authenticated: body.authenticated === true,
-    hasExistingData: body.hasExistingData === true,
-    authRequired: body.authRequired !== false,
-    oidcEnabled: body.oidcEnabled === true,
-    oidcProviderName:
-      typeof body.oidcProviderName === "string" && body.oidcProviderName.length > 0
-        ? body.oidcProviderName
-        : null,
-    user: parseSessionUser(body.user),
-    vaultKeyMode: body.vaultKeyMode === "openbao_kms" ? "openbao_kms" : "local_password",
-    openbaoAvailable: body.openbaoAvailable === true,
-  };
-}
-
 export async function setupVault(
   password: string,
   passwordConfirm: string,
   setupCode: string,
   mode: "local_password" | "openbao_kms" = "local_password",
+  overwriteKey = false,
 ): Promise<{ recoveryKey: string }> {
-  const body = await authPost("setup", "invalid_request", { password, passwordConfirm, setupCode, mode });
+  const payload = { password, passwordConfirm, setupCode, mode, overwriteKey };
+  const body = await authPost("setup", "invalid_request", payload);
   return { recoveryKey: typeof body.recoveryKey === "string" ? body.recoveryKey : "" };
 }
 
@@ -232,7 +207,7 @@ export async function login(password: string, username?: string): Promise<Health
     payload.username = username.trim();
   }
   const body = await authPost("login", "invalid_password", payload);
-  return healthFromBody(body);
+  return parseHealth(body);
 }
 
 export async function recoverVault(recoveryKey: string, newPassword: string): Promise<{ recoveryKey: string }> {
@@ -246,21 +221,25 @@ export async function changePassword(currentPassword: string, newPassword: strin
 
 export async function retryOpenBaoUnlock(): Promise<HealthStatus> {
   const body = await authPost("openbao-unlock", "openbao_locked");
-  return healthFromBody(body);
+  return parseHealth(body);
 }
 
-export async function lockVault(): Promise<void> {
-  await fetch("/api/auth/lock", {
-    method: "POST",
-    credentials: "same-origin",
-  });
+export function lockVault(): Promise<void> {
+  return endSession("lock");
 }
 
-export async function logout(): Promise<void> {
-  await fetch("/api/auth/logout", {
-    method: "POST",
-    credentials: "same-origin",
-  });
+export function logout(): Promise<void> {
+  return endSession("logout");
+}
+
+/** Fails when the server refuses, because the session and the ledger are still open then. */
+async function endSession(path: "lock" | "logout"): Promise<void> {
+  try {
+    await authPost(path, "generic");
+  } catch (err) {
+    noticeLostSession(readFailure(err).code);
+    throw err;
+  }
 }
 
 /** Start OIDC login and return the identity-provider authorization URL. */
@@ -353,7 +332,7 @@ export interface AdminOpenBao {
   autoUnlockedOnBoot: boolean;
   status: "connected" | "sealed" | "unreachable" | "unconfigured";
   statusMessage: string;
-  vaultKeyMode?: "local_password" | "openbao_kms";
+  vaultKeyMode: VaultKeyMode;
   recoveryKey?: string;
 }
 
@@ -394,58 +373,47 @@ export interface AuditPage {
   nextBefore: number | null;
 }
 
-async function adminJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { credentials: "same-origin", ...init });
-  const text = await response.text();
-  const body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  if (!response.ok) {
-    noticeLostSession(body.code);
-    throw apiFailure(body, "invalid_request");
-  }
-  return body as T;
+function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  return request<T>(path, init, "invalid_request");
 }
 
 export async function listAdminUsers(): Promise<AdminUser[]> {
-  const body = await adminJson<{ users: AdminUser[] }>("/api/admin/users");
+  const body = await adminRequest<{ users: AdminUser[] }>("/api/admin/users");
   return body.users ?? [];
 }
 
 export async function createAdminUser(input: AdminUserInput): Promise<AdminUser> {
-  return adminJson<AdminUser>("/api/admin/users", {
+  return adminRequest<AdminUser>("/api/admin/users", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
 
 export async function updateAdminUser(id: string, input: Partial<AdminUserInput> & { isActive?: boolean }): Promise<AdminUser> {
-  return adminJson<AdminUser>(`/api/admin/users/${id}`, {
+  return adminRequest<AdminUser>(`/api/admin/users/${id}`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
 
 export async function setAdminUserPassword(id: string, password: string): Promise<AdminUser> {
-  return adminJson<AdminUser>(`/api/admin/users/${id}/password`, {
+  return adminRequest<AdminUser>(`/api/admin/users/${id}/password`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ password }),
   });
 }
 
 export async function deleteAdminUser(id: string): Promise<void> {
-  await adminJson(`/api/admin/users/${id}`, { method: "DELETE" });
+  await adminRequest(`/api/admin/users/${id}`, { method: "DELETE" });
 }
 
 export async function loadAdminSettings(): Promise<AdminSettings> {
-  return adminJson<AdminSettings>("/api/admin/settings");
+  return adminRequest<AdminSettings>("/api/admin/settings");
 }
 
 export async function saveAdminSettings(input: AdminSettingsWritable): Promise<AdminSettings> {
-  return adminJson<AdminSettings>("/api/admin/settings", {
+  return adminRequest<AdminSettings>("/api/admin/settings", {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
@@ -453,47 +421,43 @@ export async function saveAdminSettings(input: AdminSettingsWritable): Promise<A
 export async function saveAdminSso(
   input: AdminSsoProvider & { enabled: boolean; providerName: string },
 ): Promise<AdminSettings> {
-  return adminJson<AdminSettings>("/api/admin/sso", {
+  return adminRequest<AdminSettings>("/api/admin/sso", {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
 
 export async function removeAdminSso(): Promise<AdminSettings> {
-  return adminJson<AdminSettings>("/api/admin/sso", { method: "DELETE" });
+  return adminRequest<AdminSettings>("/api/admin/sso", { method: "DELETE" });
 }
 
 export async function testAdminSso(input: AdminSsoProvider): Promise<AdminSsoTest> {
-  return adminJson<AdminSsoTest>("/api/admin/sso/test", {
+  return adminRequest<AdminSsoTest>("/api/admin/sso/test", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
 
 /** Newest entries first. `before` continues after an earlier page. */
 export async function loadAuditLog(before?: number): Promise<AuditPage> {
-  return adminJson<AuditPage>(`/api/admin/audit${before === undefined ? "" : `?before=${before}`}`);
+  return adminRequest<AuditPage>(`/api/admin/audit${before === undefined ? "" : `?before=${before}`}`);
 }
 
 export async function loadAdminOpenBao(): Promise<AdminOpenBao> {
-  return adminJson<AdminOpenBao>("/api/admin/openbao");
+  return adminRequest<AdminOpenBao>("/api/admin/openbao");
 }
 
 export async function testAdminOpenBao(input: AdminOpenBaoInput): Promise<AdminOpenBaoTest> {
-  return adminJson<AdminOpenBaoTest>("/api/admin/openbao/test", {
+  return adminRequest<AdminOpenBaoTest>("/api/admin/openbao/test", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
 
-export async function enableAdminOpenBao(input: AdminOpenBaoInput): Promise<AdminOpenBao> {
-  return adminJson<AdminOpenBao>("/api/admin/openbao/enable", {
+export async function enableAdminOpenBao(input: AdminOpenBaoInput, overwriteKey = false): Promise<AdminOpenBao> {
+  return adminRequest<AdminOpenBao>("/api/admin/openbao/enable", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
+    body: JSON.stringify({ ...input, overwriteKey }),
   });
 }
 
@@ -502,9 +466,8 @@ export async function disableAdminOpenBao(
   password?: string,
   passwordConfirm?: string,
 ): Promise<AdminOpenBao> {
-  return adminJson<AdminOpenBao>("/api/admin/openbao/disable", {
+  return adminRequest<AdminOpenBao>("/api/admin/openbao/disable", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ force, confirm: true, password, passwordConfirm }),
   });
 }
@@ -566,19 +529,18 @@ export interface AdminBackups extends AdminBackupSettings {
 }
 
 export async function loadAdminBackups(): Promise<AdminBackups> {
-  return adminJson<AdminBackups>("/api/admin/backups");
+  return adminRequest<AdminBackups>("/api/admin/backups");
 }
 
 export async function saveAdminBackups(input: AdminBackupSettings): Promise<AdminBackups> {
-  return adminJson<AdminBackups>("/api/admin/backups", {
+  return adminRequest<AdminBackups>("/api/admin/backups", {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
 
 export async function runAdminBackup(): Promise<AdminBackups> {
-  return adminJson<AdminBackups>("/api/admin/backups", { method: "POST" });
+  return adminRequest<AdminBackups>("/api/admin/backups", { method: "POST" });
 }
 
 export interface AdminReceiver {
@@ -602,21 +564,19 @@ export interface AdminNotificationTest {
 }
 
 export async function loadAdminNotifications(): Promise<AdminNotifications> {
-  return adminJson<AdminNotifications>("/api/admin/notifications");
+  return adminRequest<AdminNotifications>("/api/admin/notifications");
 }
 
 export async function saveAdminNotifications(input: AdminNotificationsInput): Promise<AdminNotifications> {
-  return adminJson<AdminNotifications>("/api/admin/notifications", {
+  return adminRequest<AdminNotifications>("/api/admin/notifications", {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
 
 export async function testAdminNotifications(input: AdminNotificationsInput): Promise<AdminNotificationTest> {
-  return adminJson<AdminNotificationTest>("/api/admin/notifications/test", {
+  return adminRequest<AdminNotificationTest>("/api/admin/notifications/test", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
 }
@@ -639,7 +599,8 @@ export function readFailure(err: unknown): CommandFailure {
   return { code: "generic", detail: "" };
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+/** `fallback` names the cause when the server sent no code. */
+async function request<T>(path: string, init?: RequestInit, fallback = "generic"): Promise<T> {
   const response = await fetch(path, {
     credentials: "same-origin",
     ...init,
@@ -654,7 +615,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const text = await response.text();
   const body = text.length > 0 ? (JSON.parse(text) as unknown) : null;
   if (!response.ok) {
-    const failure = readFailure(body);
+    const failure = apiFailure((body ?? {}) as Record<string, unknown>, fallback);
     noticeLostSession(failure.code);
     throw failure;
   }
@@ -959,7 +920,7 @@ const httpClient: LedgerClient = {
   deleteTax(id) {
     return request<void>(`/api/cashflow/taxes/${id}`, { method: "DELETE" });
   },
-  async importCsv(accountKey, _fileFilter, file) {
+  async importCsv(accountKey, file) {
     if (!file) {
       return null;
     }
@@ -973,7 +934,7 @@ const httpClient: LedgerClient = {
       }),
     });
   },
-  async previewCsv(accountKey, _fileFilter, file) {
+  async previewCsv(accountKey, file) {
     if (!file) {
       return null;
     }

@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { useI18n } from "../i18n";
 import {
   FREE_ASSETS_ACCOUNT,
   type AccountInput,
@@ -16,90 +15,143 @@ export type CsvImport = ReturnType<typeof useCsvImport>;
 /** The broker account that receives an import. It falls back to the first one there is. */
 export function useImportAccount(dashboard: Dashboard | null) {
   const [accountKey, setAccountKey] = useState<BrokerAccountKey>(FREE_ASSETS_ACCOUNT);
+  /** A depot that was just created. It is selected once a dashboard contains it. */
+  const [awaited, setAwaited] = useState<BrokerAccountKey | null>(null);
+
+  function choose(key: BrokerAccountKey) {
+    setAccountKey(key);
+    setAwaited(null);
+  }
 
   useEffect(() => {
     if (dashboard === null) {
       return;
     }
     const brokers = dashboard.accounts.filter((account) => account.kind === "broker");
+    if (awaited !== null && brokers.some((account) => account.key === awaited)) {
+      choose(awaited);
+      return;
+    }
     if (brokers.length === 0) {
       return;
     }
     if (!brokers.some((account) => account.key === accountKey)) {
       setAccountKey(brokers[0].key);
     }
-  }, [dashboard, accountKey]);
+  }, [dashboard, accountKey, awaited]);
 
-  function resolve(preferred: BrokerAccountKey = accountKey): BrokerAccountKey {
+  function resolve(): BrokerAccountKey {
     const brokers = (dashboard?.accounts ?? []).filter((account) => account.kind === "broker");
-    if (brokers.some((account) => account.key === preferred)) {
-      return preferred;
+    if (brokers.some((account) => account.key === accountKey)) {
+      return accountKey;
     }
-    return brokers[0]?.key ?? preferred;
+    return brokers[0]?.key ?? accountKey;
   }
 
-  return { accountKey, setAccountKey, resolve };
+  return {
+    resolve,
+    choose,
+    expect: setAwaited,
+    waiting: awaited !== null,
+    forget: () => setAwaited(null),
+  };
 }
 
 /** The import of a broker export: choose a file, look at the preview, then confirm. */
-export function useCsvImport({ clientRef, notices, reload, mutate }: Ledger, account: ImportAccount) {
-  const { t } = useI18n();
+export function useCsvImport({ clientRef, notices, reload, showChange, mutate }: Ledger, account: ImportAccount) {
   const [open, setOpen] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [pending, setPending] = useState(false);
+  const [creating, setCreating] = useState(false);
+  // False once the drawer was opened for another depot while the new one was being created.
+  const followCreated = useRef(false);
 
-  /** Open the drawer, with the account already chosen when there is one. */
+  // The depot that is selected, and that receives the file.
+  const target = account.resolve();
+  // Until the new depot is selected, the panel still shows the depot before. Nothing may go there.
+  const awaitingAccount = creating || account.waiting;
+
+  // Look at the file again when the depot changes. An answer for the depot before is dropped.
+  useEffect(() => {
+    const client = clientRef.current;
+    setPreview(null);
+    setPreviewing(client !== null && file !== null);
+    if (!client || !file) {
+      return;
+    }
+    let cancelled = false;
+    client
+      .previewCsv(target, file)
+      .then((next) => {
+        if (!cancelled) {
+          setPreview(next);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          notices.showFailure(err);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPreviewing(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [file, target]);
+
+  /**
+   * Open the drawer, with the account already chosen when there is one. It no longer
+   * waits for a new depot that the last reload did not bring, so it can be used again.
+   */
   function show(accountKey?: BrokerAccountKey) {
     if (accountKey !== undefined) {
-      account.setAccountKey(accountKey);
+      followCreated.current = false;
+      account.choose(accountKey);
+    } else if (!creating) {
+      account.forget();
     }
     setOpen(true);
   }
 
-  async function previewFile(next?: File, accountKey = account.accountKey) {
-    const client = clientRef.current;
-    if (!client || !next) {
+  function createAccount(input: AccountInput) {
+    if (pending || awaitingAccount) {
       return;
     }
-    setFile(next);
-    setPreviewing(true);
-    try {
-      setPreview(await client.previewCsv(account.resolve(accountKey), t("import.fileFilter"), next));
-    } catch (err) {
-      setPreview(null);
-      notices.showFailure(err);
-    } finally {
-      setPreviewing(false);
-    }
-  }
-
-  function chooseAccount(accountKey: BrokerAccountKey) {
-    account.setAccountKey(accountKey);
-    if (file) {
-      void previewFile(file, accountKey);
-    }
-  }
-
-  function createAccount(input: AccountInput) {
-    void mutate(async (client) => {
-      const created = await client.createAccount(input);
-      account.setAccountKey(created.key);
-    });
+    followCreated.current = true;
+    setCreating(true);
+    let created: BrokerAccountKey | null = null;
+    void mutate(
+      async (client) => {
+        created = (await client.createAccount(input)).key;
+        if (followCreated.current) {
+          account.expect(created);
+        }
+      },
+      // When the reload fails, the new depot stays expected until a later one brings it.
+      async () => {
+        await reload();
+        if (created !== null && followCreated.current) {
+          account.choose(created);
+        }
+      },
+    ).finally(() => setCreating(false));
   }
 
   async function confirm() {
     const client = clientRef.current;
-    if (!client) {
+    if (!client || awaitingAccount) {
       return;
     }
     setPending(true);
     try {
-      const report = await client.importCsv(account.resolve(), t("import.fileFilter"), file);
+      const report = await client.importCsv(target, file);
       if (report) {
-        await reload();
-        notices.setNotice({ kind: "imported", report });
+        await showChange(reload, { kind: "imported", report });
         close();
       }
     } catch (err) {
@@ -110,7 +162,6 @@ export function useCsvImport({ clientRef, notices, reload, mutate }: Ledger, acc
   }
 
   function cancelPreview() {
-    setPreview(null);
     setFile(null);
   }
 
@@ -120,15 +171,16 @@ export function useCsvImport({ clientRef, notices, reload, mutate }: Ledger, acc
   }
 
   return {
-    accountKey: account.accountKey,
+    accountKey: target,
     open,
     file,
     preview,
     previewing,
     pending,
+    awaitingAccount,
     show,
-    previewFile,
-    chooseAccount,
+    chooseFile: setFile,
+    chooseAccount: account.choose,
     createAccount,
     confirm,
     cancelPreview,

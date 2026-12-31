@@ -3,15 +3,17 @@
 //! Passwords are Argon2id hashes. The household vault password stays in
 //! `kinworth.key.json` and is independent of these rows.
 
+use std::sync::LazyLock;
+
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::db_util::timestamp;
-use crate::encryption::{validate_password, MIN_PASSWORD_LEN};
+use crate::encryption::validate_password;
 use crate::error::{Error, Result};
 use crate::storage::atomically;
 
@@ -111,6 +113,17 @@ pub struct UserCreate {
     pub is_break_glass: bool,
 }
 
+impl UserCreate {
+    /// Hash the password, if there is one. This takes long and needs no connection.
+    pub fn hash_password(&self) -> Result<Option<HashedPassword>> {
+        self.password
+            .as_deref()
+            .filter(|password| !password.is_empty())
+            .map(HashedPassword::new)
+            .transpose()
+    }
+}
+
 /// Fields accepted when updating a user.
 #[derive(Debug, Clone, Default)]
 pub struct UserUpdate {
@@ -165,11 +178,12 @@ pub(crate) fn ensure_viewer_role(conn: &Connection) -> Result<()> {
 /// Seed the break-glass administrator when the table is empty.
 ///
 /// `password` is hashed when present so the first unlock can also sign in
-/// with the username `admin`. Existing rows are left untouched.
+/// with the username `admin`. An existing `admin` only gets it when the account
+/// may use a password and has none yet.
 pub fn bootstrap_users(conn: &Connection, password: Option<&str>) -> Result<User> {
     ensure_users_table(conn)?;
     if let Some(existing) = find_user_by_username(conn, BOOTSTRAP_ADMIN_USERNAME)? {
-        if existing.password_hash_missing(conn)? {
+        if existing.auth_mode != AUTH_MODE_OIDC && existing.password_hash_missing(conn)? {
             if let Some(password) = password {
                 set_user_password(conn, &existing.id, password)?;
                 return get_user(conn, &existing.id);
@@ -272,6 +286,16 @@ pub fn find_user_by_id(conn: &Connection, id: &str) -> Result<Option<User>> {
 
 /// Create a user after validating role, auth mode, and credentials.
 pub fn create_user(conn: &Connection, input: UserCreate) -> Result<User> {
+    let password_hash = input.hash_password()?;
+    create_user_with_hash(conn, input, password_hash.as_ref())
+}
+
+/// Like [`create_user`], with the finished hash of the password in `input`.
+pub fn create_user_with_hash(
+    conn: &Connection,
+    input: UserCreate,
+    password_hash: Option<&HashedPassword>,
+) -> Result<User> {
     ensure_users_table(conn)?;
     let username = normalize_username(&input.username)?;
     let display_name = normalize_display_name(&input.display_name)?;
@@ -281,7 +305,7 @@ pub fn create_user(conn: &Connection, input: UserCreate) -> Result<User> {
     let oidc_email = normalize_email(&input.oidc_email)?;
     validate_auth_requirements(
         &auth_mode,
-        input.password.as_deref(),
+        password_hash.is_some(),
         &oidc_subject,
         &oidc_email,
         input.is_break_glass,
@@ -294,10 +318,6 @@ pub fn create_user(conn: &Connection, input: UserCreate) -> Result<User> {
             return Err(Error::DuplicateOidcSubject(subject.to_string()));
         }
     }
-    let password_hash = match input.password.as_deref() {
-        Some(password) if !password.is_empty() => Some(hash_password(password)?),
-        _ => None,
-    };
     insert_user(
         conn,
         NewUser {
@@ -305,7 +325,7 @@ pub fn create_user(conn: &Connection, input: UserCreate) -> Result<User> {
             display_name: &display_name,
             role: &role,
             auth_mode: &auth_mode,
-            password_hash: password_hash.as_deref(),
+            password_hash: password_hash.map(|hash| hash.0.as_str()),
             oidc_subject: oidc_subject.as_deref(),
             oidc_email: oidc_email.as_deref(),
             is_break_glass: input.is_break_glass,
@@ -348,10 +368,10 @@ pub fn update_user(conn: &Connection, id: &str, update: UserUpdate) -> Result<Us
             }
         }
     }
-    let password_hash = password_hash_for(conn, id)?;
+    let has_password = password_hash_for(conn, id)?.is_some();
     validate_auth_requirements(
         &auth_mode,
-        password_hash.as_deref().map(|_| "set"),
+        has_password,
         &oidc_subject,
         &oidc_email,
         is_break_glass,
@@ -377,19 +397,23 @@ pub fn update_user(conn: &Connection, id: &str, update: UserUpdate) -> Result<Us
     get_user(conn, id)
 }
 
-/// Replace a user's local password hash.
+/// Replace a user's local password.
 pub fn set_user_password(conn: &Connection, id: &str, password: &str) -> Result<User> {
+    set_user_password_hash(conn, id, &HashedPassword::new(password)?)
+}
+
+/// Like [`set_user_password`], with the finished hash.
+pub fn set_user_password_hash(conn: &Connection, id: &str, hash: &HashedPassword) -> Result<User> {
     let user = get_user(conn, id)?;
     if user.auth_mode == AUTH_MODE_OIDC {
         return Err(Error::InvalidUser(
             "this account signs in with SSO only".to_string(),
         ));
     }
-    let hash = hash_password(password)?;
     let now = timestamp();
     conn.execute(
         "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
-        params![hash, now, id],
+        params![hash.0, now, id],
     )?;
     get_user(conn, id)
 }
@@ -429,24 +453,82 @@ pub fn has_password_admin(conn: &Connection) -> Result<bool> {
 }
 
 /// Verify a local username and password. Inactive users and SSO-only accounts fail.
+///
+/// The check is slow on purpose. Take the three steps of [`PasswordLogin`] where
+/// others wait for the connection.
 pub fn authenticate_local(conn: &Connection, username: &str, password: &str) -> Result<User> {
-    let Some(user) = find_user_by_username(conn, username)? else {
-        return Err(Error::InvalidPassword);
-    };
-    if !user.is_active {
-        return Err(Error::InvalidPassword);
+    PasswordLogin::find(conn, username)?
+        .verify(password)?
+        .finish(conn)
+}
+
+/// First step of a sign-in with a password: the hash that it has to match.
+pub struct PasswordLogin {
+    /// `None` when nobody may sign in with this username and a password.
+    user_id: Option<String>,
+    hash: String,
+}
+
+/// Second step: the password was right for this hash.
+pub struct VerifiedLogin {
+    user_id: String,
+    hash: String,
+}
+
+/// Hash that no user has. An unknown username is checked against it, so that the
+/// time of the answer does not tell which usernames exist.
+static NOBODYS_HASH: LazyLock<String> =
+    LazyLock::new(|| hash_password(&new_id()).unwrap_or_default());
+
+impl PasswordLogin {
+    pub fn find(conn: &Connection, username: &str) -> Result<Self> {
+        let user = find_user_by_username(conn, username)?;
+        let known = match user.filter(may_use_password) {
+            Some(user) => password_hash_for(conn, &user.id)?.map(|hash| (user.id, hash)),
+            None => None,
+        };
+        Ok(match known {
+            Some((id, hash)) => Self {
+                user_id: Some(id),
+                hash,
+            },
+            None => Self {
+                user_id: None,
+                hash: NOBODYS_HASH.clone(),
+            },
+        })
     }
-    if user.auth_mode != AUTH_MODE_LOCAL && user.auth_mode != AUTH_MODE_BOTH {
-        return Err(Error::InvalidPassword);
+
+    /// Check the password. This takes long and needs no connection.
+    pub fn verify(self, password: &str) -> Result<VerifiedLogin> {
+        let matches = verify_password(password, &self.hash);
+        match self.user_id {
+            Some(user_id) if matches => Ok(VerifiedLogin {
+                user_id,
+                hash: self.hash,
+            }),
+            _ => Err(Error::InvalidPassword),
+        }
     }
-    let Some(hash) = password_hash_for(conn, &user.id)? else {
-        return Err(Error::InvalidPassword);
-    };
-    if !verify_password(password, &hash) {
-        return Err(Error::InvalidPassword);
+}
+
+impl VerifiedLogin {
+    /// Last step: record the sign-in, unless the user or the password has changed
+    /// since the first one.
+    pub fn finish(self, conn: &Connection) -> Result<User> {
+        let unchanged = find_user_by_id(conn, &self.user_id)?
+            .is_some_and(|user| may_use_password(&user))
+            && password_hash_for(conn, &self.user_id)?.as_ref() == Some(&self.hash);
+        if !unchanged {
+            return Err(Error::InvalidPassword);
+        }
+        touch_login(conn, &self.user_id)?;
+        get_user(conn, &self.user_id)
     }
-    touch_login(conn, &user.id)?;
-    get_user(conn, &user.id)
+}
+
+fn may_use_password(user: &User) -> bool {
+    user.is_active && (user.auth_mode == AUTH_MODE_LOCAL || user.auth_mode == AUTH_MODE_BOTH)
 }
 
 /// Match an OIDC identity to an active user with `oidc` or `both` auth.
@@ -662,6 +744,15 @@ pub fn first_active_admin(conn: &Connection) -> Result<Option<User>> {
     .map_err(Error::from)
 }
 
+/// A password as it is stored. Making one takes long and needs no connection.
+pub struct HashedPassword(String);
+
+impl HashedPassword {
+    pub fn new(password: &str) -> Result<Self> {
+        hash_password(password).map(Self)
+    }
+}
+
 /// Hash a password with Argon2id.
 pub fn hash_password(password: &str) -> Result<String> {
     validate_password(password)?;
@@ -847,23 +938,16 @@ fn normalize_email(value: &Option<String>) -> Result<Option<String>> {
 
 fn validate_auth_requirements(
     auth_mode: &str,
-    password: Option<&str>,
+    has_password: bool,
     oidc_subject: &Option<String>,
     oidc_email: &Option<String>,
     is_break_glass: bool,
 ) -> Result<()> {
     let needs_password = auth_mode == AUTH_MODE_LOCAL || auth_mode == AUTH_MODE_BOTH;
-    if needs_password && password.map(str::is_empty).unwrap_or(true) {
+    if needs_password && !has_password {
         return Err(Error::InvalidUser(
             "password is required for local login".to_string(),
         ));
-    }
-    if needs_password {
-        if let Some(password) = password {
-            if password != "set" && password.chars().count() < MIN_PASSWORD_LEN {
-                return Err(Error::PasswordTooShort);
-            }
-        }
     }
     // An SSO-only user can be linked by username, see `find_unlinked_sso_user`.
     // One with a password or the emergency account cannot, so its link has to be said.
@@ -980,6 +1064,69 @@ mod tests {
         let fresh = hash_password("household-secret").unwrap();
         assert!(fresh.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
         assert!(verify_password("household-secret", &fresh));
+    }
+
+    #[test]
+    fn an_sso_user_named_admin_gets_no_password() {
+        let conn = open_in_memory().unwrap();
+        let person = provision_oidc_user(
+            &conn,
+            "sub-a",
+            Some("person.a@example.com"),
+            None,
+            Some("admin"),
+            ROLE_ADMIN,
+        )
+        .unwrap();
+        assert_eq!(person.username, BOOTSTRAP_ADMIN_USERNAME);
+        let found = bootstrap_users(&conn, Some("household-secret")).unwrap();
+        assert_eq!(found, person);
+        assert!(!has_password_admin(&conn).unwrap());
+    }
+
+    #[test]
+    fn a_sign_in_stops_when_the_user_changes_during_the_check() {
+        let conn = open_in_memory().unwrap();
+        let admin = bootstrap_users(&conn, Some("household-secret")).unwrap();
+        let checked = || {
+            PasswordLogin::find(&conn, "admin")
+                .unwrap()
+                .verify("household-secret")
+                .unwrap()
+        };
+        assert_eq!(checked().finish(&conn).unwrap().id, admin.id);
+
+        let inactive = checked();
+        conn.execute("UPDATE users SET is_active = 0", []).unwrap();
+        assert!(inactive.finish(&conn).is_err());
+        conn.execute("UPDATE users SET is_active = 1", []).unwrap();
+
+        let sso_only = checked();
+        conn.execute("UPDATE users SET auth_mode = 'oidc'", [])
+            .unwrap();
+        assert!(sso_only.finish(&conn).is_err());
+        conn.execute("UPDATE users SET auth_mode = 'local'", [])
+            .unwrap();
+
+        let replaced = checked();
+        set_user_password(&conn, &admin.id, "household-secret").unwrap();
+        assert!(replaced.finish(&conn).is_err());
+        assert!(authenticate_local(&conn, "admin", "household-secret").is_ok());
+    }
+
+    #[test]
+    fn a_name_that_may_not_sign_in_is_checked_like_the_others() {
+        let conn = open_in_memory().unwrap();
+        bootstrap_users(&conn, None).unwrap();
+        provision_oidc_user(&conn, "sub-a", None, None, Some("person.a"), ROLE_MEMBER).unwrap();
+        let cost = |hash: &str| hash.split('$').nth(3).map(str::to_string);
+        let real = hash_password("household-secret").unwrap();
+        for username in ["nobody", "admin", "person.a"] {
+            let login = PasswordLogin::find(&conn, username).unwrap();
+            assert_eq!(cost(&login.hash), cost(&real), "{username}");
+            assert!(cost(&login.hash).is_some());
+            assert!(login.verify("household-secret").is_err());
+        }
     }
 
     #[test]

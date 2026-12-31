@@ -705,60 +705,65 @@ export interface RecurringExpenseView {
   missingFx: boolean;
 }
 
-export interface PersonCashflow {
+/** Stored income of one person and what follows from it alone. */
+export interface PersonIncome {
   memberId: number;
   name: string;
   kind: string;
   currency: string;
   monthlyGross: string;
   monthlyNet: string;
-  monthlyAllowance?: string;
+  monthlyAllowance: string;
   salaryMonths: number;
   annualBonusGross: string;
   annualBonusNet: string;
   monthlyGrossBase: string | null;
   monthlyNetBase: string | null;
-  monthlyAllowanceBase?: string | null;
+  monthlyAllowanceBase: string | null;
   annualBonusGrossBase: string | null;
   annualBonusNetBase: string | null;
   annualGrossBase: string | null;
   annualNetBase: string | null;
   avgMonthlyNetBase: string | null;
   deductionRatePct: string | null;
-  salaryNetMonthly?: string | null;
-  allowanceMonthly?: string | null;
-  totalIncomeMonthly?: string | null;
-  regularMonthlyIncome?: string | null;
-  thirteenthSalaryBase?: string | null;
-  thirteenthSalaryGrossBase?: string | null;
-  yearEndExtraBase?: string | null;
-  incomeSharePct?: string | null;
-  expensesMonthly?: string | null;
-  expenseRatePct?: string | null;
-  expenseAfterTaxPct?: string | null;
-  taxesMonthly?: string | null;
-  taxesRatePct?: string | null;
-  savingsMonthly?: string | null;
-  savingsRatePct?: string | null;
-  savingsAfterTaxPct?: string | null;
-  freeMonthly?: string | null;
-  freeRatePct?: string | null;
-  incomeAfterTaxMonthly?: string | null;
-  incomeAnnual?: string | null;
-  expensesAnnual?: string | null;
-  taxesAnnual?: string | null;
-  savingsAnnual?: string | null;
-  freeAnnual?: string | null;
-  incomeAfterTaxAnnual?: string | null;
-  incomeShareAnnualPct?: string | null;
-  expenseRateAnnualPct?: string | null;
-  expenseAfterTaxAnnualPct?: string | null;
-  taxesRateAnnualPct?: string | null;
-  savingsRateAnnualPct?: string | null;
-  savingsAfterTaxAnnualPct?: string | null;
-  freeRateAnnualPct?: string | null;
+  salaryNetMonthly: string | null;
+  allowanceMonthly: string | null;
+  totalIncomeMonthly: string | null;
+  regularMonthlyIncome: string | null;
+  thirteenthSalaryBase: string | null;
+  thirteenthSalaryGrossBase: string | null;
+  yearEndExtraBase: string | null;
   missingFx: boolean;
   hasIncome: boolean;
+}
+
+/** Income of one person next to expenses, taxes, and savings. */
+export interface PersonCashflow extends PersonIncome {
+  incomeSharePct: string | null;
+  expensesMonthly: string | null;
+  expenseRatePct: string | null;
+  expenseAfterTaxPct: string | null;
+  taxesMonthly: string | null;
+  taxesRatePct: string | null;
+  savingsMonthly: string | null;
+  savingsRatePct: string | null;
+  savingsAfterTaxPct: string | null;
+  freeMonthly: string | null;
+  freeRatePct: string | null;
+  incomeAfterTaxMonthly: string | null;
+  incomeAnnual: string | null;
+  expensesAnnual: string | null;
+  taxesAnnual: string | null;
+  savingsAnnual: string | null;
+  freeAnnual: string | null;
+  incomeAfterTaxAnnual: string | null;
+  incomeShareAnnualPct: string | null;
+  expenseRateAnnualPct: string | null;
+  expenseAfterTaxAnnualPct: string | null;
+  taxesRateAnnualPct: string | null;
+  savingsRateAnnualPct: string | null;
+  savingsAfterTaxAnnualPct: string | null;
+  freeRateAnnualPct: string | null;
 }
 
 export interface HouseholdTotals {
@@ -774,17 +779,17 @@ export interface HouseholdTotals {
 
 export interface PeriodTotals {
   income: string | null;
-  taxes?: string | null;
+  taxes: string | null;
   expenses: string | null;
   savings: string | null;
   free: string | null;
-  incomeAfterTax?: string | null;
-  taxesSharePct?: string | null;
+  incomeAfterTax: string | null;
+  taxesSharePct: string | null;
   expenseSharePct: string | null;
   savingsSharePct: string | null;
   freeSharePct: string | null;
-  expenseAfterTaxPct?: string | null;
-  savingsAfterTaxPct?: string | null;
+  expenseAfterTaxPct: string | null;
+  savingsAfterTaxPct: string | null;
   thirteenthSalaryBase: string | null;
   annualBonusBase: string | null;
   yearEndExtraBase: string | null;
@@ -794,18 +799,18 @@ export interface PersonPeriodTotals {
   memberId: number;
   name: string;
   income: string | null;
-  taxes?: string | null;
+  taxes: string | null;
   expenses: string | null;
   savings: string | null;
   free: string | null;
-  incomeAfterTax?: string | null;
+  incomeAfterTax: string | null;
   incomeSharePct: string | null;
-  taxesRatePct?: string | null;
+  taxesRatePct: string | null;
   expenseRatePct: string | null;
   savingsRatePct: string | null;
   freeRatePct: string | null;
-  expenseAfterTaxPct?: string | null;
-  savingsAfterTaxPct?: string | null;
+  expenseAfterTaxPct: string | null;
+  savingsAfterTaxPct: string | null;
   thirteenthSalaryBase: string | null;
   annualBonusBase: string | null;
   yearEndExtraBase: string | null;
@@ -817,63 +822,26 @@ export interface CategoryBreakdown {
   sharePct: string | null;
 }
 
-export interface SplitShare {
-  memberId: number;
-  name: string;
-  amount: string | null;
-  sharePct: string | null;
-}
-
-export interface JointSplit {
-  monthlyJointExpenses: string | null;
-  equal: SplitShare[];
-  proportional: SplitShare[];
-}
-
 export interface CashflowView {
   baseCurrency: string;
   members: FamilyMember[];
   incomes: MemberIncomeView[];
   expenses: RecurringExpenseView[];
-  savings?: RecurringSavingView[];
-  taxes?: RecurringTaxView[];
+  savings: RecurringSavingView[];
+  taxes: RecurringTaxView[];
   people: PersonCashflow[];
   householdBase: HouseholdTotals;
   householdIncl: HouseholdTotals;
-  householdMonthly?: PeriodTotals;
-  householdAnnual?: PeriodTotals;
-  peopleMonthly?: PersonPeriodTotals[];
-  peopleAnnual?: PersonPeriodTotals[];
-  categories: CategoryBreakdown[];
-  expenseCategories?: CashflowCategory[];
-  savingCategories?: CashflowCategory[];
-  taxCategories?: CashflowCategory[];
-  expenseCategoryBreakdown?: CategoryBreakdown[];
-  savingCategoryBreakdown?: CategoryBreakdown[];
-  taxCategoryBreakdown?: CategoryBreakdown[];
-  jointSplitBase: JointSplit;
-  jointSplitIncl: JointSplit;
-  incomeMonthly?: string | null;
-  allowanceMonthly?: string | null;
-  expensesMonthly?: string | null;
-  taxesMonthly?: string | null;
-  savingsMonthly?: string | null;
-  freeMonthly?: string | null;
-  incomeAfterTaxMonthly?: string | null;
-  taxesSharePct?: string | null;
-  expenseSharePct?: string | null;
-  savingsSharePct?: string | null;
-  freeSharePct?: string | null;
-  expenseAfterTaxPct?: string | null;
-  savingsAfterTaxPct?: string | null;
-  thirteenthSalaryBase?: string | null;
-  annualBonusBase?: string | null;
-  yearEndExtraBase?: string | null;
-  incomeAnnual?: string | null;
-  expensesAnnual?: string | null;
-  taxesAnnual?: string | null;
-  savingsAnnual?: string | null;
-  freeAnnual?: string | null;
-  incomeAfterTaxAnnual?: string | null;
+  householdMonthly: PeriodTotals;
+  householdAnnual: PeriodTotals;
+  peopleMonthly: PersonPeriodTotals[];
+  peopleAnnual: PersonPeriodTotals[];
+  expenseCategories: CashflowCategory[];
+  savingCategories: CashflowCategory[];
+  taxCategories: CashflowCategory[];
+  expenseCategoryBreakdown: CategoryBreakdown[];
+  savingCategoryBreakdown: CategoryBreakdown[];
+  taxCategoryBreakdown: CategoryBreakdown[];
+  allowanceMonthly: string | null;
   missingFx: boolean;
 }

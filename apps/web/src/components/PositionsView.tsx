@@ -197,7 +197,7 @@ export function PositionsView({
                           </button>
                           {expanded ? (
                             <div className="mt-2 rounded-2xl bg-sand/40 p-4">
-                              {detail && detail.instrument === row.instrument ? (
+                              {detail && detail.instrument === detailInstrument(row) ? (
                                 detailPanel
                               ) : (
                                 <PositionFacts row={row} detail={null} />
@@ -231,7 +231,7 @@ function PositionFacts({ row, detail }: { row: OpenHoldingRow; detail: Detail | 
           detail?.price
             ? `${t("common.chf")} ${formatMoney(locale, detail.price)}${detail.priceDate ? ` · ${formatDate(locale, detail.priceDate.slice(0, 10))}` : ""}`
             : row.price
-              ? `${t("common.chf")} ${formatMoney(locale, row.price)}`
+              ? `${row.priceCurrency ?? t("common.chf")} ${formatMoney(locale, row.price)}`
               : t("common.notAvailable")
         }
       />
@@ -267,6 +267,11 @@ function Fact({ label, value }: { label: string; value: string }) {
       <dd className="text-right font-medium">{value}</dd>
     </div>
   );
+}
+
+/** The instrument in the detail of a row. A coin has its symbol there, and the id of the holding in the row. */
+function detailInstrument(row: OpenHoldingRow): string | null {
+  return row.kind === "crypto" ? row.ticker : row.instrument;
 }
 
 function groupOf(row: OpenHoldingRow): GroupId {

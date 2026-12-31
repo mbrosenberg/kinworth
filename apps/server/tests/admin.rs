@@ -544,3 +544,33 @@ async fn responses_carry_security_headers() {
     assert_eq!(headers["x-content-type-options"], "nosniff");
     assert_eq!(headers["x-frame-options"], "DENY");
 }
+
+#[tokio::test]
+async fn the_time_zone_from_the_settings_dates_the_rows_also_after_a_restart() {
+    let zone = |state: &kinworth_server::AppState| {
+        let ledger = state.vault.ledger().unwrap();
+        let conn = ledger.lock().unwrap();
+        kinworth_core::get_snapshot_timezone(&conn).unwrap().name()
+    };
+    // Without a login, the server opens the ledger in another way.
+    let (dir, state) = insecure_state();
+    assert_eq!(zone(&state), "Europe/Zurich");
+    let body = json!({
+        "refreshIntervalHours": 0,
+        "snapshotEnabled": true,
+        "snapshotTime": "22:30",
+        "snapshotTz": "Asia/Tokyo"
+    });
+    let (status, body, _) = json_request(
+        state.clone(),
+        "PUT",
+        "/api/admin/settings",
+        Some(body),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(zone(&state), "Asia/Tokyo");
+    drop(state);
+    assert_eq!(zone(&insecure_started_in(dir.path())), "Asia/Tokyo");
+}

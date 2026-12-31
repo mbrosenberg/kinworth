@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import type { LedgerClient } from "../api";
+import { readFailure, type LedgerClient } from "../api";
 import type { PillarAccountRow } from "../pillars";
 import type { Dashboard, IsinAliasView, PositionDetail, PositionQuery } from "../types";
 import type { Notices } from "./useNotice";
@@ -33,6 +33,8 @@ export function useDetails({
   const [query, setQuery] = useState<PositionQuery | null>(null);
   const [fromAccount, setFromAccount] = useState(false);
   const [aliases, setAliases] = useState<IsinAliasView[]>([]);
+  // Every request for a detail has a query object of its own. This is the one of the newest.
+  const newestQuery = useRef<PositionQuery | null>(null);
 
   // Keep the open account in step with the book. Close it when it is gone.
   useEffect(() => {
@@ -54,18 +56,30 @@ export function useDetails({
     }
   }, [accountRow, dashboard, person]);
 
+  /** Load a position. The answer is dropped when another one was asked for, or it was closed. */
+  async function load(client: LedgerClient, next: PositionQuery) {
+    newestQuery.current = next;
+    setQuery(next);
+    const loaded = await client.getPositionDetail(next);
+    if (newestQuery.current === next) {
+      setDetail(loaded);
+    }
+  }
+
   async function openPosition(next: PositionQuery, openedFromAccount = false) {
     const client = session.clientRef.current;
     if (!client) {
       return;
     }
+    setDetail(null);
+    setFromAccount(openedFromAccount);
     try {
-      setFromAccount(openedFromAccount);
-      setQuery(next);
-      setDetail(await client.getPositionDetail(next));
+      await load(client, next);
       await loadAliases(client);
     } catch (err) {
-      notices.showFailure(err);
+      if (newestQuery.current === next) {
+        notices.showFailure(err);
+      }
     }
   }
 
@@ -73,23 +87,36 @@ export function useDetails({
     setAliases(await client.listIsinAliases());
   }
 
-  /** Load the open position again after a change. */
+  /**
+   * Load the open position again after a change, unless another one was opened
+   * meanwhile. Close it when the change left nothing of it.
+   */
   async function reloadPosition(client: LedgerClient) {
-    if (query) {
-      setDetail(await client.getPositionDetail(query));
+    if (!query || newestQuery.current !== query) {
+      return;
+    }
+    const next = { ...query };
+    try {
+      await load(client, next);
+    } catch (err) {
+      if (readFailure(err).code !== "unknown_security") {
+        throw err;
+      }
+      if (newestQuery.current === next) {
+        closePosition();
+      }
     }
   }
 
   /** Follow the open position to the security that took its place. */
   async function moveToSuccessor(client: LedgerClient, instrument: string) {
-    if (query) {
-      const next = { ...query, instrument };
-      setQuery(next);
-      setDetail(await client.getPositionDetail(next));
+    if (query && newestQuery.current === query) {
+      await load(client, { ...query, instrument });
     }
   }
 
   function clearPosition() {
+    newestQuery.current = null;
     setDetail(null);
     setQuery(null);
   }
@@ -117,8 +144,6 @@ export function useDetails({
     moveToSuccessor,
     clearPosition,
     closePosition,
-    /** Hide a position that was just deleted. */
-    hidePosition: () => setDetail(null),
     leaveAccountOrigin: () => setFromAccount(false),
     aliases,
     loadAliases,

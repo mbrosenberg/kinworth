@@ -19,6 +19,7 @@ import { useLedger } from "./app/useLedger";
 import { useLedgerJobs } from "./app/useLedgerJobs";
 import { useNavigation } from "./app/useNavigation";
 import { useNotice } from "./app/useNotice";
+import { useOpenPage } from "./app/useOpenPage";
 import { usePasswordChange } from "./app/usePasswordChange";
 import { usePersonFilter } from "./app/usePersonFilter";
 import { usePositionEdits } from "./app/usePositionEdits";
@@ -52,7 +53,8 @@ export function App() {
 
 /**
  * The app behind the sign-in card. It starts anew with each session, so nobody
- * finds the open pages, forms, or notices of the person before.
+ * finds the open pages, forms, or notices of the person before. `useOpenPage`
+ * brings the same person back to their page.
  */
 function SignedInApp({ session }: { session: Session }) {
   const { t } = useI18n();
@@ -61,17 +63,18 @@ function SignedInApp({ session }: { session: Session }) {
   const [assumptionsOpen, setAssumptionsOpen] = useState(false);
   const nav = useNavigation();
   const { view, wealthPane, setWealthPane } = nav;
+  useOpenPage(session, nav);
   const passwordChange = usePasswordChange();
   const notices = useNotice();
   const { notice, setNotice } = notices;
 
-  // The hooks below run their effects in this order: load the book, then follow
-  // it with the import account, the person, and the open details.
+  // The hooks below run their effects in this order: settle the person, load the
+  // book, then follow it with the import account and the open details.
   const book = useBook();
   const { dashboard, cashflow } = book;
-  useBookLoad(session, book, notices);
-  const importAccount = useImportAccount(dashboard);
   const { person, visibleDashboard, changePerson } = usePersonFilter(dashboard);
+  useBookLoad(session, book, notices, person);
+  const importAccount = useImportAccount(dashboard);
   const totals = visibleDashboard === null ? null : wealthTotals(visibleDashboard);
   const accountRows =
     visibleDashboard === null
@@ -272,7 +275,7 @@ function SignedInApp({ session }: { session: Session }) {
   }
 
   const ready = dashboard !== null && visibleDashboard !== null && dashboard.scope === null;
-  const lockVault = session.canLock ? () => void session.lockNow() : undefined;
+  const lockVault = session.canLock ? () => void session.lockNow().catch(notices.showFailure) : undefined;
 
   return (
     <div className="mx-auto flex min-h-dvh min-w-0 max-w-[1280px] flex-col gap-4 overflow-x-hidden py-4 pb-[calc(5.75rem+env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] md:px-5 md:pb-4">
@@ -290,7 +293,7 @@ function SignedInApp({ session }: { session: Session }) {
         onManage={canEdit ? openManage : undefined}
         onExport={session.preview ? undefined : () => setExportOpen(true)}
         onSettings={session.isAdmin ? () => navigateToView("settings") : undefined}
-        onLogout={session.canSignOut ? () => void session.signOut() : undefined}
+        onLogout={session.canSignOut ? () => void session.signOut().catch(notices.showFailure) : undefined}
         onLockVault={lockVault}
         user={session.user}
       />
@@ -340,6 +343,7 @@ function SignedInApp({ session }: { session: Session }) {
       ) : view === "settings" && session.isAdmin ? (
         <SettingsPage
           vaultUnlocked={session.vaultState === "unlocked"}
+          onKeySwitched={session.keySwitched}
           onChangePassword={session.vaultKeyMode === "local_password" ? passwordChange.show : undefined}
         />
       ) : ready ? (

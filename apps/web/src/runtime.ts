@@ -26,48 +26,30 @@ export interface HealthStatus {
   openbaoAvailable: boolean;
 }
 
-export function parseSessionUser(value: unknown): SessionUser | null {
+function parseSessionUser(value: unknown): SessionUser | null {
   if (typeof value !== "object" || value === null) {
     return null;
   }
   const record = value as Record<string, unknown>;
   const role = isRole(record.role) ? record.role : null;
   const authMode =
-    record.authMode === "local" || record.authMode === "oidc" || record.authMode === "both"
-      ? record.authMode
-      : record.auth_mode === "local" || record.auth_mode === "oidc" || record.auth_mode === "both"
-        ? record.auth_mode
-        : null;
-  const displayName =
-    typeof record.displayName === "string"
-      ? record.displayName
-      : typeof record.display_name === "string"
-        ? record.display_name
-        : null;
+    record.authMode === "local" || record.authMode === "oidc" || record.authMode === "both" ? record.authMode : null;
   if (
     typeof record.id !== "string" ||
     typeof record.username !== "string" ||
-    displayName === null ||
+    typeof record.displayName !== "string" ||
     role === null ||
     authMode === null
   ) {
     return null;
   }
-  const email =
-    typeof record.email === "string" && record.email.length > 0
-      ? record.email
-      : typeof record.oidcEmail === "string" && record.oidcEmail.length > 0
-        ? record.oidcEmail
-        : typeof record.oidc_email === "string" && record.oidc_email.length > 0
-          ? record.oidc_email
-          : null;
   return {
     id: record.id,
     username: record.username,
-    displayName,
+    displayName: record.displayName,
     role,
     authMode,
-    email,
+    email: typeof record.email === "string" && record.email.length > 0 ? record.email : null,
   };
 }
 
@@ -82,6 +64,23 @@ function asVaultState(value: unknown): VaultState {
   return "unlocked";
 }
 
+/** Status that the server reports, also in the answer to a sign-in. */
+export function parseHealth(body: Record<string, unknown>): HealthStatus {
+  const provider = body.oidcProviderName;
+  return {
+    ok: body.ok === true,
+    state: asVaultState(body.state),
+    authenticated: body.authenticated === true,
+    hasExistingData: body.hasExistingData === true,
+    authRequired: body.authRequired === true,
+    oidcEnabled: body.oidcEnabled === true,
+    oidcProviderName: typeof provider === "string" && provider.length > 0 ? provider : null,
+    user: parseSessionUser(body.user),
+    vaultKeyMode: asVaultKeyMode(body.vaultKeyMode),
+    openbaoAvailable: body.openbaoAvailable === true,
+  };
+}
+
 /** Probe the home-network server. Returns null when `/api/health` is unreachable. */
 export async function probeHealth(): Promise<HealthStatus | null> {
   try {
@@ -89,40 +88,8 @@ export async function probeHealth(): Promise<HealthStatus | null> {
     if (!response.ok) {
       return null;
     }
-    const body = (await response.json()) as {
-      ok?: unknown;
-      state?: unknown;
-      authenticated?: unknown;
-      hasExistingData?: unknown;
-      has_existing_data?: unknown;
-      authRequired?: unknown;
-      auth_required?: unknown;
-      oidcEnabled?: unknown;
-      oidc_enabled?: unknown;
-      oidcProviderName?: unknown;
-      oidc_provider_name?: unknown;
-      user?: unknown;
-      vaultKeyMode?: unknown;
-      vault_key_mode?: unknown;
-      openbaoAvailable?: unknown;
-      openbao_available?: unknown;
-    };
-    if (typeof body.ok !== "boolean") {
-      return null;
-    }
-    const provider = body.oidcProviderName ?? body.oidc_provider_name;
-    return {
-      ok: body.ok,
-      state: asVaultState(body.state),
-      authenticated: body.authenticated === true,
-      hasExistingData: body.hasExistingData === true || body.has_existing_data === true,
-      authRequired: body.authRequired === true || body.auth_required === true,
-      oidcEnabled: body.oidcEnabled === true || body.oidc_enabled === true,
-      oidcProviderName: typeof provider === "string" && provider.length > 0 ? provider : null,
-      user: parseSessionUser(body.user),
-      vaultKeyMode: asVaultKeyMode(body.vaultKeyMode ?? body.vault_key_mode),
-      openbaoAvailable: body.openbaoAvailable === true || body.openbao_available === true,
-    };
+    const body = (await response.json()) as Record<string, unknown>;
+    return typeof body.ok === "boolean" ? parseHealth(body) : null;
   } catch {
     return null;
   }

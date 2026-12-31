@@ -1,163 +1,36 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { AccountDrawer } from "./components/AccountDrawer";
 import { GearMenu } from "./components/GearMenu";
 import { Header } from "./components/Header";
 import { ManageHub } from "./components/ManageHub";
+import { ManualItemsPanel } from "./components/ManualItemsPanel";
 import { PillarDrilldown } from "./components/PillarDrilldown";
 import { PositionDetail } from "./components/PositionDetail";
 import { PositionsView } from "./components/PositionsView";
 import { WealthHome } from "./components/WealthHome";
-import { I18nProvider } from "./i18n";
-import { ThemeProvider } from "./theme";
+import { brokerDashboard, sampleMembers } from "./testData";
+import { render } from "./testMarkup";
 import { de } from "./i18n/de";
 import { groupPillars, wealthTotals, type PillarAccountRow } from "./pillars";
 import { todayLocalIso } from "./timezone";
 import { FREE_ASSETS_ACCOUNT, PILLAR_3A_ACCOUNT, type Dashboard } from "./types";
 
-function sampleDashboard(): Dashboard {
-  return {
-    scope: null,
-    headline: {
-      cashBalanceChf: "60",
-      investedCost: "70",
-      cashPlusCost: "130",
-      marketValue: "80",
-      unrealizedPnl: "10",
-      portfolioValue: "140",
-      realizedPnl: "0",
-      dividends: "0",
-      interest: "0",
-      buys: "70",
-      sells: "0",
-      transactionCount: 2,
-      fxCount: 0,
-      pricesComplete: true,
-      figuresIncomplete: false,
-      baseCurrency: "CHF",
-      cashLines: [],
-      cashTotalBase: "60",
-      pricesAsOf: "2024-06-01",
-      fxAsOf: "2024-06-01",
-      missingFx: false,
-      manualAssetsTotal: "0",
-      liabilitiesTotal: "0",
-    },
-    accounts: [
-      {
-        key: FREE_ASSETS_ACCOUNT,
-        kind: "broker",
-        name: "Sample Brokerage",
-        cashBalanceChf: "40",
-        cashUpdatedAt: "2024-06-01T00:00:00Z",
-        investedCost: "50",
-        marketValue: "55",
-        unrealizedPnl: "5",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
-        transactionCount: 1,
-        pricesComplete: true,
-        cashLines: [{ currency: "CHF", amount: "40", amountBase: "40", updatedAt: "2024-06-01T00:00:00Z", missingFx: false }],
-        cashTotalBase: "40",
-        ownerId: 1,
-        institution: "Broker Beta",
-        category: "free_assets",
-      },
-      {
-        key: PILLAR_3A_ACCOUNT,
-        kind: "broker",
-        name: "Sample Pillar 3a",
-        cashBalanceChf: "20",
-        cashUpdatedAt: "2024-06-01T00:00:00Z",
-        investedCost: "20",
-        marketValue: "25",
-        unrealizedPnl: "5",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
-        transactionCount: 1,
-        pricesComplete: true,
-        cashLines: [{ currency: "CHF", amount: "20", amountBase: "20", updatedAt: "2024-06-01T00:00:00Z", missingFx: false }],
-        cashTotalBase: "20",
-        ownerId: 2,
-        institution: "Broker Beta",
-        category: "pillar3a",
-      },
-    ],
-    holdings: [
-      {
-        accountKey: FREE_ASSETS_ACCOUNT,
-        isin: "IE00SYNTH001",
-        securityName: "Sample Equity ETF",
-        shares: "2",
-        costBasisChf: "50",
-        costBasis: "50",
-        realizedPnlChf: "0",
-        realizedPnl: "0",
-        dividendsChf: "0",
-        dividends: "0",
-        figuresIncomplete: false,
-        closed: false,
-        price: "27.5",
-        priceCurrency: "CHF",
-        priceAsOf: "2024-06-01",
-        priceSource: "manual",
-        marketValue: "55",
-        unrealizedPnl: "5",
-        missingPrice: false,
-        missingFx: false,
-        ownerId: 1,
-      },
-      {
-        accountKey: PILLAR_3A_ACCOUNT,
-        isin: "IE00SYNTH002",
-        securityName: "Sample Bond ETF",
-        shares: "1",
-        costBasisChf: "20",
-        costBasis: "20",
-        realizedPnlChf: "0",
-        realizedPnl: "0",
-        dividendsChf: "0",
-        dividends: "0",
-        figuresIncomplete: false,
-        closed: false,
-        price: "25",
-        priceCurrency: "CHF",
-        priceAsOf: "2024-06-01",
-        priceSource: "manual",
-        marketValue: "25",
-        unrealizedPnl: "5",
-        missingPrice: false,
-        missingFx: false,
-        ownerId: 2,
-      },
-    ],
-    crypto: [],
-    manuals: [],
-    familyMembers: [
-      { id: 1, name: "Person A", kind: "person", sortOrder: 1 },
-      { id: 2, name: "Person B", kind: "person", sortOrder: 2 },
-    ],
+function testDashboard(): Dashboard {
+  return brokerDashboard({
+    familyMembers: sampleMembers().filter((member) => member.kind === "person"),
     owners: [
       { ownerId: 1, name: "Person A", kind: "person", netWorth: "95.00", sharePct: "67.857143" },
       { ownerId: 2, name: "Person B", kind: "person", netWorth: "45.00", sharePct: "32.142857" },
       { ownerId: 3, name: "Joint", kind: "joint", netWorth: "0.00", sharePct: "0" },
     ],
-    unpricedOpenCount: 0,
-    hasTransactions: true,
-  };
-}
-
-function render(node: ReturnType<typeof createElement>): string {
-  return renderToStaticMarkup(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
+  });
 }
 
 describe("wealth redesign", () => {
-  const dashboard = sampleDashboard();
+  const dashboard = testDashboard();
   const groups = groupPillars(dashboard);
   const totals = wealthTotals(dashboard);
 
@@ -343,6 +216,69 @@ describe("wealth redesign", () => {
     assert.match(html, /Person A/);
   });
 
+  it("dates the last price refresh and says today only for today", () => {
+    const refreshed = (at: string) => [
+      render(
+        createElement(GearMenu, {
+          lastMarketRefreshAt: at,
+          pendingRefresh: false,
+          quotesLive: true,
+          defaultOpen: true,
+        }),
+      ),
+      render(
+        createElement(ManageHub, {
+          members: [],
+          accounts: [],
+          manuals: [],
+          aliases: [],
+          unpricedCount: 0,
+          lastMarketRefreshAt: at,
+          preview: false,
+          onClose: () => undefined,
+          onOpenAccounts: () => undefined,
+          onImport: () => undefined,
+          onOpenManuals: () => undefined,
+          onOpenQuotes: () => undefined,
+          onOpenMembers: () => undefined,
+          onRefresh: () => undefined,
+        }),
+      ),
+      render(
+        createElement(ManualItemsPanel, {
+          members: dashboard.familyMembers,
+          manuals: [
+            {
+              id: 1,
+              name: "Sample Residence",
+              category: "real_estate",
+              isLiability: false,
+              amount: "1",
+              currency: "CHF",
+              amountBase: "1",
+              signedBase: "1",
+              missingFx: false,
+              ownerId: 1,
+              notes: null,
+              institution: null,
+              updatedAt: at,
+            },
+          ],
+          pending: false,
+          onUpdateManual: () => undefined,
+          onCreateManual: () => undefined,
+        }),
+      ),
+    ];
+    for (const html of refreshed("2024-06-10T06:15:00Z")) {
+      assert.match(html, /10\.06\.2024/);
+      assert.doesNotMatch(html, new RegExp(de.common.today));
+    }
+    for (const html of refreshed(new Date().toISOString())) {
+      assert.match(html, new RegExp(de.common.today));
+    }
+  });
+
   it("renders the account slide-over", () => {
     const row = groups[0]?.investments[0];
     assert.ok(row);
@@ -356,7 +292,7 @@ describe("wealth redesign", () => {
   });
 
   it("names an incomplete cost basis in the position rows instead of a performance figure", () => {
-    const partial = sampleDashboard();
+    const partial = testDashboard();
     const holding = partial.holdings.find((item) => item.accountKey === FREE_ASSETS_ACCOUNT);
     assert.ok(holding);
     holding.figuresIncomplete = true;
@@ -417,6 +353,8 @@ describe("wealth redesign", () => {
       }),
     );
     assert.ok(detail.includes(de.holdings.partialHint));
+    assert.ok(!detail.includes(de.detail.avgCostNative), "an unknown native cost has no row");
+    assert.ok(!detail.includes(de.detail.costNative));
   });
 
   it("offers to remove a manual price only while one is active", () => {
@@ -487,7 +425,7 @@ describe("wealth redesign", () => {
 
   it("says why the totals are empty while a liability has no CHF value", () => {
     assert.equal(renderHome(dashboard).includes(de.summary.liabilityUnvalued), false);
-    const withDebt = sampleDashboard();
+    const withDebt = testDashboard();
     withDebt.manuals.push({
       id: 99,
       name: "Sample Foreign Loan",
@@ -570,6 +508,41 @@ describe("wealth redesign", () => {
     assert.doesNotMatch(drawer, new RegExp(`${de.pillars.cash} ·`));
   });
 
+  it("takes no yearly value for a depot and lets an older one be deleted", () => {
+    const dashboard = testDashboard();
+    const depot = dashboard.accounts[0]!;
+    depot.category = "pillar2";
+    const open = (canEdit = true) => {
+      const row = groupPillars(dashboard).flatMap((group) => group.investments).find((item) => item.accountKey === depot.key);
+      assert.ok(row);
+      return render(
+        createElement(AccountDrawer, {
+          dashboard,
+          row,
+          members: dashboard.familyMembers,
+          totalWealth: null,
+          onSavePillar2Entry: canEdit ? () => undefined : undefined,
+          onDeletePillar2Entry: canEdit ? () => undefined : undefined,
+          onClose: () => undefined,
+          onOpenPosition: () => undefined,
+        }),
+      );
+    };
+    assert.doesNotMatch(open(), new RegExp(de.hub.pillar2Value.replace(/[()]/g, "\\$&")));
+
+    depot.pillar2Entries = [{ year: 2023, valueChf: "80000", updatedAt: "2023-12-31T00:00:00Z" }];
+    const drawer = open();
+    assert.doesNotMatch(drawer, new RegExp(de.hub.pillar2Value.replace(/[()]/g, "\\$&")));
+    assert.ok(drawer.includes(`${de.accountDrawer.pillar2DepotHint} ${de.accountDrawer.pillar2DepotDelete}`));
+    assert.ok(drawer.includes(de.hub.pillar2Delete.replace("{year}", "2023")));
+
+    // A viewer has no button for it, so nobody asks them to delete it.
+    const readOnly = open(false);
+    assert.ok(readOnly.includes(de.accountDrawer.pillar2DepotHint));
+    assert.ok(!readOnly.includes(de.accountDrawer.pillar2DepotDelete));
+    assert.ok(!readOnly.includes(de.hub.pillar2Delete.replace("{year}", "2023")));
+  });
+
   it("keeps Free Assets, Pillar 3a, crypto, and cash drawers isolated", () => {
     const isolated = isolationDashboard();
     const isolatedGroups = groupPillars(isolated);
@@ -648,7 +621,7 @@ describe("wealth redesign", () => {
 });
 
 function scopedDashboard(): Dashboard {
-  const dashboard = sampleDashboard();
+  const dashboard = testDashboard();
   const brokerage = dashboard.accounts[0];
   assert.ok(brokerage);
   brokerage.cashBalanceChf = "30";
@@ -661,7 +634,7 @@ function scopedDashboard(): Dashboard {
 }
 
 function isolationDashboard(): Dashboard {
-  const dashboard = sampleDashboard();
+  const dashboard = testDashboard();
   const free = dashboard.accounts[0];
   const pillar = dashboard.accounts[1];
   assert.ok(free);

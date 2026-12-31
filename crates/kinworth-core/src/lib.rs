@@ -6,6 +6,8 @@
 //! Version 1 implements the CSV template described in `docs/import.md`.
 
 #![forbid(unsafe_code)]
+// The server log is not encrypted. Nothing from the ledger may be printed there.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod accounts;
 mod app_settings;
@@ -53,17 +55,17 @@ mod wealth_history;
 mod yahoo;
 
 pub use accounts::{
-    account_accepts_import, create_account, create_cash_account, delete_cash_account,
-    get_ledger_account, list_ledger_accounts, rename_cash_account, update_account, AccountInput,
-    AccountUpdate, LedgerAccount, BROKER_ACCOUNT_KIND, CASH_ACCOUNT_BROKER, CASH_ACCOUNT_KIND,
-    CATEGORY_FREE_ASSETS, CATEGORY_PILLAR3A, CRYPTO_ACCOUNT_KIND, DEFAULT_BROKER_ID,
+    account_accepts_import, create_account, create_cash_account, default_pillar,
+    delete_cash_account, get_ledger_account, list_ledger_accounts, rename_cash_account,
+    update_account, AccountInput, AccountUpdate, LedgerAccount, BROKER_ACCOUNT_KIND,
+    CASH_ACCOUNT_BROKER, CASH_ACCOUNT_KIND, CATEGORY_FREE_ASSETS, CATEGORY_PILLAR3A,
+    CRYPTO_ACCOUNT_KIND, DEFAULT_BROKER_ID,
 };
 pub use app_settings::{
     ensure_app_settings_table, link_users_to_issuer, load_oidc_client, load_or_seed_app_settings,
     save_app_settings, save_oidc_client, snapshot_enabled_at, validate_app_settings, AppSettings,
-    AppSettingsDefaults, OidcClientSettings, KEY_OIDC_CLIENT, KEY_OIDC_ENABLED,
-    KEY_OIDC_PROVIDER_NAME, KEY_REFRESH_INTERVAL_HOURS, KEY_SNAPSHOT_ENABLED, KEY_SNAPSHOT_TIME,
-    KEY_SNAPSHOT_TZ, MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS,
+    OidcClientSettings, KEY_OIDC_CLIENT, KEY_OIDC_ENABLED, KEY_OIDC_PROVIDER_NAME,
+    KEY_REFRESH_INTERVAL_HOURS, KEY_SNAPSHOT_ENABLED, KEY_SNAPSHOT_TIME, KEY_SNAPSHOT_TZ,
 };
 pub use audit::{
     append_audit_events, list_audit_log, AuditAction, AuditEntry, AuditEvent, AuditOutcome,
@@ -83,15 +85,14 @@ pub use cashflow::{
     create_recurring_expense, create_recurring_saving, create_recurring_tax,
     delete_cashflow_category, delete_recurring_expense, delete_recurring_saving,
     delete_recurring_tax, get_cashflow_category, get_member_income, get_recurring_expense,
-    get_recurring_saving, get_recurring_tax, list_cashflow_categories, list_member_incomes,
-    list_recurring_expenses, list_recurring_savings, list_recurring_taxes, monthly_equivalent,
-    summarize_cashflow, update_cashflow_category, update_recurring_expense,
-    update_recurring_saving, update_recurring_tax, upsert_member_income, CashflowCategory,
-    CashflowCategoryInput, CashflowCategoryUpdate, CashflowSummary, CategoryBreakdown,
-    ExpenseCashflow, HouseholdTotals, JointSplit, MemberIncome, MemberIncomeInput, PeriodTotals,
-    PersonCashflow, PersonPeriodTotals, RecurringExpense, RecurringExpenseInput, RecurringSaving,
-    RecurringSavingInput, RecurringTax, RecurringTaxInput, SavingCashflow, SavingSplit,
-    SavingSplitCashflow, SavingSplitInput, SplitShare, TaxCashflow, CATEGORY_CASH_RESERVES,
+    list_cashflow_categories, list_member_incomes, list_recurring_expenses, list_recurring_savings,
+    list_recurring_taxes, monthly_equivalent, summarize_cashflow, update_cashflow_category,
+    update_recurring_expense, update_recurring_saving, update_recurring_tax, upsert_member_income,
+    CashflowCategory, CashflowCategoryInput, CashflowCategoryUpdate, CashflowSummary,
+    CategoryBreakdown, ExpenseCashflow, HouseholdTotals, MemberIncome, MemberIncomeInput,
+    PeriodTotals, PersonCashflow, PersonPeriodTotals, RecurringExpense, RecurringExpenseInput,
+    RecurringSaving, RecurringSavingInput, RecurringTax, RecurringTaxInput, SavingCashflow,
+    SavingSplit, SavingSplitCashflow, SavingSplitInput, TaxCashflow, CATEGORY_CASH_RESERVES,
     CATEGORY_ETF, CATEGORY_GROCERIES, CATEGORY_HEALTH, CATEGORY_HOUSING, CATEGORY_LEISURE,
     CATEGORY_MOBILITY, CATEGORY_OTHER, CATEGORY_OTHER_SAVING, CATEGORY_PILLAR_2,
     CATEGORY_PILLAR_3A, CATEGORY_SUBSCRIPTIONS, CATEGORY_TAXES, CATEGORY_UTILITIES,
@@ -107,7 +108,7 @@ pub use crypto_price::{
 };
 pub use csv_text::{protect_csv_text, restore_csv_text};
 pub use currency::{crypto_instrument_id, normalize_crypto_symbol, CRYPTO_INSTRUMENT_PREFIX};
-pub use decimal_util::{canonical_decimal, parse_localized_decimal};
+pub use decimal_util::{amount_in_range, canonical_decimal, parse_localized_decimal};
 pub use depot_history::{
     list_depot_history, list_depot_history_on, DepotAccountOption, DepotCoverage,
     DepotFallbackPosition, DepotHistory, DepotHistoryFilter, DepotHistoryPoint,
@@ -166,8 +167,8 @@ pub use institutions::{
     rename_institution, DeleteImpact, Institution,
 };
 pub use isin_alias::{
-    alias_map, aliased_from_isins, canonical_isin, delete_isin_alias, list_isin_aliases,
-    resolve_isin, upsert_isin_alias, IsinAlias,
+    alias_map, aliased_from_isins, delete_isin_alias, list_isin_aliases, resolve_isin,
+    upsert_isin_alias, IsinAlias,
 };
 pub use listings::{
     get_listing, list_listings, set_manual_listing, set_manual_ticker, upsert_automatic_listing,
@@ -197,9 +198,9 @@ pub use pricing::{
     clear_manual_price, latest_fx_date, latest_price_date, list_fx_rates, list_market_prices,
     manual_price_override, parse_iso_date, render_cash_report, render_valuation,
     set_manual_fx_rate, set_manual_price, upsert_fx_rate, upsert_market_price, AccountCashTotal,
-    CachePolicy, CachingPricingService, CashBook, CashValuation, CryptoValuation, FxQuote,
-    FxRateProvider, ManualValuation, NoopProvider, PortfolioValuation, PositionValuation,
-    PriceProvider, PriceQuote, ResolvedFx, ValuationGap, MANUAL_SOURCE,
+    CachePolicy, CachingPricingService, CashValuation, CryptoValuation, FxQuote, FxRateProvider,
+    ManualValuation, NoopProvider, PortfolioValuation, PositionValuation, PriceProvider,
+    PriceQuote, ResolvedFx, ValuationGap, MANUAL_SOURCE,
 };
 pub use projection::{
     clamp_projection_horizon_years, get_projection_horizon, set_projection_horizon,
@@ -207,7 +208,8 @@ pub use projection::{
     MAX_PROJECTION_HORIZON_YEARS, MIN_PROJECTION_HORIZON_YEARS,
 };
 pub use refresh::{
-    market_freshness, refresh_market_data, MarketFreshness, RefreshFailure, RefreshReport,
+    market_freshness, refresh_market_data, MarketFreshness, RefreshFailure, RefreshMode,
+    RefreshReport,
 };
 pub use rusqlite::Connection;
 pub use settings::{
@@ -218,21 +220,23 @@ pub use storage::{
     abort_encrypted_copy, commit_encrypted_copy, copy_ledger, encrypting_tmp_path,
     finish_interrupted_encryption, get_cash_balance, import_bytes, import_transactions,
     is_plaintext_sqlite, last_import_at, list_positions, list_transactions, open_in_memory,
-    open_path, open_path_with_key, plaintext_backup_paths, portfolio_summary, pre_upgrade_path,
-    prepare_encrypted_copy, rebuild_all_positions, set_cash_balance, CashBalance, ImportOutcome,
-    StoredPosition, StoredTransaction,
+    open_path, open_path_to_copy, open_path_with_key, plaintext_backup_paths, portfolio_summary,
+    pre_upgrade_path, prepare_encrypted_copy, rebuild_all_positions, set_cash_balance, CashBalance,
+    ImportOutcome, StoredPosition, StoredTransaction,
 };
 pub use summary::{
     render_summary, summarize, AccountSummary, KindTotals, PortfolioSummary, SummaryInput,
 };
 pub use users::{
-    authenticate_local, bind_oidc_subject, bootstrap_users, create_user, delete_user,
-    ensure_users_table, find_oidc_account, find_oidc_user, find_unlinked_sso_user, find_user_by_id,
-    find_user_by_username, first_active_admin, get_user, has_password_admin, hash_password,
-    list_users, provision_oidc_admin, provision_oidc_user, replace_household_password,
-    set_user_password, sync_oidc_role, touch_login, update_user, verify_password, OidcRoleSync,
-    SessionUser, User, UserCreate, UserUpdate, AUTH_MODE_BOTH, AUTH_MODE_LOCAL, AUTH_MODE_OIDC,
-    BOOTSTRAP_ADMIN_DISPLAY_NAME, BOOTSTRAP_ADMIN_USERNAME, ROLE_ADMIN, ROLE_MEMBER, ROLE_VIEWER,
+    authenticate_local, bind_oidc_subject, bootstrap_users, create_user, create_user_with_hash,
+    delete_user, ensure_users_table, find_oidc_account, find_oidc_user, find_unlinked_sso_user,
+    find_user_by_id, find_user_by_username, first_active_admin, get_user, has_password_admin,
+    hash_password, list_users, provision_oidc_admin, provision_oidc_user,
+    replace_household_password, set_user_password, set_user_password_hash, sync_oidc_role,
+    touch_login, update_user, verify_password, HashedPassword, OidcRoleSync, PasswordLogin,
+    SessionUser, User, UserCreate, UserUpdate, VerifiedLogin, AUTH_MODE_BOTH, AUTH_MODE_LOCAL,
+    AUTH_MODE_OIDC, BOOTSTRAP_ADMIN_DISPLAY_NAME, BOOTSTRAP_ADMIN_USERNAME, ROLE_ADMIN,
+    ROLE_MEMBER, ROLE_VIEWER,
 };
 pub use wealth_history::{
     list_wealth_history, list_wealth_history_on, WealthGap, WealthGapKind, WealthHistory,

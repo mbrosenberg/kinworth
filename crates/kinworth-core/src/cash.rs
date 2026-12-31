@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono_tz::Tz;
 use rusqlite::{params, Connection, OptionalExtension};
 use rust_decimal::Decimal;
 
@@ -105,8 +106,12 @@ pub fn ensure_cash_history(conn: &Connection) -> Result<()> {
     for row in rows {
         pending.push(row?);
     }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let tz = get_snapshot_timezone(conn)?;
     for (account_id, currency, amount, updated_at, created_at) in pending {
-        let valid_from = stamp_date(conn, &updated_at)?;
+        let valid_from = stamp_date(tz, &updated_at)?;
         conn.execute(
             "INSERT INTO account_cash_history (
                 account_id, currency, valid_from, amount, recorded_at
@@ -445,13 +450,10 @@ fn backfill_chf(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Local calendar day of a stored timestamp.
-pub(crate) fn stamp_date(conn: &Connection, stamp: &str) -> Result<NaiveDate> {
+/// Calendar day of a stored timestamp in `tz`.
+pub(crate) fn stamp_date(tz: Tz, stamp: &str) -> Result<NaiveDate> {
     match DateTime::parse_from_rfc3339(stamp) {
-        Ok(moment) => Ok(local_date(
-            moment.with_timezone(&Utc),
-            get_snapshot_timezone(conn)?,
-        )),
+        Ok(moment) => Ok(local_date(moment.with_timezone(&Utc), tz)),
         Err(_) => parse_date(stamp.get(..10).unwrap_or(stamp)),
     }
 }

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db_util::timestamp;
 use crate::error::{Error, Result};
+use crate::settings::{set_snapshot_timezone, DEFAULT_SNAPSHOT_TIMEZONE};
 
 const APP_SETTINGS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -35,9 +36,9 @@ pub const KEY_OIDC_CLIENT: &str = "oidc_client";
 const KEY_OIDC_LINKED_ISSUER: &str = "oidc_linked_issuer";
 
 /// Longest pause between two background refreshes, in hours.
-pub const MAX_REFRESH_HOURS: u64 = 168;
+const MAX_REFRESH_HOURS: u32 = 168;
 /// Longest name on the single sign-on button.
-pub const MAX_PROVIDER_NAME_CHARS: usize = 40;
+const MAX_PROVIDER_NAME_CHARS: usize = 40;
 
 /// Effective runtime settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,19 @@ pub struct AppSettings {
     pub snapshot_enabled: bool,
     pub snapshot_time: String,
     pub snapshot_tz: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            oidc_enabled: false,
+            oidc_provider_name: "SSO".to_string(),
+            refresh_interval_hours: 0,
+            snapshot_enabled: true,
+            snapshot_time: "22:30".to_string(),
+            snapshot_tz: DEFAULT_SNAPSHOT_TIMEZONE.to_string(),
+        }
+    }
 }
 
 /// Identity provider that an administrator entered in the settings.
@@ -76,17 +90,6 @@ impl std::fmt::Debug for OidcClientSettings {
     }
 }
 
-/// Defaults taken from process configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppSettingsDefaults {
-    pub oidc_enabled: bool,
-    pub oidc_provider_name: String,
-    pub refresh_interval_hours: u32,
-    pub snapshot_enabled: bool,
-    pub snapshot_time: String,
-    pub snapshot_tz: String,
-}
-
 /// Create the key-value table. Existing rows are never deleted.
 pub fn ensure_app_settings_table(conn: &Connection) -> Result<()> {
     conn.execute_batch(APP_SETTINGS_SCHEMA)?;
@@ -94,49 +97,56 @@ pub fn ensure_app_settings_table(conn: &Connection) -> Result<()> {
 }
 
 /// Insert missing keys from `defaults` and return the stored settings.
-pub fn load_or_seed_app_settings(
-    conn: &Connection,
-    defaults: &AppSettingsDefaults,
-) -> Result<AppSettings> {
+///
+/// Like [`save_app_settings`], this also stores the time zone where everything
+/// that dates a row reads it.
+pub fn load_or_seed_app_settings(conn: &Connection, defaults: &AppSettings) -> Result<AppSettings> {
     ensure_app_settings_table(conn)?;
-    seed_if_absent(conn, KEY_OIDC_ENABLED, bool_text(defaults.oidc_enabled))?;
-    seed_if_absent(conn, KEY_OIDC_PROVIDER_NAME, &defaults.oidc_provider_name)?;
+    let tx = conn.unchecked_transaction()?;
+    seed_if_absent(&tx, KEY_OIDC_ENABLED, bool_text(defaults.oidc_enabled))?;
+    seed_if_absent(&tx, KEY_OIDC_PROVIDER_NAME, &defaults.oidc_provider_name)?;
     seed_if_absent(
-        conn,
+        &tx,
         KEY_REFRESH_INTERVAL_HOURS,
         &defaults.refresh_interval_hours.to_string(),
     )?;
     seed_if_absent(
-        conn,
+        &tx,
         KEY_SNAPSHOT_ENABLED,
         bool_text(defaults.snapshot_enabled),
     )?;
-    seed_if_absent(conn, KEY_SNAPSHOT_TIME, &defaults.snapshot_time)?;
-    seed_if_absent(conn, KEY_SNAPSHOT_TZ, &defaults.snapshot_tz)?;
-    read_app_settings(conn, defaults)
+    seed_if_absent(&tx, KEY_SNAPSHOT_TIME, &defaults.snapshot_time)?;
+    seed_if_absent(&tx, KEY_SNAPSHOT_TZ, &defaults.snapshot_tz)?;
+    let stored = read_app_settings(&tx, defaults)?;
+    set_snapshot_timezone(&tx, &stored.snapshot_tz)?;
+    tx.commit()?;
+    Ok(stored)
 }
 
-/// Persist validated settings.
+/// Persist validated settings, all or none of them.
 pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<AppSettings> {
     let validated = validate_app_settings(settings)?;
     ensure_app_settings_table(conn)?;
-    upsert(conn, KEY_OIDC_ENABLED, bool_text(validated.oidc_enabled))?;
-    upsert(conn, KEY_OIDC_PROVIDER_NAME, &validated.oidc_provider_name)?;
+    let tx = conn.unchecked_transaction()?;
+    upsert(&tx, KEY_OIDC_ENABLED, bool_text(validated.oidc_enabled))?;
+    upsert(&tx, KEY_OIDC_PROVIDER_NAME, &validated.oidc_provider_name)?;
     upsert(
-        conn,
+        &tx,
         KEY_REFRESH_INTERVAL_HOURS,
         &validated.refresh_interval_hours.to_string(),
     )?;
-    if validated.snapshot_enabled && read_bool(conn, KEY_SNAPSHOT_ENABLED)? == Some(false) {
-        upsert(conn, KEY_SNAPSHOT_ENABLED_AT, &timestamp())?;
+    if validated.snapshot_enabled && read_bool(&tx, KEY_SNAPSHOT_ENABLED)? == Some(false) {
+        upsert(&tx, KEY_SNAPSHOT_ENABLED_AT, &timestamp())?;
     }
     upsert(
-        conn,
+        &tx,
         KEY_SNAPSHOT_ENABLED,
         bool_text(validated.snapshot_enabled),
     )?;
-    upsert(conn, KEY_SNAPSHOT_TIME, &validated.snapshot_time)?;
-    upsert(conn, KEY_SNAPSHOT_TZ, &validated.snapshot_tz)?;
+    upsert(&tx, KEY_SNAPSHOT_TIME, &validated.snapshot_time)?;
+    upsert(&tx, KEY_SNAPSHOT_TZ, &validated.snapshot_tz)?;
+    set_snapshot_timezone(&tx, &validated.snapshot_tz)?;
+    tx.commit()?;
     Ok(validated)
 }
 
@@ -223,7 +233,7 @@ fn validate_provider_name(raw: &str) -> Result<String> {
 /// Validate ranges and formats without writing.
 pub fn validate_app_settings(settings: &AppSettings) -> Result<AppSettings> {
     let provider = validate_provider_name(&settings.oidc_provider_name)?;
-    if u64::from(settings.refresh_interval_hours) > MAX_REFRESH_HOURS {
+    if settings.refresh_interval_hours > MAX_REFRESH_HOURS {
         return Err(Error::InvalidSettings(
             "refresh interval must be between 0 and 168 hours".to_string(),
         ));
@@ -240,7 +250,7 @@ pub fn validate_app_settings(settings: &AppSettings) -> Result<AppSettings> {
     })
 }
 
-fn read_app_settings(conn: &Connection, defaults: &AppSettingsDefaults) -> Result<AppSettings> {
+fn read_app_settings(conn: &Connection, defaults: &AppSettings) -> Result<AppSettings> {
     let stored = AppSettings {
         oidc_enabled: read_bool(conn, KEY_OIDC_ENABLED)?.unwrap_or(defaults.oidc_enabled),
         oidc_provider_name: read_text(conn, KEY_OIDC_PROVIDER_NAME)?
@@ -341,14 +351,10 @@ mod tests {
     use super::*;
     use crate::storage::open_in_memory;
 
-    fn defaults() -> AppSettingsDefaults {
-        AppSettingsDefaults {
-            oidc_enabled: false,
-            oidc_provider_name: "SSO".to_string(),
+    fn defaults() -> AppSettings {
+        AppSettings {
             refresh_interval_hours: 24,
-            snapshot_enabled: true,
-            snapshot_time: "22:30".to_string(),
-            snapshot_tz: "Europe/Zurich".to_string(),
+            ..AppSettings::default()
         }
     }
 
@@ -364,6 +370,38 @@ mod tests {
         let reloaded = load_or_seed_app_settings(&conn, &defaults()).unwrap();
         assert_eq!(reloaded.refresh_interval_hours, 6);
         assert_eq!(reloaded.oidc_provider_name, "Example IdP");
+    }
+
+    #[test]
+    fn the_time_zone_of_the_settings_dates_the_rows() {
+        let conn = open_in_memory().unwrap();
+        let zone = || crate::settings::get_snapshot_timezone(&conn).unwrap();
+        let defaults = AppSettings {
+            snapshot_tz: "America/New_York".to_string(),
+            ..defaults()
+        };
+        let mut settings = load_or_seed_app_settings(&conn, &defaults).unwrap();
+        assert_eq!(zone().name(), "America/New_York");
+        settings.snapshot_tz = "Asia/Tokyo".to_string();
+        save_app_settings(&conn, &settings).unwrap();
+        assert_eq!(zone().name(), "Asia/Tokyo");
+
+        // An unlock writes the zone of the environment first.
+        set_snapshot_timezone(&conn, "America/New_York").unwrap();
+        load_or_seed_app_settings(&conn, &defaults).unwrap();
+        assert_eq!(zone().name(), "Asia/Tokyo");
+
+        // Without the time zone, the other settings stay as they were too.
+        conn.execute_batch(
+            "CREATE TRIGGER block_zone BEFORE UPDATE ON settings
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        settings.refresh_interval_hours = 6;
+        assert!(save_app_settings(&conn, &settings).is_err());
+        conn.execute_batch("DROP TRIGGER block_zone;").unwrap();
+        let stored = load_or_seed_app_settings(&conn, &defaults).unwrap();
+        assert_eq!(stored.refresh_interval_hours, 24);
     }
 
     #[test]
@@ -431,12 +469,8 @@ mod tests {
     #[test]
     fn rejects_an_out_of_range_refresh_interval() {
         let err = validate_app_settings(&AppSettings {
-            oidc_enabled: false,
-            oidc_provider_name: "SSO".to_string(),
             refresh_interval_hours: 200,
-            snapshot_enabled: true,
-            snapshot_time: "22:30".to_string(),
-            snapshot_tz: "Europe/Zurich".to_string(),
+            ..AppSettings::default()
         })
         .unwrap_err();
         assert!(matches!(err, Error::InvalidSettings(_)));

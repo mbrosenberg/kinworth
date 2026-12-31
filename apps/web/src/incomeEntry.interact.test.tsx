@@ -1,13 +1,10 @@
-import "./installTestDom";
+import { renderClient } from "./testRender";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { act, createElement } from "react";
-import { createRoot } from "react-dom/client";
-import { installTestDom } from "./installTestDom";
 
 import { CashflowEntryEditor } from "./components/CashflowEntryEditor";
 import { MonthlyUpdateCard } from "./components/MonthlyUpdateCard";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
 import type { MonthlyEntry } from "./monthlyUpdate";
 import type {
@@ -16,17 +13,8 @@ import type {
   MemberIncomeView,
   RecurringExpenseInput,
   RecurringExpenseView,
+  RecurringSavingInput,
 } from "./types";
-
-async function renderClient(node: ReturnType<typeof createElement>) {
-  installTestDom();
-  const host = document.createElement("div");
-  document.body.appendChild(host);
-  await act(async () => {
-    createRoot(host).render(createElement(I18nProvider, { initial: "de" }, node));
-  });
-  return host;
-}
 
 async function type(input: HTMLInputElement, value: string) {
   await act(async () => {
@@ -72,7 +60,7 @@ async function renderIncome(incomes: MemberIncomeView[], saved: MemberIncomeInpu
 describe("income entry", () => {
   it("asks for the gross salary instead of copying the net salary", async () => {
     const saved: MemberIncomeInput[] = [];
-    const host = await renderIncome([], saved);
+    const { host } = await renderIncome([], saved);
     await type(field(host, de.cashflowEntry.salaryNet), "6000");
     await submit(host);
     assert.equal(saved.length, 0);
@@ -97,7 +85,7 @@ describe("income entry", () => {
       currency: "EUR",
       updatedAt: "2024-06-01T00:00:00Z",
     };
-    const host = await renderIncome([stored], saved);
+    const { host } = await renderIncome([stored], saved);
     await submit(host);
     assert.equal(saved[0].currency, "EUR");
     assert.equal(saved[0].monthlyGross, "7000");
@@ -133,7 +121,7 @@ describe("expense entry", () => {
 
   it("rejects an amount of zero and saves a positive one", async () => {
     const saved: RecurringExpenseInput[] = [];
-    const host = await renderExpense(null, saved);
+    const { host } = await renderExpense(null, saved);
     await type(field(host, de.cashflowEntry.name), "Rent");
     await type(field(host, "Betrag"), "0");
     await submit(host);
@@ -157,9 +145,76 @@ describe("expense entry", () => {
       ownerId: 3,
       notes: null,
     } as unknown as RecurringExpenseView;
-    const host = await renderExpense(stored, saved);
+    const { host } = await renderExpense(stored, saved);
     await submit(host);
     assert.equal(saved[0].ownerId, 3);
+  });
+});
+
+describe("split entry", () => {
+  async function renderSplit(kind: "saving" | "tax", saved: RecurringSavingInput[]) {
+    const save = (input: RecurringSavingInput) => {
+      saved.push(input);
+    };
+    const { host } = await renderClient(
+      createElement(CashflowEntryEditor, {
+        kind,
+        members: [
+          { id: 1, name: "Person A", kind: "person", sortOrder: 1 },
+          { id: 2, name: "Person B", kind: "person", sortOrder: 2 },
+          { id: 3, name: "Person C", kind: "person", sortOrder: 3 },
+        ],
+        incomes: [],
+        expense: null,
+        expenseCategories: [],
+        savingCategories: [],
+        pending: false,
+        onKindChange: () => undefined,
+        onSaveExpense: () => undefined,
+        onSaveSaving: save,
+        onSaveTax: save,
+        onSaveIncome: () => undefined,
+        onCancel: () => undefined,
+      }),
+    );
+    await type(field(host, de.cashflowEntry.name), "Reserve");
+    await type(field(host, "Betrag"), "300");
+    await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click());
+    return host;
+  }
+
+  for (const kind of ["saving", "tax"] as const) {
+    it(`sends only the people who take part in a ${kind} split`, async () => {
+      const saved: RecurringSavingInput[] = [];
+      const host = await renderSplit(kind, saved);
+      await type(field(host, "Person A"), "150");
+      await type(field(host, "Person B"), "150");
+      await type(field(host, "Person C"), "0");
+      await submit(host);
+      assert.deepEqual(saved[0]?.splits, [
+        { memberId: 1, amount: "150" },
+        { memberId: 2, amount: "150" },
+      ]);
+
+      await type(field(host, "Person C"), "");
+      await submit(host);
+      assert.equal(saved[1]?.splits?.length, 2);
+    });
+  }
+
+  it("refuses a split amount that is negative or not a number", async () => {
+    const saved: RecurringSavingInput[] = [];
+    const host = await renderSplit("saving", saved);
+    await type(field(host, "Person A"), "300");
+    await type(field(host, "Person B"), "abc");
+    await submit(host);
+    assert.equal(saved.length, 0);
+    assert.ok(host.textContent?.includes(de.cashflowEntry.invalidSaving));
+
+    await type(field(host, "Person A"), "350");
+    await type(field(host, "Person B"), "-50");
+    await submit(host);
+    assert.equal(saved.length, 0);
   });
 });
 
@@ -175,7 +230,7 @@ describe("monthly update card", () => {
     } as unknown as AccountSnapshot;
     const calls: MonthlyEntry[][] = [];
     const answers = [false, true];
-    const host = await renderClient(
+    const { host } = await renderClient(
       createElement(MonthlyUpdateCard, {
         accounts: [account],
         members: [],

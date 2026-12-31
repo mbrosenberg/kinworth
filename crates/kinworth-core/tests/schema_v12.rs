@@ -1,5 +1,8 @@
 //! Schema version 12 keeps household snapshots and adds owner-scoped history rows.
 
+mod common;
+
+use common::temp_dir;
 use kinworth_core::{
     list_family_members, list_net_worth_history, list_net_worth_history_for_scope, open_path,
 };
@@ -7,7 +10,7 @@ use rusqlite::Connection;
 
 #[test]
 fn migrates_schema_v11_snapshots_without_losing_household_history() {
-    let dir = tempfile_dir();
+    let dir = temp_dir("schema-v12");
     let path = dir.join("ledger-v11.db");
     {
         let conn = Connection::open(&path).unwrap();
@@ -19,7 +22,7 @@ fn migrates_schema_v11_snapshots_without_losing_household_history() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
 
     let owner_column: i64 = conn
         .query_row(
@@ -235,16 +238,4 @@ fn seed_v11_book(conn: &Connection) {
         );",
     )
     .unwrap();
-}
-
-fn tempfile_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v12-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

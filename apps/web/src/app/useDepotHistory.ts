@@ -206,11 +206,7 @@ export function useAccountDepot({
       .catch((err: unknown) => {
         notices.showFailure(err);
       })
-      .finally(() => {
-        if (requestId === requestSeq.current) {
-          setRefreshing(false);
-        }
-      });
+      .finally(() => setRefreshing(false));
   }
 
   function changeFilters(next: DepotHistoryQuery) {

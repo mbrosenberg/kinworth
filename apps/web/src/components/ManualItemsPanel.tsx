@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import { formatManualRowLabel, manualCategoryBadge } from "../accountDisplay";
 import { memberLabel, useI18n } from "../i18n";
+import { formatZurichDay } from "../timezone";
 import type { FamilyMember, ManualItemInput, ManualRow } from "../types";
 
 const CREATE_CATEGORIES = ["real_estate", "other_asset", "mortgage", "debt"] as const;
@@ -97,7 +98,7 @@ export function ManualItemsPanel({
         <p className="mt-2 text-xs text-muted">
           {t("manageHub.lastUpdate", {
             name: formatManualRowLabel(last, members, locale),
-            when: t("manageHub.lastUpdateToday"),
+            when: formatZurichDay(locale, last.updatedAt),
           })}
         </p>
       ) : null}

@@ -8,13 +8,13 @@ use std::str::FromStr;
 
 use clap::{Parser, Subcommand};
 use kinworth_core::{
-    get_base_currency, import_transactions, key_file_exists, list_fx_rates, list_listings,
-    list_market_prices, load_key_file, open_path, open_path_with_key, parse_iso_date,
-    portfolio_summary, refresh_market_data, render_cash_report, render_summary, render_valuation,
-    set_account_cash, set_manual_fx_rate, set_manual_listing, set_manual_price,
+    amount_in_range, get_base_currency, import_transactions, key_file_exists, list_fx_rates,
+    list_listings, list_market_prices, load_key_file, open_path, open_path_with_key,
+    parse_iso_date, portfolio_summary, refresh_market_data, render_cash_report, render_summary,
+    render_valuation, set_account_cash, set_manual_fx_rate, set_manual_listing, set_manual_price,
     unwrap_with_password, CachePolicy, CachingPricingService, Connection, DepotCsvParser, FxQuote,
-    ImportOutcome, InstrumentListing, NoopProvider, PriceQuote, StatementParser, UreqHttp,
-    MANUAL_SOURCE,
+    ImportOutcome, InstrumentListing, NoopProvider, PriceQuote, RefreshMode, StatementParser,
+    UreqHttp, MANUAL_SOURCE,
 };
 use rust_decimal::Decimal;
 
@@ -276,7 +276,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Refresh { db } => {
             require_db(&db)?;
             let conn = open_ledger(&db, password)?;
-            let report = refresh_market_data(&conn, &UreqHttp::new())?;
+            let report = refresh_market_data(&conn, &UreqHttp::new(), RefreshMode::Explicit)?;
             println!("Listings resolved: {}", report.listings_resolved);
             println!("Prices updated: {}", report.prices_updated);
             println!("Prices skipped: {}", report.prices_skipped);
@@ -352,7 +352,10 @@ fn require_db(db: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn parse_decimal(label: &str, raw: &str) -> Result<Decimal, Box<dyn std::error::Error>> {
-    Decimal::from_str(raw.trim()).map_err(|_| format!("invalid {label} '{raw}'").into())
+    Decimal::from_str(raw.trim())
+        .ok()
+        .filter(|value| amount_in_range(*value))
+        .ok_or_else(|| format!("invalid {label} '{raw}'").into())
 }
 
 fn set_account_cash_cmd(

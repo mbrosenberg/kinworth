@@ -21,6 +21,30 @@ pub struct HttpResponse {
     pub body: String,
 }
 
+impl HttpResponse {
+    /// The body of a 2xx response. Any other status is an error of `provider`.
+    pub(crate) fn ok_body(self, provider: &'static str) -> Result<String> {
+        if (200..300).contains(&self.status) {
+            return Ok(self.body);
+        }
+        Err(Error::Provider {
+            provider,
+            message: format!("HTTP {}", self.status),
+        })
+    }
+
+    /// [`Self::ok_body`] that names HTTP 429 a rate limit.
+    pub(crate) fn ok_body_or_rate_limited(self, provider: &'static str) -> Result<String> {
+        if self.status == 429 {
+            return Err(Error::Provider {
+                provider,
+                message: "rate limited".to_string(),
+            });
+        }
+        self.ok_body(provider)
+    }
+}
+
 /// Minimal GET/POST client. Implementations must not log response bodies.
 pub trait MarketHttp {
     fn get(&self, url: &str) -> Result<HttpResponse>;
@@ -48,6 +72,15 @@ pub fn is_transient_status(status: u16) -> bool {
 /// GET with bounded retries on network errors, timeouts, HTTP 429, and 5xx.
 pub fn get_retrying(http: &(impl MarketHttp + ?Sized), url: &str) -> Result<HttpResponse> {
     retry_request(|| http.get(url))
+}
+
+/// [`get_retrying`] that returns the body of a 2xx response.
+pub(crate) fn get_ok(
+    http: &(impl MarketHttp + ?Sized),
+    provider: &'static str,
+    url: &str,
+) -> Result<String> {
+    get_retrying(http, url)?.ok_body(provider)
 }
 
 /// POST with the same transient retry policy as [`get_retrying`].
@@ -282,5 +315,28 @@ mod tests {
         let response = post_json_retrying(&http, "https://example.test/map", "{}").unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(http.posts.get(), 2);
+    }
+
+    #[test]
+    fn only_a_2xx_response_has_an_ok_body() {
+        let answer = |status| HttpResponse {
+            status,
+            body: "ok".to_string(),
+        };
+        let plain = |status| {
+            answer(status)
+                .ok_body("test")
+                .map_err(|err| err.to_string())
+        };
+        let limited = |status| {
+            answer(status)
+                .ok_body_or_rate_limited("test")
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(plain(204).unwrap(), "ok");
+        assert_eq!(limited(200).unwrap(), "ok");
+        assert!(plain(429).unwrap_err().contains("HTTP 429"));
+        assert!(limited(429).unwrap_err().contains("rate limited"));
+        assert!(limited(302).unwrap_err().contains("HTTP 302"));
     }
 }

@@ -1,11 +1,14 @@
 //! Schema version 13 adds pillar amounts and monthly check-in columns in place.
 
+mod common;
+
+use common::temp_dir;
 use kinworth_core::{list_net_worth_history, open_path};
 use rusqlite::Connection;
 
 #[test]
 fn migrates_schema_v12_snapshots_without_losing_rows() {
-    let dir = tempfile_dir();
+    let dir = temp_dir("schema-v13");
     let path = dir.join("ledger-v12.db");
     {
         let conn = Connection::open(&path).unwrap();
@@ -17,7 +20,7 @@ fn migrates_schema_v12_snapshots_without_losing_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
 
     for column in [
         "free_assets",
@@ -243,16 +246,4 @@ fn seed_v12_book(conn: &Connection) {
         );",
     )
     .unwrap();
-}
-
-fn tempfile_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v13-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

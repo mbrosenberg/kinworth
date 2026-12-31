@@ -14,7 +14,7 @@ date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,secu
 
 | Column | Content |
 | --- | --- |
-| `date` | `2024-01-31` or `31.1.2024` |
+| `date` | `2024-01-31` or `31.1.2024`, always with four digits for the year and not in the future |
 | `type` | `Buy`, `Sell`, `Dividend`, `Intr` for interest, or `Fx` for a currency exchange |
 | `currency` | Currency of the trade |
 | `price` | Price per share. For a dividend or interest, repeat the amount. |
@@ -30,6 +30,8 @@ date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,secu
 - A row of another type, such as `Transfer`, is skipped and listed. Any other faulty row stops the whole import.
 - The file has no deposits or withdrawals. Enter the cash balance by hand.
 
+**Largest number.** Amounts, shares, and prices above 1,000,000,000,000 are refused, here and everywhere else in Kinworth.
+
 **Duplicates.** You can import overlapping files. A row counts as known when the depot, the date, the type, the amounts, and the ISIN match. A new fund name does not matter. If a file contains the same trade twice, both are kept.
 
 ## Net worth of earlier years
@@ -41,7 +43,7 @@ date,free_assets,pillar_3a,pillar_2
 2022-12-31,50000,14000,80000
 ```
 
-or only `date,total_net_worth`. Two more columns are optional: `owner` with the name of a person, and `note`. The result says how many rows were skipped because they could not be read.
+or only `date,total_net_worth`. Two more columns are optional: `owner` with the name of a person, and `note`. Dates have the same two forms as above. A row with a two-digit year or a date in the future is skipped. The result says how many rows were skipped because they could not be read.
 
 The [export](export.md) writes transactions and net worth in these formats, so both files can be imported again.
 

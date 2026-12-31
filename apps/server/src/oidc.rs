@@ -8,7 +8,7 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-use rand::RngCore;
+use rand::Rng;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -18,6 +18,8 @@ use crate::config::{scope_contains, OidcConfig};
 
 /// How long a pending OIDC login stays valid.
 pub const OIDC_PENDING_TTL: Duration = Duration::from_secs(10 * 60);
+/// Pending logins that are kept. Anyone can start one, so the oldest goes first.
+const MAX_PENDING: usize = 1000;
 /// Cookie that binds the browser to a pending OIDC `state` value.
 pub const OIDC_STATE_COOKIE: &str = "kinworth_oidc_state";
 
@@ -196,6 +198,15 @@ impl OidcPendingStore {
     pub fn insert(&self, started: &StartedLogin) {
         if let Ok(mut pending) = self.pending.lock() {
             prune_pending(&mut pending, Instant::now());
+            if pending.len() >= MAX_PENDING {
+                let oldest = pending
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.created_at)
+                    .map(|(state, _)| state.clone());
+                if let Some(oldest) = oldest {
+                    pending.remove(&oldest);
+                }
+            }
             pending.insert(
                 started.state.clone(),
                 PendingLogin {
@@ -968,6 +979,19 @@ mod tests {
                 groups: Vec::new(),
             }
         ));
+    }
+
+    #[test]
+    fn a_flood_of_sign_ins_only_pushes_out_the_oldest() {
+        let store = OidcPendingStore::default();
+        let started: Vec<_> = (0..MAX_PENDING + 2)
+            .map(|_| start_login(String::new(), false))
+            .collect();
+        started.iter().for_each(|login| store.insert(login));
+        assert_eq!(store.pending.lock().unwrap().len(), MAX_PENDING);
+        assert!(store.take(&started[1].state).is_none());
+        assert!(store.take(&started[2].state).is_some());
+        assert!(store.take(&started[MAX_PENDING + 1].state).is_some());
     }
 
     #[test]

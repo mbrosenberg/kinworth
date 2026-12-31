@@ -24,7 +24,7 @@ pub struct ProjectionHorizonInput {
 pub fn get_projection_horizon_view(
     conn: &Connection,
 ) -> Result<ProjectionHorizonView, CommandError> {
-    let horizon = get_projection_horizon(conn).map_err(CommandError::from_ledger)?;
+    let horizon = get_projection_horizon(conn)?;
     Ok(ProjectionHorizonView {
         horizon_years: horizon.years,
         persisted: horizon.persisted,
@@ -36,8 +36,7 @@ pub fn set_projection_horizon_view(
     conn: &Connection,
     input: ProjectionHorizonInput,
 ) -> Result<ProjectionHorizonView, CommandError> {
-    let horizon =
-        set_projection_horizon(conn, input.horizon_years).map_err(CommandError::from_ledger)?;
+    let horizon = set_projection_horizon(conn, input.horizon_years)?;
     Ok(ProjectionHorizonView {
         horizon_years: horizon.years,
         persisted: horizon.persisted,

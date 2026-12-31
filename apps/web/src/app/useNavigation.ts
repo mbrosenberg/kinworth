@@ -5,6 +5,14 @@ import type { WealthBucketId } from "../pillars";
 
 export type WealthPane = "home" | "positions" | "history" | "manuals" | WealthBucketId;
 
+/** The page that is open. It names nothing from the ledger, because the browser stores it. */
+export interface OpenPage {
+  view: DashboardView;
+  wealthPane: WealthPane;
+}
+
+export type Navigation = ReturnType<typeof useNavigation>;
+
 /** Which page is shown. */
 export function useNavigation() {
   const [view, setView] = useState<DashboardView>("wealth");
@@ -22,6 +30,11 @@ export function useNavigation() {
     setPositionsAccountKey(null);
   }
 
+  function restore(page: OpenPage) {
+    setView(page.view);
+    setWealthPane(page.wealthPane);
+  }
+
   /** Open the positions of one account, or of all with `null`. */
   function openPositions(accountKey: string | null) {
     setPositionsAccountKey(accountKey);
@@ -37,6 +50,7 @@ export function useNavigation() {
   return {
     view,
     showView,
+    restore,
     wealthPane,
     setWealthPane,
     manageHubOpen,

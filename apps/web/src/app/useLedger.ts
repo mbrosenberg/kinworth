@@ -33,7 +33,7 @@ export function useLedger({
   const { clientRef } = session;
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<CommandFailure | null>(null);
-  const undo = useUndo(session, notices, reload);
+  const undo = useUndo(session, notices, reload, showChange);
 
   async function reload() {
     const client = clientRef.current;
@@ -68,50 +68,50 @@ export function useLedger({
     return client ? question(client) : Promise.reject({ code: "unavailable", detail: "" });
   }
 
-  /** Run one change without a word when it goes through. Resolves to false when it failed. */
-  async function mutate(change: LedgerChange, refresh: Reload = reload) {
+  /**
+   * Show the book after a change that is stored. A failure here is told apart
+   * from a failed change, because nobody should enter the change again.
+   */
+  async function showChange(refresh: Reload = reload, confirmation?: Notice) {
+    setFailure(null);
+    try {
+      await refresh();
+    } catch {
+      notices.setNotice({ kind: "outdated" });
+      return;
+    }
+    if (confirmation) {
+      notices.setNotice(confirmation);
+    } else {
+      notices.clearFailure();
+    }
+  }
+
+  /** Run one change. Resolves to false when it failed. Without a confirmation, success shows no notice. */
+  async function mutate(change: LedgerChange, refresh?: Reload, confirmation?: Notice) {
     const client = clientRef.current;
     if (!client) {
       return false;
     }
     try {
       await change(client);
-      await refresh();
-      setFailure(null);
-      // A change that went through retires the error left by an earlier attempt.
-      notices.setNotice((current) => (current?.kind === "error" ? null : current));
-      return true;
     } catch (err) {
       showFailure(err);
       return false;
     }
+    await showChange(refresh, confirmation);
+    return true;
   }
 
   /** Run a change and keep the buttons of the management screens disabled meanwhile. */
-  function manage(change: LedgerChange) {
+  function manage(change: LedgerChange, confirmation?: Notice) {
     setPending(true);
-    return mutate(change).finally(() => setPending(false));
+    return mutate(change, reload, confirmation).finally(() => setPending(false));
   }
 
   /** Like `manage`, but confirm the change with a notice. */
-  async function confirmChange(change: LedgerChange, confirmation: Notice = { kind: "changed" }) {
-    const client = clientRef.current;
-    if (!client) {
-      return false;
-    }
-    setPending(true);
-    try {
-      await change(client);
-      await reload();
-      setFailure(null);
-      notices.setNotice(confirmation);
-      return true;
-    } catch (err) {
-      showFailure(err);
-      return false;
-    } finally {
-      setPending(false);
-    }
+  function confirmChange(change: LedgerChange, confirmation: Notice = { kind: "changed" }) {
+    return manage(change, confirmation);
   }
 
   return {
@@ -123,6 +123,7 @@ export function useLedger({
     reload,
     reloadCashflow,
     ask,
+    showChange,
     mutate,
     manage,
     confirmChange,

@@ -2,10 +2,9 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use kinworth_core::{BackupSettings, MAX_PROVIDER_NAME_CHARS, MAX_REFRESH_HOURS};
+use kinworth_core::{AppSettings, BackupSettings};
 
 const DEFAULT_DB_PATH: &str = "./kinworth.db";
 const DEFAULT_BIND: &str = "0.0.0.0:8080";
@@ -293,6 +292,16 @@ pub struct SnapshotSchedule {
     pub timezone: String,
 }
 
+impl From<&AppSettings> for SnapshotSchedule {
+    fn from(settings: &AppSettings) -> Self {
+        Self {
+            enabled: settings.snapshot_enabled,
+            time: settings.snapshot_time.clone(),
+            timezone: settings.snapshot_tz.clone(),
+        }
+    }
+}
+
 /// Folder of the automatic backups, and their settings for a ledger without any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupConfig {
@@ -324,25 +333,18 @@ pub struct RuntimeSettings {
 
 impl RuntimeSettings {
     pub fn from_config(config: &Config) -> Self {
-        let refresh_interval_hours = config
-            .refresh_interval
-            .map(|interval| interval.as_secs() / 3600)
-            .unwrap_or(0);
+        let settings = &config.settings;
         Self {
-            snapshot: config.snapshot.clone(),
-            refresh_interval_hours,
-            oidc_enabled: config.oidc.is_some(),
-            oidc_provider_name: config
-                .oidc
-                .as_ref()
-                .map(|oidc| oidc.provider_name.clone())
-                .unwrap_or_else(|| "SSO".to_string()),
+            snapshot: settings.into(),
+            refresh_interval_hours: u64::from(settings.refresh_interval_hours),
+            oidc_enabled: settings.oidc_enabled,
+            oidc_provider_name: settings.oidc_provider_name.clone(),
             oidc_client: None,
         }
     }
 
-    pub fn defaults(&self) -> kinworth_core::AppSettingsDefaults {
-        kinworth_core::AppSettingsDefaults {
+    pub fn defaults(&self) -> AppSettings {
+        AppSettings {
             oidc_enabled: self.oidc_enabled,
             oidc_provider_name: self.oidc_provider_name.clone(),
             refresh_interval_hours: self.refresh_interval_hours as u32,
@@ -352,13 +354,11 @@ impl RuntimeSettings {
         }
     }
 
-    pub fn apply_stored(&mut self, stored: &kinworth_core::AppSettings) {
+    pub fn apply_stored(&mut self, stored: &AppSettings) {
         self.oidc_enabled = stored.oidc_enabled;
         self.oidc_provider_name = stored.oidc_provider_name.clone();
         self.refresh_interval_hours = u64::from(stored.refresh_interval_hours);
-        self.snapshot.enabled = stored.snapshot_enabled;
-        self.snapshot.time = stored.snapshot_time.clone();
-        self.snapshot.timezone = stored.snapshot_tz.clone();
+        self.snapshot = stored.into();
     }
 }
 
@@ -371,8 +371,8 @@ pub struct Config {
     pub bind: SocketAddr,
     pub static_dir: PathBuf,
     pub setup_code: Option<String>,
-    pub refresh_interval: Option<Duration>,
-    pub snapshot: SnapshotSchedule,
+    /// Starting values for a ledger without settings of its own.
+    pub settings: AppSettings,
     pub backup: BackupConfig,
     pub insecure_no_auth: bool,
     pub oidc: Option<OidcConfig>,
@@ -384,15 +384,6 @@ impl Config {
             .bind
             .parse()
             .map_err(|err| format!("invalid KINWORTH_BIND: {err}"))?;
-        let refresh_interval = match cli.refresh_interval_hours {
-            Some(0) | None => None,
-            Some(hours) => Some(Duration::from_secs(hours.saturating_mul(3600))),
-        };
-        let snapshot = SnapshotSchedule {
-            enabled: parse_enabled(&cli.snapshot_enabled),
-            time: parse_snapshot_time(&cli.snapshot_time)?,
-            timezone: parse_snapshot_tz(&cli.snapshot_tz)?,
-        };
         let backup = BackupConfig {
             dir: cli
                 .backup_dir
@@ -430,38 +421,58 @@ impl Config {
             cli.oidc_viewer_groups.as_deref(),
             cli.oidc_scopes.as_deref(),
         )?;
-        let config = Self {
+        let hours = cli.refresh_interval_hours.unwrap_or(0);
+        let settings = starting_settings(
+            &cli.snapshot_enabled,
+            cli.snapshot_time,
+            cli.snapshot_tz,
+            u32::try_from(hours).unwrap_or(u32::MAX),
+            oidc.as_ref(),
+        )?;
+        Ok(Self {
             db_path: cli.db_path,
             bind,
             static_dir: cli.static_dir,
             setup_code,
-            refresh_interval,
-            snapshot,
+            settings,
             backup,
             insecure_no_auth: parse_flag(&cli.insecure_no_auth),
             oidc,
-        };
-        // The first unlock stores these values. A value that the ledger refuses
-        // would keep it from opening, so it has to stop the start instead.
-        if cli
-            .refresh_interval_hours
-            .is_some_and(|hours| hours > MAX_REFRESH_HOURS)
-        {
-            return Err(format!(
-                "KINWORTH_REFRESH_INTERVAL_HOURS must be between 0 and {MAX_REFRESH_HOURS}"
-            ));
-        }
-        if config
-            .oidc
-            .as_ref()
-            .is_some_and(|oidc| oidc.provider_name.chars().count() > MAX_PROVIDER_NAME_CHARS)
-        {
-            return Err(format!(
-                "KINWORTH_OIDC_PROVIDER_NAME must have at most {MAX_PROVIDER_NAME_CHARS} characters"
-            ));
-        }
-        Ok(config)
+        })
     }
+}
+
+/// Settings that the first unlock stores.
+///
+/// A value that the ledger refuses would keep it from opening, so it has to stop
+/// the start instead. Each value goes through the check of the ledger on its own,
+/// so that the message can name the variable.
+fn starting_settings(
+    snapshot_enabled: &str,
+    snapshot_time: String,
+    snapshot_tz: String,
+    refresh_interval_hours: u32,
+    oidc: Option<&OidcConfig>,
+) -> Result<AppSettings, String> {
+    let checked = |name: &str, settings: AppSettings| {
+        kinworth_core::validate_app_settings(&settings)
+            .map_err(|err| format!("invalid {name}: {err}"))
+    };
+    let mut settings = AppSettings {
+        oidc_enabled: oidc.is_some(),
+        snapshot_enabled: parse_enabled(snapshot_enabled),
+        ..AppSettings::default()
+    };
+    settings.snapshot_time = snapshot_time;
+    settings = checked("KINWORTH_SNAPSHOT_TIME", settings)?;
+    settings.snapshot_tz = snapshot_tz;
+    settings = checked("KINWORTH_SNAPSHOT_TZ", settings)?;
+    settings.refresh_interval_hours = refresh_interval_hours;
+    settings = checked("KINWORTH_REFRESH_INTERVAL_HOURS", settings)?;
+    if let Some(oidc) = oidc {
+        settings.oidc_provider_name = oidc.provider_name.clone();
+    }
+    checked("KINWORTH_OIDC_PROVIDER_NAME", settings)
 }
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
@@ -545,31 +556,6 @@ fn parse_flag(raw: &str) -> bool {
     )
 }
 
-fn parse_snapshot_time(raw: &str) -> Result<String, String> {
-    let value = raw.trim();
-    let (hour, minute) = value
-        .split_once(':')
-        .ok_or_else(|| format!("invalid KINWORTH_SNAPSHOT_TIME '{value}'"))?;
-    let hour: u32 = hour
-        .parse()
-        .map_err(|_| format!("invalid KINWORTH_SNAPSHOT_TIME '{value}'"))?;
-    let minute: u32 = minute
-        .parse()
-        .map_err(|_| format!("invalid KINWORTH_SNAPSHOT_TIME '{value}'"))?;
-    if hour > 23 || minute > 59 {
-        return Err(format!("invalid KINWORTH_SNAPSHOT_TIME '{value}'"));
-    }
-    Ok(format!("{hour:02}:{minute:02}"))
-}
-
-fn parse_snapshot_tz(raw: &str) -> Result<String, String> {
-    let value = raw.trim();
-    value
-        .parse::<chrono_tz::Tz>()
-        .map(|tz| tz.name().to_string())
-        .map_err(|_| format!("invalid KINWORTH_SNAPSHOT_TZ '{value}'"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +597,17 @@ mod tests {
         assert!(config(&["--refresh-interval-hours", "168"]).is_ok());
         let err = config(&["--refresh-interval-hours", "169"]).unwrap_err();
         assert!(err.contains("between 0 and 168"), "{err}");
+        for (flag, variable) in [
+            (
+                "--refresh-interval-hours=4294967296",
+                "KINWORTH_REFRESH_INTERVAL_HOURS",
+            ),
+            ("--snapshot-time=25:00", "KINWORTH_SNAPSHOT_TIME"),
+            ("--snapshot-tz=Mars/Olympus", "KINWORTH_SNAPSHOT_TZ"),
+        ] {
+            let err = config(&[flag]).unwrap_err();
+            assert!(err.contains(variable), "{err}");
+        }
         let long_name = "x".repeat(41);
         let sso = |name: &str| {
             config(&[
@@ -622,7 +619,15 @@ mod tests {
             ])
         };
         assert!(sso("Example IdP").is_ok());
-        assert!(sso(&long_name).is_err());
+        let err = sso(&long_name).unwrap_err();
+        assert!(err.contains("KINWORTH_OIDC_PROVIDER_NAME"), "{err}");
+
+        let settings = config(&["--snapshot-time=7:05", "--snapshot-enabled=0"])
+            .unwrap()
+            .settings;
+        assert_eq!(settings.snapshot_time, "07:05");
+        assert!(!settings.snapshot_enabled);
+        assert_eq!(config(&[]).unwrap().settings, AppSettings::default());
     }
 
     #[test]

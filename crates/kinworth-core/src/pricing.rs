@@ -9,6 +9,7 @@
 //! over every automatic quote for that instrument, whatever the dates, until
 //! [`clear_manual_price`] removes it or a newer manual price replaces it.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use crate::currency::{major_unit, normalize_currency, normalize_instrument_id, n
 use crate::db_util::{parse_date, parse_decimal, parse_timestamp};
 use crate::decimal_util::canonical_decimal;
 use crate::error::{Error, Result};
+use crate::isin_alias::{alias_map, resolve_isin};
 use crate::manual::list_manual_items;
 use crate::settings::get_base_currency;
 use crate::storage::{list_positions, StoredPosition};
@@ -207,7 +209,7 @@ pub struct AccountCashTotal {
 
 /// Manual cash converted into the portfolio base currency.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CashBook {
+struct CashBook {
     pub base_currency: String,
     pub lines: Vec<CashValuation>,
     pub accounts: Vec<AccountCashTotal>,
@@ -525,7 +527,8 @@ where
         as_of: Option<NaiveDate>,
         policy: &CachePolicy,
     ) -> Result<PortfolioValuation> {
-        let cash_book = self.value_cash_balances(conn, as_of, policy)?;
+        let mut lookups = Lookups::load(conn)?;
+        let cash_book = self.cash_book(conn, as_of, policy, &mut lookups)?;
         let mut positions = Vec::new();
         for position in list_positions(conn)? {
             positions.push(self.value_position(
@@ -534,6 +537,7 @@ where
                 &position,
                 as_of,
                 policy,
+                &mut lookups,
             )?);
         }
         let mut positions_bucket = PartialSum::default();
@@ -566,6 +570,7 @@ where
                 &holding,
                 as_of,
                 policy,
+                &mut lookups,
             )?);
         }
         let mut crypto_bucket = PartialSum::default();
@@ -587,7 +592,14 @@ where
         }
         let mut manual = Vec::new();
         for item in list_manual_items(conn)? {
-            manual.push(self.value_manual(conn, &cash_book.base_currency, &item, as_of, policy)?);
+            manual.push(self.value_manual(
+                conn,
+                &cash_book.base_currency,
+                &item,
+                as_of,
+                policy,
+                &mut lookups,
+            )?);
         }
         let mut manual_assets_bucket = PartialSum::default();
         let mut liabilities_bucket = PartialSum::default();
@@ -642,11 +654,12 @@ where
     }
 
     /// Convert every manual cash balance into the portfolio base currency.
-    pub fn value_cash_balances(
+    fn cash_book(
         &self,
         conn: &Connection,
         as_of: Option<NaiveDate>,
         policy: &CachePolicy,
+        lookups: &mut Lookups,
     ) -> Result<CashBook> {
         let base_currency = get_base_currency(conn)?;
         let stored = list_account_cash(conn, None)?;
@@ -677,7 +690,8 @@ where
                     amount: latest.value_chf,
                     updated_at: latest.updated_at.clone(),
                 };
-                let line = self.value_cash_line(conn, &base_currency, &balance, as_of, policy)?;
+                let line =
+                    self.value_cash_line(conn, &base_currency, &balance, as_of, policy, lookups)?;
                 account_bucket.add(line.amount_base)?;
                 cash_bucket.add(line.amount_base)?;
                 lines.push(line);
@@ -686,8 +700,14 @@ where
                     .iter()
                     .filter(|balance| balance.account_label == label)
                 {
-                    let line =
-                        self.value_cash_line(conn, &base_currency, balance, as_of, policy)?;
+                    let line = self.value_cash_line(
+                        conn,
+                        &base_currency,
+                        balance,
+                        as_of,
+                        policy,
+                        lookups,
+                    )?;
                     account_bucket.add(line.amount_base)?;
                     cash_bucket.add(line.amount_base)?;
                     lines.push(line);
@@ -759,6 +779,7 @@ where
         position: &StoredPosition,
         as_of: Option<NaiveDate>,
         policy: &CachePolicy,
+        lookups: &mut Lookups,
     ) -> Result<PositionValuation> {
         let mut price = None;
         let mut market_value_native = None;
@@ -770,12 +791,19 @@ where
             market_value_native = Some(Decimal::ZERO);
             market_value = Some(Decimal::ZERO);
         } else {
-            let priced_isin = crate::isin_alias::canonical_isin(conn, &position.isin)
+            let priced_isin = resolve_isin(&position.isin, &lookups.aliases)
                 .unwrap_or_else(|_| position.isin.clone());
             match self.latest_price(conn, &priced_isin, as_of, policy) {
                 Ok(quote) => {
                     let native = mul(position.shares, quote.price)?;
-                    match self.fx_or_gap(conn, &quote.currency, base_currency, as_of, policy)? {
+                    match self.fx_or_gap(
+                        conn,
+                        &quote.currency,
+                        base_currency,
+                        as_of,
+                        policy,
+                        lookups,
+                    )? {
                         FxLookup::Rate(fx) => {
                             market_value = Some(mul(native, fx.rate)?);
                             price_fx = Some(fx);
@@ -797,13 +825,15 @@ where
         let (cost_basis, cost_fx, cost_gap) = match position.known_cost_basis_chf() {
             None => (None, None, None),
             Some(cost) if cost.is_zero() => (Some(Decimal::ZERO), None, None),
-            Some(cost) => match self.fx_or_gap(conn, "CHF", base_currency, as_of, policy)? {
-                FxLookup::Rate(fx) => {
-                    let converted = mul(cost, fx.rate)?;
-                    (Some(converted), Some(fx), None)
+            Some(cost) => {
+                match self.fx_or_gap(conn, "CHF", base_currency, as_of, policy, lookups)? {
+                    FxLookup::Rate(fx) => {
+                        let converted = mul(cost, fx.rate)?;
+                        (Some(converted), Some(fx), None)
+                    }
+                    FxLookup::Missing(gap) => (None, None, Some(gap)),
                 }
-                FxLookup::Missing(gap) => (None, None, Some(gap)),
-            },
+            }
         };
 
         let unrealized = match (market_value, cost_basis) {
@@ -836,6 +866,7 @@ where
         holding: &crate::crypto::CryptoHolding,
         as_of: Option<NaiveDate>,
         policy: &CachePolicy,
+        lookups: &mut Lookups,
     ) -> Result<CryptoValuation> {
         let instrument = crate::currency::crypto_instrument_id(&holding.symbol)?;
         let mut price = None;
@@ -846,7 +877,14 @@ where
         match self.latest_price(conn, &instrument, as_of, policy) {
             Ok(quote) => {
                 let native = mul(holding.quantity, quote.price)?;
-                match self.fx_or_gap(conn, &quote.currency, base_currency, as_of, policy)? {
+                match self.fx_or_gap(
+                    conn,
+                    &quote.currency,
+                    base_currency,
+                    as_of,
+                    policy,
+                    lookups,
+                )? {
                     FxLookup::Rate(fx) => {
                         market_value = Some(mul(native, fx.rate)?);
                         price_fx = Some(fx);
@@ -870,7 +908,7 @@ where
         if let (Some(native_cost), Some(currency)) =
             (cost_basis_native, holding.cost_currency.as_deref())
         {
-            match self.fx_or_gap(conn, currency, base_currency, as_of, policy)? {
+            match self.fx_or_gap(conn, currency, base_currency, as_of, policy, lookups)? {
                 FxLookup::Rate(fx) => cost_basis = Some(mul(native_cost, fx.rate)?),
                 FxLookup::Missing(missing) => {
                     if gap.is_none() {
@@ -914,11 +952,12 @@ where
         item: &crate::manual::ManualItem,
         as_of: Option<NaiveDate>,
         policy: &CachePolicy,
+        lookups: &mut Lookups,
     ) -> Result<ManualValuation> {
         let mut fx = None;
         let mut amount_base = None;
         let mut gap = None;
-        match self.fx_or_gap(conn, &item.currency, base_currency, as_of, policy)? {
+        match self.fx_or_gap(conn, &item.currency, base_currency, as_of, policy, lookups)? {
             FxLookup::Rate(rate) => {
                 amount_base = Some(mul(item.amount, rate.rate)?);
                 fx = Some(rate);
@@ -952,6 +991,7 @@ where
         balance: &AccountCashBalance,
         as_of: Option<NaiveDate>,
         policy: &CachePolicy,
+        lookups: &mut Lookups,
     ) -> Result<CashValuation> {
         let account_label = balance.account_label.clone();
         let currency = balance.currency.clone();
@@ -966,7 +1006,7 @@ where
                 gap: None,
             });
         }
-        match self.fx_or_gap(conn, &currency, base_currency, as_of, policy)? {
+        match self.fx_or_gap(conn, &currency, base_currency, as_of, policy, lookups)? {
             FxLookup::Rate(fx) => {
                 let amount_base = mul(amount_native, fx.rate)?;
                 Ok(CashValuation {
@@ -996,21 +1036,45 @@ where
         quote_currency: &str,
         as_of: Option<NaiveDate>,
         policy: &CachePolicy,
+        lookups: &mut Lookups,
     ) -> Result<FxLookup> {
-        match self.fx_rate(conn, base_currency, quote_currency, as_of, policy) {
-            Ok(rate) => Ok(FxLookup::Rate(rate)),
+        let pair = (base_currency.to_string(), quote_currency.to_string());
+        if let Some(known) = lookups.fx.get(&pair) {
+            return Ok(known.clone());
+        }
+        let lookup = match self.fx_rate(conn, base_currency, quote_currency, as_of, policy) {
+            Ok(rate) => FxLookup::Rate(rate),
             Err(Error::MissingFx {
                 base_currency,
                 quote_currency,
-            }) => Ok(FxLookup::Missing(ValuationGap::MissingFx {
+            }) => FxLookup::Missing(ValuationGap::MissingFx {
                 base_currency,
                 quote_currency,
-            })),
-            Err(err) => Err(err),
-        }
+            }),
+            Err(err) => return Err(err),
+        };
+        lookups.fx.insert(pair, lookup.clone());
+        Ok(lookup)
     }
 }
 
+/// What every line of one valuation shares, read once: the ISIN aliases and
+/// each currency pair resolved so far.
+struct Lookups {
+    aliases: BTreeMap<String, String>,
+    fx: BTreeMap<(String, String), FxLookup>,
+}
+
+impl Lookups {
+    fn load(conn: &Connection) -> Result<Self> {
+        Ok(Self {
+            aliases: alias_map(conn)?,
+            fx: BTreeMap::new(),
+        })
+    }
+}
+
+#[derive(Clone)]
 enum FxLookup {
     Rate(ResolvedFx),
     Missing(ValuationGap),
@@ -1369,28 +1433,46 @@ fn gap_label(gap: &ValuationGap) -> String {
     }
 }
 
+/// Latest manual price for `isin`. The date is found in the primary key alone.
+const LATEST_MANUAL_PRICE: &str = "
+SELECT isin, as_of_date, price, currency, source, fetched_at
+FROM market_prices
+WHERE isin = ?1 AND source = 'manual' AND as_of_date = (
+    SELECT MAX(as_of_date) FROM market_prices
+    WHERE isin = ?1 AND source = 'manual' AND (?2 IS NULL OR as_of_date <= ?2)
+)
+ORDER BY fetched_at DESC, rowid
+LIMIT 1";
+
+/// Latest price for `isin` from any source.
+const LATEST_PRICE: &str = "
+SELECT isin, as_of_date, price, currency, source, fetched_at
+FROM market_prices
+WHERE isin = ?1 AND (?2 IS NULL OR as_of_date <= ?2)
+ORDER BY as_of_date DESC, fetched_at DESC, rowid
+LIMIT 1";
+
 /// Latest stored price for `isin`, optionally on or before `as_of`.
 ///
-/// Manual rows sort first, so an override wins over automatic quotes with a
-/// later date. Within each group the newest date wins, then the newest fetch.
+/// A manual row wins over automatic quotes with a later date. Within each
+/// group the newest date wins, then the newest fetch. Two queries let the
+/// indexes find the row without reading the whole price history.
 fn load_latest_price(
     conn: &Connection,
     isin: &str,
     as_of: Option<NaiveDate>,
 ) -> Result<Option<PriceQuote>> {
     let as_of = as_of.map(|date| date.to_string());
-    let row = conn
-        .query_row(
-            "SELECT isin, as_of_date, price, currency, source, fetched_at
-             FROM market_prices
-             WHERE isin = ?1 AND (?2 IS NULL OR as_of_date <= ?2)
-             ORDER BY (source = ?3) DESC, as_of_date DESC, fetched_at DESC
-             LIMIT 1",
-            params![isin, as_of, MANUAL_SOURCE],
-            map_price_row,
-        )
-        .optional()?;
-    row.map(price_from_row).transpose()
+    for sql in [LATEST_MANUAL_PRICE, LATEST_PRICE] {
+        let row = conn
+            .prepare_cached(sql)?
+            .query_row(params![isin, as_of], map_price_row)
+            .optional()?;
+        if let Some(row) = row {
+            return price_from_row(row).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 fn is_manual_override(quote: &PriceQuote) -> bool {
@@ -1405,16 +1487,15 @@ fn load_latest_fx(
 ) -> Result<Option<FxQuote>> {
     let as_of = as_of.map(|date| date.to_string());
     let row = conn
-        .query_row(
+        .prepare_cached(
             "SELECT base_currency, quote_currency, as_of_date, rate, source, fetched_at
              FROM fx_rates
              WHERE base_currency = ?1 AND quote_currency = ?2
                AND (?3 IS NULL OR as_of_date <= ?3)
              ORDER BY as_of_date DESC, fetched_at DESC
              LIMIT 1",
-            params![base_currency, quote_currency, as_of],
-            map_fx_row,
-        )
+        )?
+        .query_row(params![base_currency, quote_currency, as_of], map_fx_row)
         .optional()?;
     row.map(fx_from_row).transpose()
 }
@@ -2355,7 +2436,25 @@ mod tests {
         assert_eq!(detail.account_key, "Crypto");
         assert_eq!(detail.account_name, "Crypto");
         assert_eq!(detail.market_value_base.as_deref(), Some("27000"));
+        assert_eq!(detail.cost_basis_native.as_deref(), Some("20000"));
         assert!(detail.editable);
+
+        // A cost entered in another currency than the price is not native.
+        conn.execute("UPDATE crypto_holdings SET cost_currency = 'CHF'", [])
+            .unwrap();
+        let detail = crate::position_detail::get_position_detail(
+            &conn,
+            &crate::position_detail::PositionQuery {
+                kind: "crypto".to_string(),
+                account_key: valuation.crypto[0].account_label.clone(),
+                instrument: valuation.crypto[0].id.to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(detail.native_currency, "USD");
+        assert_eq!(detail.avg_cost_native, None);
+        assert_eq!(detail.cost_basis_native, None);
+        assert_eq!(detail.cost_basis_base.as_deref(), Some("20000"));
     }
 
     #[test]
@@ -2623,6 +2722,149 @@ date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,secu
         assert_eq!(cached.price, dec("99"));
         assert_eq!(cached.source, "yahoo");
         assert_eq!(clear_manual_price(&conn, "US00SYNTH001").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_valuation_resolves_each_pair_once_and_values_each_line_the_same() {
+        let mut conn = open_in_memory().unwrap();
+        let csv = b"\
+date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,security name
+2024-01-15,Buy,USD,9,4,36,,,US00SYNTH001,36,CHF,Sample US Fund
+2024-01-16,Buy,USD,10,2,20,,,US00SYNTH002,20,CHF,Sample Second Fund
+2024-01-17,Buy,GBP,10,3,30,,,GB00SYNTH001,30,CHF,Sample UK Fund
+";
+        import_bytes(&mut conn, &DepotCsvParser, "Sample", None, csv).unwrap();
+        // The stored position keeps its ISIN, so the valuation has to resolve it.
+        conn.execute(
+            "INSERT INTO isin_aliases (from_isin, to_isin, note, created_at)
+             VALUES ('US00SYNTH002', 'US00SYNTH003', NULL, '2024-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let now = ts(2024, 6, 10, 12);
+        for (isin, amount, currency) in [
+            ("US00SYNTH001", "10", "USD"),
+            ("US00SYNTH002", "1", "USD"),
+            ("US00SYNTH003", "12", "USD"),
+            ("GB00SYNTH001", "13", "GBP"),
+        ] {
+            let quote = price(isin, day(2024, 6, 9), amount, currency, "yahoo", now);
+            upsert_market_price(&conn, &quote).unwrap();
+        }
+        crate::accounts::create_cash_account(&conn, "Joint Savings").unwrap();
+        crate::cash::set_account_cash(&conn, "Joint Savings", "USD", dec("100")).unwrap();
+        crate::cash::set_account_cash(&conn, "Joint Savings", "GBP", dec("50")).unwrap();
+        add_manual(
+            &conn,
+            "Sample foreign loan",
+            crate::manual::CATEGORY_DEBT,
+            "300",
+            "USD",
+        );
+        let provider = ProbeFx {
+            quotes: vec![fx("USD", "CHF", day(2024, 6, 10), "0.91", "static", now)],
+            calls: Cell::new(0),
+            fail: Cell::new(false),
+        };
+        let engine = CachingPricingService::new(NoopProvider, &provider);
+        let policy = CachePolicy::default().at(now).force_refresh();
+        let valuation = engine.value_portfolio(&conn, None, &policy).unwrap();
+        assert_eq!(
+            provider.calls.get(),
+            3,
+            "one request for dollars, and pounds once in each direction"
+        );
+
+        let rate = |currency: &str| match engine.fx_rate(&conn, currency, "CHF", None, &policy) {
+            Ok(rate) => Some(rate),
+            Err(Error::MissingFx { .. }) => None,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(valuation.positions.len(), 3);
+        let aliases = alias_map(&conn).unwrap();
+        for position in &valuation.positions {
+            let isin = resolve_isin(&position.isin, &aliases).unwrap();
+            let quote = engine.latest_price(&conn, &isin, None, &policy).unwrap();
+            let fx = rate(&quote.currency);
+            assert_eq!(
+                position.market_value,
+                fx.as_ref()
+                    .map(|fx| position.shares * quote.price * fx.rate)
+            );
+            assert_eq!(position.price_fx, fx);
+            assert_eq!(position.price, Some(quote));
+        }
+        for line in &valuation.cash {
+            assert_eq!(line.fx, rate(&line.currency));
+        }
+        assert_eq!(valuation.manual[0].fx, rate("USD"));
+        // 4 x 10 + 2 x 12 dollars. The pounds stay without a value.
+        assert_eq!(valuation.positions_market_value, Some(dec("58.24")));
+        assert_eq!(valuation.cash_total, Some(dec("91")));
+        assert_eq!(valuation.liabilities_total, Some(dec("273")));
+        assert_eq!(valuation.missing_fx_count, 2);
+    }
+
+    /// Both lookups as one query that ranks every stored quote.
+    fn latest_price_ranked(
+        conn: &Connection,
+        isin: &str,
+        as_of: Option<NaiveDate>,
+    ) -> Option<PriceQuote> {
+        conn.query_row(
+            "SELECT isin, as_of_date, price, currency, source, fetched_at
+             FROM market_prices
+             WHERE isin = ?1 AND (?2 IS NULL OR as_of_date <= ?2)
+             ORDER BY (source = ?3) DESC, as_of_date DESC, fetched_at DESC
+             LIMIT 1",
+            params![isin, as_of.map(|date| date.to_string()), MANUAL_SOURCE],
+            map_price_row,
+        )
+        .optional()
+        .unwrap()
+        .map(|row| price_from_row(row).unwrap())
+    }
+
+    #[test]
+    fn the_latest_price_equals_ranking_every_quote() {
+        let conn = open_in_memory().unwrap();
+        let early = ts(2024, 6, 20, 8);
+        let late = ts(2024, 6, 20, 18);
+        // The last two quotes of each day share their fetch time, so the one
+        // stored first is taken.
+        for (date, amount, currency, source, fetched_at) in [
+            (day(2024, 6, 3), "10", "USD", "yahoo", late),
+            (day(2024, 6, 9), "11", "USD", "yahoo", early),
+            (day(2024, 6, 9), "12", "USD", "onvista", late),
+            (day(2024, 6, 9), "13", "CHF", "fuw", late),
+            (day(2024, 6, 5), "20", "USD", MANUAL_SOURCE, late),
+            (day(2024, 6, 7), "21", "USD", MANUAL_SOURCE, early),
+            (day(2024, 6, 7), "22", "EUR", MANUAL_SOURCE, late),
+            (day(2024, 6, 7), "23", "CHF", MANUAL_SOURCE, late),
+        ] {
+            upsert_market_price(
+                &conn,
+                &price("US00SYNTH001", date, amount, currency, source, fetched_at),
+            )
+            .unwrap();
+        }
+        let expect = |as_of: Option<NaiveDate>, amount: Option<&str>| {
+            let found = load_latest_price(&conn, "US00SYNTH001", as_of).unwrap();
+            assert_eq!(found, latest_price_ranked(&conn, "US00SYNTH001", as_of));
+            assert_eq!(found.map(|quote| quote.price), amount.map(dec), "{as_of:?}");
+        };
+        expect(None, Some("22"));
+        expect(Some(day(2024, 6, 9)), Some("22"));
+        expect(Some(day(2024, 6, 6)), Some("20"));
+        expect(Some(day(2024, 6, 4)), Some("10"));
+        expect(Some(day(2024, 6, 2)), None);
+        clear_manual_price(&conn, "US00SYNTH001").unwrap();
+        expect(None, Some("12"));
+        expect(Some(day(2024, 6, 8)), Some("10"));
+        assert_eq!(
+            load_latest_price(&conn, "US00SYNTH002", None).unwrap(),
+            None
+        );
     }
 
     fn import_sample(conn: &mut Connection) {

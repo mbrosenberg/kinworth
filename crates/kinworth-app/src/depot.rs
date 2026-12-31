@@ -2,7 +2,7 @@
 
 use kinworth_core::{
     canonical_decimal, list_depot_history, refresh_historical_market, Connection, DepotHistory,
-    DepotHistoryFilter, DepotRange, Error, MarketHttp,
+    DepotHistoryFilter, DepotRange, MarketHttp,
 };
 use serde::Serialize;
 
@@ -85,7 +85,7 @@ pub fn list_depot_history_view(
     request: DepotHistoryRequest,
 ) -> Result<DepotHistoryView, CommandError> {
     let filter = filter_from_request(request)?;
-    let history = list_depot_history(conn, &filter).map_err(map_ledger)?;
+    let history = list_depot_history(conn, &filter)?;
     Ok(history_view(history))
 }
 
@@ -95,7 +95,7 @@ pub fn refresh_depot_history_view(
     http: &impl MarketHttp,
     request: DepotHistoryRequest,
 ) -> Result<DepotHistoryView, CommandError> {
-    refresh_historical_market(conn, http).map_err(map_ledger)?;
+    refresh_historical_market(conn, http)?;
     list_depot_history_view(conn, request)
 }
 
@@ -198,8 +198,4 @@ fn history_view(history: DepotHistory) -> DepotHistoryView {
             })
             .collect(),
     }
-}
-
-fn map_ledger(err: Error) -> CommandError {
-    CommandError::from_ledger(err)
 }

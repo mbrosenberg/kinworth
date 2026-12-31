@@ -2,11 +2,16 @@ import { useRef, useState } from "react";
 
 import type { Reload } from "../appReload";
 import { restoreUndo, type UndoOffer } from "../undo";
-import type { Notices } from "./useNotice";
+import type { Notice, Notices } from "./useNotice";
 import type { Session } from "./useSession";
 
 /** The offer to take back the last change. A newer change replaces it. */
-export function useUndo(session: Session, notices: Notices, reload: Reload) {
+export function useUndo(
+  session: Session,
+  notices: Notices,
+  reload: Reload,
+  showChange: (refresh: Reload, confirmation: Notice) => Promise<void>,
+) {
   const [current, setCurrent] = useState<(UndoOffer & { id: number }) | null>(null);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -28,9 +33,8 @@ export function useUndo(session: Session, notices: Notices, reload: Reload) {
     setFailed(false);
     try {
       await restoreUndo(client, current.action);
-      await reload();
       setCurrent(null);
-      notices.setNotice({ kind: "undone" });
+      await showChange(reload, { kind: "undone" });
     } catch (err) {
       setFailed(true);
       notices.showFailure(err);

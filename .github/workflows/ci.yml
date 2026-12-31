@@ -33,14 +33,13 @@ jobs:
           sudo apt-get install -y libssl-dev pkg-config perl make
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test
-      - name: Test home-network server
-        run: cargo test -p kinworth-server --all-targets
+        run: cargo test --workspace
 
   frontend:
     needs: changes

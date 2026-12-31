@@ -1,7 +1,7 @@
 /** Pull projection starting buckets from the existing dashboard and cash-flow views. */
 
 import type { ProjectionStart } from "./lib/projection";
-import { mortgagePeople, type MortgageScope } from "./mortgageInputs";
+import { amountOrZero, mortgagePeople, type MortgageScope } from "./mortgageInputs";
 import { groupPillars, wealthTotals } from "./pillars";
 import { filterDashboardForOwner } from "./portfolio";
 import type { CashflowView, Dashboard } from "./types";
@@ -42,12 +42,4 @@ function pillar3aPeople(dashboard: Dashboard, cashflow: CashflowView | null): nu
     (person) => person.hasIncome && Number(person.annualGrossBase ?? 1) > 0,
   ).length;
   return earners > 0 ? earners : Math.max(1, mortgagePeople(dashboard.familyMembers).length);
-}
-
-function amountOrZero(value: string | null): number {
-  if (value === null) {
-    return 0;
-  }
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
 }

@@ -3,6 +3,9 @@
 //! A version 18 ledger with the old nine-category CHECK constraint upgrades in
 //! place. Existing income and expense rows keep their ids and values.
 
+mod common;
+
+use common::{count, schema_version, temp_dir};
 use kinworth_core::{
     create_cashflow_category, create_recurring_expense, list_member_incomes,
     list_recurring_expenses, open_path, CashflowCategoryInput, RecurringExpenseInput,
@@ -12,9 +15,9 @@ use rusqlite::{params, Connection};
 
 #[test]
 fn fresh_database_is_schema_19_with_seeded_categories() {
-    let path = tempfile_dir("fresh").join("fresh.db");
+    let path = temp_dir("schema-v19-fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     assert_eq!(count(&conn, "cashflow_categories"), 14);
     assert_eq!(count(&conn, "recurring_savings"), 0);
     assert!(column_exists(&conn, "member_incomes", "monthly_allowance"));
@@ -22,7 +25,7 @@ fn fresh_database_is_schema_19_with_seeded_categories() {
 
 #[test]
 fn migrates_schema_v18_without_losing_cashflow_rows() {
-    let path = tempfile_dir("upgrade").join("ledger-v18.db");
+    let path = temp_dir("schema-v19-upgrade").join("ledger-v18.db");
     {
         let conn = open_path(&path).unwrap();
         let members = kinworth_core::list_family_members(&conn).unwrap();
@@ -90,7 +93,7 @@ fn migrates_schema_v18_without_losing_cashflow_rows() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     let expenses = list_recurring_expenses(&conn).unwrap();
     assert_eq!(expenses.len(), 1);
     assert_eq!(expenses[0].id, 7);
@@ -127,18 +130,6 @@ fn migrates_schema_v18_without_losing_cashflow_rows() {
     assert_eq!(list_recurring_expenses(&conn).unwrap().len(), 2);
 }
 
-fn schema_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap()
-}
-
-fn count(conn: &Connection, table: &str) -> i64 {
-    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
-    })
-    .unwrap()
-}
-
 fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -150,16 +141,4 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
         }
     }
     false
-}
-
-fn tempfile_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v19-{name}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

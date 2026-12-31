@@ -11,14 +11,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, Months, NaiveDate};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Rows};
 use rust_decimal::Decimal;
 
 use crate::accounts::{
     BROKER_ACCOUNT_KIND, CATEGORY_FREE_ASSETS, CATEGORY_PILLAR2, CATEGORY_PILLAR3A,
 };
 use crate::currency::normalize_isin;
-use crate::db_util::{parse_date, parse_decimal};
+use crate::db_util::{parse_date, parse_decimal, text_column};
 use crate::error::{Error, Result};
 use crate::historical_market::{
     fx_to_chf_by_currency, historical_quotes_fetched, historical_series_is_unusable,
@@ -26,6 +26,7 @@ use crate::historical_market::{
 };
 use crate::isin_alias::{alias_map, resolve_isin};
 use crate::model::TransactionKind;
+use crate::positions::CostLot;
 use crate::pricing::MANUAL_SOURCE;
 
 /// Supported chart windows. `Max` starts at the first broker transaction.
@@ -189,7 +190,8 @@ pub fn list_depot_history_on(
         .cloned()
         .collect::<Vec<_>>();
     let selected_ids: BTreeSet<i64> = selected.iter().map(|account| account.id).collect();
-    let book = load_replay_book(conn, &selected_ids, today)?;
+    let fx = FxToChf::load(conn, today)?;
+    let book = load_replay_book(conn, &selected_ids, today, &fx)?;
     let series = build_series(&book, filter.range, today)?;
     let mut summary = series
         .points
@@ -223,7 +225,7 @@ pub fn list_depot_history_on(
 }
 
 /// Everything a day-by-day replay reads, loaded once.
-struct ReplayBook {
+struct ReplayBook<'a> {
     trades: Vec<ReplayTrade>,
     /// Usable daily closes per canonical ISIN.
     prices: BTreeMap<String, Vec<Close>>,
@@ -232,7 +234,7 @@ struct ReplayBook {
     /// Last close and later prices of each series that ended a while ago.
     tails: BTreeMap<String, Vec<Close>>,
     live_prices: BTreeMap<String, LivePrice>,
-    fx: FxToChf,
+    fx: &'a FxToChf,
 }
 
 type Close = (NaiveDate, Decimal, String);
@@ -276,11 +278,12 @@ impl FxToChf {
     }
 }
 
-fn load_replay_book(
+fn load_replay_book<'a>(
     conn: &Connection,
     selected_ids: &BTreeSet<i64>,
     today: NaiveDate,
-) -> Result<ReplayBook> {
+    fx: &'a FxToChf,
+) -> Result<ReplayBook<'a>> {
     let aliases = alias_map(conn)?;
     let mut all = Vec::new();
     for trade in load_trades(conn)? {
@@ -309,9 +312,8 @@ fn load_replay_book(
             .cmp(&right.trade_date)
             .then(left.id.cmp(&right.id))
     });
-    let fx = FxToChf::load(conn, today)?;
     let live_prices = live_prices(conn, today)?;
-    let prices = usable_price_book(prices_by_isin(conn)?, &live_prices, &fx, today);
+    let prices = usable_price_book(prices_by_isin(conn)?, &live_prices, fx, today);
     // Anchors come from every depot, so narrowing the chart to one depot does
     // not change what a security was worth.
     let anchors = price_anchors(&all, &prices, &live_prices, today);
@@ -452,13 +454,14 @@ pub(crate) fn daily_depot_values(
     conn: &Connection,
     owner_id: Option<i64>,
     today: NaiveDate,
+    fx: &FxToChf,
 ) -> Result<Vec<DepotDay>> {
     let selected = broker_accounts(conn)?
         .iter()
         .filter(|account| owner_matches(account.owner_id, owner_id))
         .map(|account| account.id)
         .collect();
-    let book = load_replay_book(conn, &selected, today)?;
+    let book = load_replay_book(conn, &selected, today, fx)?;
     let mut days = Vec::new();
     replay(&book, today, |day| {
         days.push(DepotDay {
@@ -466,7 +469,7 @@ pub(crate) fn daily_depot_values(
             value: value_lots(day.lots, &book, day.date, today).by_account,
             net_invested: day.cashflows.net_invested_chf.clone(),
         });
-    });
+    })?;
     Ok(days)
 }
 
@@ -544,10 +547,7 @@ struct StoredTrade {
 
 #[derive(Clone)]
 struct Lot {
-    shares: Decimal,
-    cost_chf: Decimal,
-    #[allow(dead_code)]
-    incomplete: bool,
+    cost: CostLot,
     name: String,
     unit_price: Decimal,
     unit_currency: String,
@@ -557,9 +557,7 @@ struct Lot {
 impl Default for Lot {
     fn default() -> Self {
         Self {
-            shares: Decimal::ZERO,
-            cost_chf: Decimal::ZERO,
-            incomplete: false,
+            cost: CostLot::default(),
             name: String::new(),
             unit_price: Decimal::ZERO,
             unit_currency: "CHF".to_string(),
@@ -598,9 +596,9 @@ struct ReplayDay<'a> {
 }
 
 /// Apply the trades in date order and visit every day up to `today`.
-fn replay(book: &ReplayBook, today: NaiveDate, mut visit: impl FnMut(ReplayDay<'_>)) {
+fn replay(book: &ReplayBook, today: NaiveDate, mut visit: impl FnMut(ReplayDay<'_>)) -> Result<()> {
     let Some(first) = book.trades.first().map(|trade| trade.trade_date) else {
-        return;
+        return Ok(());
     };
     let mut lots: BTreeMap<(i64, String), Lot> = BTreeMap::new();
     let mut cashflows = CashflowTotals::default();
@@ -612,7 +610,7 @@ fn replay(book: &ReplayBook, today: NaiveDate, mut visit: impl FnMut(ReplayDay<'
             .get(cursor)
             .filter(|trade| trade.trade_date == date)
         {
-            apply_trade(&mut lots, trade, &book.fx, date, &mut cashflows);
+            apply_trade(&mut lots, trade, book.fx, date, &mut cashflows)?;
             cursor += 1;
         }
         visit(ReplayDay {
@@ -622,6 +620,7 @@ fn replay(book: &ReplayBook, today: NaiveDate, mut visit: impl FnMut(ReplayDay<'
             cashflows: &cashflows,
         });
     }
+    Ok(())
 }
 
 fn build_series(book: &ReplayBook, range: DepotRange, today: NaiveDate) -> Result<BuiltSeries> {
@@ -653,7 +652,7 @@ fn build_series(book: &ReplayBook, range: DepotRange, today: NaiveDate) -> Resul
             }
         }
         points.push(valued.point);
-    });
+    })?;
     if !saw_activity {
         return Ok(empty_series());
     }
@@ -711,24 +710,24 @@ fn value_lots(
     let mut shares_open = false;
     let mut origins = Vec::new();
     for ((account_id, isin), lot) in lots {
-        if lot.shares.is_zero() {
+        if lot.cost.shares.is_zero() {
             continue;
         }
         shares_open = true;
-        invested += lot.cost_chf;
+        invested += lot.cost.cost_chf;
         // A sell without a prior buy leaves a negative lot. Valuing it as
         // shares * price would subtract a market value from a positive cost
         // basis built from sale proceeds. Keep the proceeds in invested
         // capital and mark the lot at that same amount so P&L stays zero.
-        let (contribution, origin) = if lot.shares.is_sign_negative() {
-            (lot.cost_chf, PriceOrigin::Fallback)
+        let (contribution, origin) = if lot.cost.shares.is_sign_negative() {
+            (lot.cost.cost_chf, PriceOrigin::Fallback)
         } else {
             quote_for(isin, lot, book, day, today)
                 .and_then(|quote| {
                     let rate = book.fx.rate(&quote.currency, day)?;
-                    Some((lot.shares * quote.price * rate, quote.origin))
+                    Some((lot.cost.shares * quote.price * rate, quote.origin))
                 })
-                .unwrap_or((lot.cost_chf, PriceOrigin::Fallback))
+                .unwrap_or((lot.cost.cost_chf, PriceOrigin::Fallback))
         };
         market += contribution;
         *by_account.entry(*account_id).or_default() += contribution;
@@ -855,15 +854,15 @@ fn apply_trade(
     fx: &FxToChf,
     day: NaiveDate,
     cashflows: &mut CashflowTotals,
-) {
+) -> Result<()> {
     if trade.kind == TransactionKind::Dividend || is_distribution(&trade.raw_type) {
         if let Some(amount) = chf_flow(trade, fx, day) {
             cashflows.dividends_chf += amount;
         }
-        return;
+        return Ok(());
     }
     if !matches!(trade.kind, TransactionKind::Buy | TransactionKind::Sell) {
-        return;
+        return Ok(());
     }
     let key = (trade.account_id, trade.isin.clone());
     let lot = lots.entry(key).or_default();
@@ -875,16 +874,15 @@ fn apply_trade(
             if lot.has_unit_price {
                 lot.unit_price /= ratio;
             }
-            lot.shares *= ratio;
-            if lot.shares.is_zero() {
-                lot.cost_chf = Decimal::ZERO;
+            lot.cost.shares *= ratio;
+            if lot.cost.shares.is_zero() {
+                lot.cost.cost_chf = Decimal::ZERO;
             }
         }
-        return;
+        return Ok(());
     }
     let Some(shares) = trade.shares.filter(|shares| *shares > Decimal::ZERO) else {
-        lot.incomplete = true;
-        return;
+        return Ok(());
     };
     let flow = chf_flow(trade, fx, day);
     match (trade.kind, flow) {
@@ -893,16 +891,16 @@ fn apply_trade(
                 .net_invested_chf
                 .entry(trade.account_id)
                 .or_default() += cost;
-            cashflows.realized_gain_chf += apply_buy(lot, shares, cost);
+            cashflows.realized_gain_chf += lot.cost.buy(shares, cost)?;
         }
         (TransactionKind::Sell, Some(proceeds)) => {
             *cashflows
                 .net_invested_chf
                 .entry(trade.account_id)
                 .or_default() -= proceeds;
-            cashflows.realized_gain_chf += apply_sell(lot, shares, proceeds);
+            cashflows.realized_gain_chf += lot.cost.sell(shares, proceeds)?;
         }
-        (kind, None) => apply_unpriced(lot, kind, shares),
+        (kind, None) => lot.cost.unpriced(kind, shares),
         _ => {}
     }
     if trade.price > Decimal::ZERO {
@@ -910,6 +908,7 @@ fn apply_trade(
         lot.unit_currency = trade.currency.clone();
         lot.has_unit_price = true;
     }
+    Ok(())
 }
 
 fn historical_quote(series: &[(NaiveDate, Decimal, String)], day: NaiveDate) -> Option<DayQuote> {
@@ -937,83 +936,6 @@ fn first_historical_quote(series: &[(NaiveDate, Decimal, String)]) -> Option<Day
 fn chf_flow(trade: &ReplayTrade, fx: &FxToChf, day: NaiveDate) -> Option<Decimal> {
     let convert = |amount: Decimal, currency: &str| Some(amount.abs() * fx.rate(currency, day)?);
     convert(trade.value, &trade.value_currency).or_else(|| convert(trade.amount, &trade.currency))
-}
-
-/// Buy cost is added in full. Covering a short closes it at average proceeds first.
-/// This matches `positions::apply_buy`. Returns the realized gain from covering a short.
-fn apply_buy(lot: &mut Lot, shares: Decimal, cost: Decimal) -> Decimal {
-    if lot.shares.is_sign_negative() {
-        let short = lot.shares.abs();
-        let cover = shares.min(short);
-        let proceeds_closed = if cover == short {
-            lot.cost_chf
-        } else {
-            lot.cost_chf * cover / short
-        };
-        let cost_closed = if cover == shares {
-            cost
-        } else {
-            cost * cover / shares
-        };
-        lot.cost_chf -= proceeds_closed;
-        lot.shares += cover;
-        let leftover = shares - cover;
-        if leftover.is_zero() && lot.shares.is_zero() {
-            lot.cost_chf = Decimal::ZERO;
-        } else if !leftover.is_zero() {
-            lot.shares += leftover;
-            lot.cost_chf = cost - cost_closed;
-        }
-        proceeds_closed - cost_closed
-    } else {
-        lot.shares += shares;
-        lot.cost_chf += cost;
-        Decimal::ZERO
-    }
-}
-
-/// A partial sell removes average cost. Proceeds do not change the remaining basis.
-/// This matches `positions::apply_sell`. Returns the realized gain on the closed long.
-fn apply_sell(lot: &mut Lot, shares: Decimal, proceeds: Decimal) -> Decimal {
-    if lot.shares.is_sign_positive() {
-        let close = shares.min(lot.shares);
-        let cost_closed = if close == lot.shares {
-            lot.cost_chf
-        } else {
-            lot.cost_chf * close / lot.shares
-        };
-        let proceeds_closed = if close == shares {
-            proceeds
-        } else {
-            proceeds * close / shares
-        };
-        lot.cost_chf -= cost_closed;
-        lot.shares -= close;
-        let leftover = shares - close;
-        if leftover.is_zero() && lot.shares.is_zero() {
-            lot.cost_chf = Decimal::ZERO;
-        } else if !leftover.is_zero() {
-            lot.shares -= leftover;
-            lot.cost_chf = proceeds - proceeds_closed;
-        }
-        proceeds_closed - cost_closed
-    } else {
-        lot.shares -= shares;
-        lot.cost_chf += proceeds;
-        Decimal::ZERO
-    }
-}
-
-fn apply_unpriced(lot: &mut Lot, kind: TransactionKind, shares: Decimal) {
-    lot.incomplete = true;
-    match kind {
-        TransactionKind::Buy => lot.shares += shares,
-        TransactionKind::Sell => lot.shares -= shares,
-        _ => {}
-    }
-    if lot.shares.is_zero() {
-        lot.cost_chf = Decimal::ZERO;
-    }
 }
 
 fn is_split(raw: &str) -> bool {
@@ -1210,6 +1132,7 @@ fn load_trades(conn: &Connection) -> Result<Vec<StoredTrade>> {
     Ok(trades)
 }
 
+#[derive(Debug, PartialEq)]
 struct LivePrice {
     as_of: NaiveDate,
     price: Decimal,
@@ -1218,38 +1141,61 @@ struct LivePrice {
     fetched_at: String,
 }
 
-fn live_prices(conn: &Connection, today: NaiveDate) -> Result<BTreeMap<String, LivePrice>> {
-    let mut chosen: BTreeMap<String, LivePrice> = BTreeMap::new();
-    let mut stmt = conn.prepare(
-        "SELECT isin, as_of_date, price, currency, source, fetched_at FROM market_prices",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-        ))
-    })?;
-    for row in rows {
-        let (isin, as_of, price, currency, source, fetched_at) = row?;
-        let Ok(as_of) = parse_date(&as_of) else {
-            continue;
-        };
-        if as_of > today {
-            continue;
-        }
-        let Ok(price) = parse_decimal(&price) else {
+/// Quotes of each ISIN on its newest day and on the newest day of a manual
+/// price. One of them is the live price unless its price cannot be read.
+const NEWEST_QUOTES: &str = "
+SELECT m.isin, m.as_of_date, m.price, m.currency, m.source, m.fetched_at
+FROM (
+    SELECT isin, MAX(as_of_date) AS newest,
+           MAX(as_of_date) FILTER (WHERE source = ?2) AS newest_manual
+    FROM market_prices
+    WHERE as_of_date <= ?1
+    GROUP BY isin
+) n
+JOIN market_prices m ON m.isin = n.isin AND m.as_of_date IN (n.newest, n.newest_manual)
+ORDER BY m.rowid";
+
+const QUOTES_OF_ISIN: &str = "
+SELECT isin, as_of_date, price, currency, source, fetched_at
+FROM market_prices
+WHERE as_of_date <= ?1 AND isin = ?2
+ORDER BY rowid";
+
+/// The preferred quote of each ISIN up to `today`.
+fn newest_quotes(conn: &Connection, today: NaiveDate) -> Result<BTreeMap<String, LivePrice>> {
+    let today = today.to_string();
+    let mut chosen = BTreeMap::new();
+    let mut newest = conn.prepare(NEWEST_QUOTES)?;
+    let unreadable = choose_quotes(newest.query(params![today, MANUAL_SOURCE])?, &mut chosen)?;
+    // An unreadable quote is passed over for the next older one.
+    for isin in unreadable {
+        let mut all = conn.prepare(QUOTES_OF_ISIN)?;
+        choose_quotes(all.query(params![today, isin])?, &mut chosen)?;
+    }
+    Ok(chosen)
+}
+
+/// Keep the preferred quote per ISIN. Returns the ISINs with an unreadable row.
+fn choose_quotes(
+    mut rows: Rows<'_>,
+    chosen: &mut BTreeMap<String, LivePrice>,
+) -> Result<BTreeSet<String>> {
+    let mut unreadable = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let isin: String = row.get(0)?;
+        let (Ok(as_of), Ok(price)) = (
+            parse_date(text_column(row, 1)?),
+            parse_decimal(text_column(row, 2)?),
+        ) else {
+            unreadable.insert(isin);
             continue;
         };
         let candidate = LivePrice {
             as_of,
             price,
-            currency,
-            source,
-            fetched_at,
+            currency: row.get(3)?,
+            source: row.get(4)?,
+            fetched_at: row.get(5)?,
         };
         match chosen.get(&isin) {
             Some(current) if !prefer_live(current, &candidate) => {}
@@ -1258,6 +1204,11 @@ fn live_prices(conn: &Connection, today: NaiveDate) -> Result<BTreeMap<String, L
             }
         }
     }
+    Ok(unreadable)
+}
+
+fn live_prices(conn: &Connection, today: NaiveDate) -> Result<BTreeMap<String, LivePrice>> {
+    let mut chosen = newest_quotes(conn, today)?;
     let mut stmt = conn.prepare("SELECT isin, price_chf, as_of, source FROM security_prices")?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -1315,46 +1266,54 @@ fn prefer_live(current: &LivePrice, candidate: &LivePrice) -> bool {
     candidate.fetched_at > current.fetched_at
 }
 
+/// Rates of each pair with CHF, chosen like [`NEWEST_QUOTES`].
+const NEWEST_RATES: &str = "
+SELECT m.base_currency, m.quote_currency, m.as_of_date, m.rate, m.source
+FROM (
+    SELECT base_currency, quote_currency, MAX(as_of_date) AS newest,
+           MAX(as_of_date) FILTER (WHERE source = ?2) AS newest_manual
+    FROM fx_rates
+    WHERE as_of_date <= ?1 AND (base_currency = 'CHF' OR quote_currency = 'CHF')
+    GROUP BY base_currency, quote_currency
+) n
+JOIN fx_rates m ON m.base_currency = n.base_currency
+    AND m.quote_currency = n.quote_currency
+    AND m.as_of_date IN (n.newest, n.newest_manual)
+ORDER BY m.rowid";
+
+const RATES_OF_PAIR: &str = "
+SELECT base_currency, quote_currency, as_of_date, rate, source
+FROM fx_rates
+WHERE as_of_date <= ?1 AND base_currency = ?2 AND quote_currency = ?3
+ORDER BY rowid";
+
+type Pair = (String, String);
+
+struct LiveRate {
+    as_of: NaiveDate,
+    rate: Decimal,
+    manual: bool,
+}
+
 fn live_fx_to_chf(conn: &Connection, today: NaiveDate) -> Result<BTreeMap<String, Decimal>> {
-    let mut direct: BTreeMap<String, (NaiveDate, Decimal, bool)> = BTreeMap::new();
-    let mut inverse: BTreeMap<String, (NaiveDate, Decimal, bool)> = BTreeMap::new();
-    let mut stmt = conn
-        .prepare("SELECT base_currency, quote_currency, as_of_date, rate, source FROM fx_rates")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    })?;
-    for row in rows {
-        let (base, quote, as_of, rate, source) = row?;
-        let Ok(as_of) = parse_date(&as_of) else {
-            continue;
-        };
-        if as_of > today {
-            continue;
-        }
-        let Ok(rate) = parse_decimal(&rate) else {
-            continue;
-        };
-        if rate <= Decimal::ZERO {
-            continue;
-        }
-        let manual = source == MANUAL_SOURCE;
-        if quote == "CHF" {
-            store_fx(&mut direct, base, as_of, rate, manual);
-        } else if base == "CHF" {
-            store_fx(&mut inverse, quote, as_of, rate, manual);
-        }
+    let today = today.to_string();
+    let mut chosen = BTreeMap::new();
+    let mut newest = conn.prepare(NEWEST_RATES)?;
+    let unusable = choose_rates(newest.query(params![today, MANUAL_SOURCE])?, &mut chosen)?;
+    for (base, quote) in unusable {
+        let mut all = conn.prepare(RATES_OF_PAIR)?;
+        choose_rates(all.query(params![today, base, quote])?, &mut chosen)?;
     }
     let mut out = BTreeMap::new();
-    for (currency, (_, rate, _)) in direct {
-        out.insert(currency, rate);
+    let mut inverse = Vec::new();
+    for ((base, quote), live) in chosen {
+        if quote == "CHF" {
+            out.insert(base, live.rate);
+        } else {
+            inverse.push((quote, live.rate));
+        }
     }
-    for (currency, (_, rate, _)) in inverse {
+    for (currency, rate) in inverse {
         if out.contains_key(&currency) {
             continue;
         }
@@ -1365,25 +1324,36 @@ fn live_fx_to_chf(conn: &Connection, today: NaiveDate) -> Result<BTreeMap<String
     Ok(out)
 }
 
-fn store_fx(
-    book: &mut BTreeMap<String, (NaiveDate, Decimal, bool)>,
-    currency: String,
-    as_of: NaiveDate,
-    rate: Decimal,
-    manual: bool,
-) {
-    match book.get(&currency) {
-        Some((current_date, _, current_manual)) => {
-            let replace =
-                (manual && !current_manual) || (manual == *current_manual && as_of > *current_date);
-            if replace {
-                book.insert(currency, (as_of, rate, manual));
-            }
-        }
-        None => {
-            book.insert(currency, (as_of, rate, manual));
+/// Keep the preferred rate per pair. Returns the pairs with an unusable row.
+fn choose_rates(
+    mut rows: Rows<'_>,
+    chosen: &mut BTreeMap<Pair, LiveRate>,
+) -> Result<BTreeSet<Pair>> {
+    let mut unusable = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let pair: Pair = (row.get(0)?, row.get(1)?);
+        let as_of = parse_date(text_column(row, 2)?).ok();
+        let rate = parse_decimal(text_column(row, 3)?).ok();
+        let (Some(as_of), Some(rate)) = (as_of, rate.filter(|rate| *rate > Decimal::ZERO)) else {
+            unusable.insert(pair);
+            continue;
+        };
+        let manual = text_column(row, 4)? == MANUAL_SOURCE;
+        let better = chosen
+            .get(&pair)
+            .is_none_or(|current| (manual, as_of) > (current.manual, current.as_of));
+        if better {
+            chosen.insert(
+                pair,
+                LiveRate {
+                    as_of,
+                    rate,
+                    manual,
+                },
+            );
         }
     }
+    Ok(unusable)
 }
 
 #[cfg(test)]
@@ -1395,6 +1365,7 @@ mod tests {
         upsert_historical_fx, upsert_historical_price, HistoricalFxPoint, HistoricalPricePoint,
     };
     use crate::isin_alias::upsert_isin_alias;
+    use crate::positions::{compute_positions, Fill};
     use crate::storage::open_in_memory;
     use std::str::FromStr;
 
@@ -2644,5 +2615,225 @@ mod tests {
         );
         assert_eq!(pillar.summary.realized_gain_chf, Decimal::ZERO);
         assert_eq!(pillar.summary.dividends_chf, dec("4"));
+    }
+
+    #[test]
+    fn the_replay_and_the_position_list_agree_after_every_trade() {
+        let trades = [
+            ("Buy", "10", "1000", "CHF"),
+            ("Buy", "3", "333.33", "CHF"),
+            ("Sell", "4", "-500", "CHF"),
+            // Closes the long and opens a short.
+            ("Sell", "12", "-1300", "CHF"),
+            ("Sell", "1", "-90", "CHF"),
+            // Covers a part of the short, then the rest with a new long.
+            ("Buy", "1", "110", "CHF"),
+            ("Buy", "10", "900", "CHF"),
+            // No rate to CHF: the shares move, the cost does not.
+            ("Buy", "2", "200", "USD"),
+            ("Sell", "5", "-480", "CHF"),
+            ("Sell", "4", "-400", "USD"),
+            ("Buy", "7", "707", "CHF"),
+            ("Sell", "7", "-650", "CHF"),
+        ];
+        let book = Book::open();
+        book.security("IE00SYNTH001", "Synthetic Equity");
+        let depot = book.depot("Sample Depot", "free_assets", "Person A");
+        let mut fills = Vec::new();
+        let mut day = date(2024, 6, 3);
+        for (kind, shares, value, currency) in trades {
+            book.trade(
+                depot,
+                &day.to_string(),
+                Trade {
+                    kind,
+                    raw_type: kind,
+                    currency,
+                    value_currency: currency,
+                    ..buy(day, shares, value)
+                },
+            );
+            fills.push(Fill {
+                id: fills.len() as i64,
+                trade_date: day,
+                kind: TransactionKind::from_stored(kind).unwrap(),
+                isin: Some("IE00SYNTH001".to_string()),
+                shares: Some(dec(shares)),
+                value: dec(value),
+                value_currency: currency.to_string(),
+            });
+            let position = compute_positions(&fills).unwrap().remove(0);
+            let fx = FxToChf::load(&book.conn, day).unwrap();
+            let replayed =
+                load_replay_book(&book.conn, &BTreeSet::from([depot]), day, &fx).unwrap();
+            let mut last = None;
+            replay(&replayed, day, |state| {
+                let lot = state.lots.values().next().unwrap();
+                last = Some((
+                    lot.cost.shares,
+                    lot.cost.cost_chf,
+                    state.cashflows.realized_gain_chf,
+                ));
+            })
+            .unwrap();
+            assert_eq!(
+                last,
+                Some((
+                    position.shares,
+                    position.cost_basis_chf,
+                    position.realized_pnl_chf
+                )),
+                "after {kind} {shares} on {day}"
+            );
+            day = day.succ_opt().unwrap();
+        }
+    }
+
+    /// Every row of a table as text, in the order it was stored.
+    fn all_rows<const N: usize>(conn: &Connection, sql: &str) -> Vec<[String; N]> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.query_map([], |row| {
+            let mut cells = [const { String::new() }; N];
+            for (index, cell) in cells.iter_mut().enumerate() {
+                *cell = row.get(index)?;
+            }
+            Ok(cells)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// The preferred quotes, found by comparing every stored row.
+    fn quotes_from_every_row(conn: &Connection, today: NaiveDate) -> BTreeMap<String, LivePrice> {
+        let mut chosen: BTreeMap<String, LivePrice> = BTreeMap::new();
+        for [isin, as_of, price, currency, source, fetched_at] in all_rows(
+            conn,
+            "SELECT isin, as_of_date, price, currency, source, fetched_at FROM market_prices",
+        ) {
+            let (Ok(as_of), Ok(price)) = (parse_date(&as_of), parse_decimal(&price)) else {
+                continue;
+            };
+            if as_of > today {
+                continue;
+            }
+            let candidate = LivePrice {
+                as_of,
+                price,
+                currency,
+                source,
+                fetched_at,
+            };
+            match chosen.get(&isin) {
+                Some(current) if !prefer_live(current, &candidate) => {}
+                _ => {
+                    chosen.insert(isin, candidate);
+                }
+            }
+        }
+        chosen
+    }
+
+    /// The live CHF rates, found by comparing every stored row.
+    fn rates_from_every_row(conn: &Connection, today: NaiveDate) -> BTreeMap<String, Decimal> {
+        let mut direct: BTreeMap<String, (bool, NaiveDate, Decimal)> = BTreeMap::new();
+        let mut inverse = direct.clone();
+        for [base, quote, as_of, rate, source] in all_rows(
+            conn,
+            "SELECT base_currency, quote_currency, as_of_date, rate, source FROM fx_rates",
+        ) {
+            let (Ok(as_of), Ok(rate)) = (parse_date(&as_of), parse_decimal(&rate)) else {
+                continue;
+            };
+            if as_of > today || rate <= Decimal::ZERO {
+                continue;
+            }
+            let (book, currency) = match (base.as_str(), quote.as_str()) {
+                (_, "CHF") => (&mut direct, base),
+                ("CHF", _) => (&mut inverse, quote),
+                _ => continue,
+            };
+            let manual = source == MANUAL_SOURCE;
+            let better = book
+                .get(&currency)
+                .is_none_or(|(was_manual, date, _)| (manual, as_of) > (*was_manual, *date));
+            if better {
+                book.insert(currency, (manual, as_of, rate));
+            }
+        }
+        let mut out: BTreeMap<String, Decimal> = inverse
+            .into_iter()
+            .map(|(currency, (_, _, rate))| (currency, Decimal::ONE / rate))
+            .collect();
+        out.extend(
+            direct
+                .into_iter()
+                .map(|(currency, (_, _, rate))| (currency, rate)),
+        );
+        out
+    }
+
+    #[test]
+    fn live_quotes_and_rates_equal_comparing_every_row() {
+        // A fixed pseudo-random sequence gives many books with ties, manual
+        // rows, and rows that cannot be used.
+        let mut state = 7_u64;
+        let mut pick = move |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let today = date(2024, 6, 6);
+        for _ in 0..40 {
+            let book = Book::open();
+            for _ in 0..60 {
+                let as_of = format!("2024-06-0{}", 1 + pick(8));
+                let fetched_at = format!("2024-06-0{}T10:00:00Z", 1 + pick(3));
+                let amount = match pick(5) {
+                    0 => "unreadable".to_string(),
+                    1 => "0".to_string(),
+                    _ => (1 + pick(900)).to_string(),
+                };
+                let source = ["yahoo", "yahoo", "ecb", MANUAL_SOURCE][pick(4)];
+                let currency = ["CHF", "USD"][pick(2)];
+                let isin = [
+                    "IE00SYNTH001",
+                    "IE00SYNTH002",
+                    "IE00SYNTH003",
+                    "IE00SYNTH004",
+                ][pick(4)];
+                book.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO market_prices
+                            (isin, as_of_date, price, currency, source, fetched_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![isin, as_of, amount, currency, source, fetched_at],
+                    )
+                    .unwrap();
+                let (base, quote) = [
+                    ("USD", "CHF"),
+                    ("CHF", "USD"),
+                    ("CHF", "EUR"),
+                    ("EUR", "USD"),
+                ][pick(4)];
+                book.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO fx_rates
+                            (base_currency, quote_currency, as_of_date, rate, source, fetched_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![base, quote, as_of, amount, source, fetched_at],
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                newest_quotes(&book.conn, today).unwrap(),
+                quotes_from_every_row(&book.conn, today)
+            );
+            assert_eq!(
+                live_fx_to_chf(&book.conn, today).unwrap(),
+                rates_from_every_row(&book.conn, today)
+            );
+        }
     }
 }

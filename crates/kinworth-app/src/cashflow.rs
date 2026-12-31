@@ -7,10 +7,9 @@ use kinworth_core::{
     delete_recurring_tax, list_family_members, list_member_incomes, update_cashflow_category,
     update_recurring_expense, update_recurring_saving, update_recurring_tax, upsert_member_income,
     CashflowCategory, CashflowCategoryInput, CashflowCategoryUpdate, CashflowSummary,
-    CategoryBreakdown, Connection, ExpenseCashflow, HouseholdTotals, JointSplit, MemberIncome,
+    CategoryBreakdown, Connection, ExpenseCashflow, HouseholdTotals, MemberIncome,
     MemberIncomeInput, PeriodTotals, PersonCashflow, PersonPeriodTotals, RecurringExpenseInput,
-    RecurringSavingInput, SavingCashflow, SavingSplitCashflow, SavingSplitInput, SplitShare,
-    TaxCashflow,
+    RecurringSavingInput, SavingCashflow, SavingSplitCashflow, SavingSplitInput,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -280,23 +279,6 @@ pub struct CategoryBreakdownView {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct SplitShareView {
-    pub member_id: i64,
-    pub name: String,
-    pub amount: Option<String>,
-    pub share_pct: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JointSplitView {
-    pub monthly_joint_expenses: Option<String>,
-    pub equal: Vec<SplitShareView>,
-    pub proportional: Vec<SplitShareView>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 pub struct CashflowView {
     pub base_currency: String,
     pub members: Vec<crate::FamilyMemberView>,
@@ -311,44 +293,20 @@ pub struct CashflowView {
     pub household_annual: PeriodTotalsView,
     pub people_monthly: Vec<PersonPeriodTotalsView>,
     pub people_annual: Vec<PersonPeriodTotalsView>,
-    pub categories: Vec<CategoryBreakdownView>,
     pub expense_categories: Vec<CashflowCategoryView>,
     pub saving_categories: Vec<CashflowCategoryView>,
     pub tax_categories: Vec<CashflowCategoryView>,
     pub expense_category_breakdown: Vec<CategoryBreakdownView>,
     pub saving_category_breakdown: Vec<CategoryBreakdownView>,
     pub tax_category_breakdown: Vec<CategoryBreakdownView>,
-    pub joint_split_base: JointSplitView,
-    pub joint_split_incl: JointSplitView,
-    pub income_monthly: Option<String>,
     pub allowance_monthly: Option<String>,
-    pub expenses_monthly: Option<String>,
-    pub taxes_monthly: Option<String>,
-    pub savings_monthly: Option<String>,
-    pub free_monthly: Option<String>,
-    pub income_after_tax_monthly: Option<String>,
-    pub taxes_share_pct: Option<String>,
-    pub expense_share_pct: Option<String>,
-    pub savings_share_pct: Option<String>,
-    pub free_share_pct: Option<String>,
-    pub expense_after_tax_pct: Option<String>,
-    pub savings_after_tax_pct: Option<String>,
-    pub thirteenth_salary_base: Option<String>,
-    pub annual_bonus_base: Option<String>,
-    pub year_end_extra_base: Option<String>,
-    pub income_annual: Option<String>,
-    pub expenses_annual: Option<String>,
-    pub taxes_annual: Option<String>,
-    pub savings_annual: Option<String>,
-    pub free_annual: Option<String>,
-    pub income_after_tax_annual: Option<String>,
     pub missing_fx: bool,
 }
 
 pub fn load_cashflow_view(conn: &Connection) -> Result<CashflowView, CommandError> {
-    let summary = compute_cashflow_summary(conn).map_err(CommandError::from_ledger)?;
-    let incomes = list_member_incomes(conn).map_err(CommandError::from_ledger)?;
-    let members = list_family_members(conn).map_err(CommandError::from_ledger)?;
+    let summary = compute_cashflow_summary(conn)?;
+    let incomes = list_member_incomes(conn)?;
+    let members = list_family_members(conn)?;
     Ok(cashflow_view(summary, incomes, members))
 }
 
@@ -359,15 +317,14 @@ pub fn upsert_member_income_view(
 ) -> Result<MemberIncomeView, CommandError> {
     upsert_member_income(conn, member_id, parse_income_input(input)?)
         .map(income_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn create_recurring_expense_view(
     conn: &Connection,
     input: RecurringExpenseInputView,
 ) -> Result<RecurringExpenseView, CommandError> {
-    let created = create_recurring_expense(conn, parse_expense_input(input)?)
-        .map_err(CommandError::from_ledger)?;
+    let created = create_recurring_expense(conn, parse_expense_input(input)?)?;
     expense_view_from_summary(conn, created.id)
 }
 
@@ -376,13 +333,12 @@ pub fn update_recurring_expense_view(
     id: i64,
     input: RecurringExpenseInputView,
 ) -> Result<RecurringExpenseView, CommandError> {
-    update_recurring_expense(conn, id, parse_expense_input(input)?)
-        .map_err(CommandError::from_ledger)?;
+    update_recurring_expense(conn, id, parse_expense_input(input)?)?;
     expense_view_from_summary(conn, id)
 }
 
 pub fn delete_recurring_expense_view(conn: &Connection, id: i64) -> Result<(), CommandError> {
-    delete_recurring_expense(conn, id).map_err(CommandError::from_ledger)
+    delete_recurring_expense(conn, id).map_err(Into::into)
 }
 
 pub fn create_cashflow_category_view(
@@ -398,7 +354,7 @@ pub fn create_cashflow_category_view(
         },
     )
     .map(category_meta_view)
-    .map_err(CommandError::from_ledger)
+    .map_err(Into::into)
 }
 
 pub fn update_cashflow_category_view(
@@ -415,7 +371,7 @@ pub fn update_cashflow_category_view(
         },
     )
     .map(category_meta_view)
-    .map_err(CommandError::from_ledger)
+    .map_err(Into::into)
 }
 
 pub fn delete_cashflow_category_view(
@@ -423,15 +379,14 @@ pub fn delete_cashflow_category_view(
     slug: &str,
     reassign_to: Option<&str>,
 ) -> Result<(), CommandError> {
-    delete_cashflow_category(conn, slug, reassign_to).map_err(CommandError::from_ledger)
+    delete_cashflow_category(conn, slug, reassign_to).map_err(Into::into)
 }
 
 pub fn create_recurring_saving_view(
     conn: &Connection,
     input: RecurringSavingInputView,
 ) -> Result<RecurringSavingView, CommandError> {
-    let created = create_recurring_saving(conn, parse_saving_input(input)?)
-        .map_err(CommandError::from_ledger)?;
+    let created = create_recurring_saving(conn, parse_saving_input(input)?)?;
     saving_view_from_summary(conn, created.id)
 }
 
@@ -440,21 +395,19 @@ pub fn update_recurring_saving_view(
     id: i64,
     input: RecurringSavingInputView,
 ) -> Result<RecurringSavingView, CommandError> {
-    update_recurring_saving(conn, id, parse_saving_input(input)?)
-        .map_err(CommandError::from_ledger)?;
+    update_recurring_saving(conn, id, parse_saving_input(input)?)?;
     saving_view_from_summary(conn, id)
 }
 
 pub fn delete_recurring_saving_view(conn: &Connection, id: i64) -> Result<(), CommandError> {
-    delete_recurring_saving(conn, id).map_err(CommandError::from_ledger)
+    delete_recurring_saving(conn, id).map_err(Into::into)
 }
 
 pub fn create_recurring_tax_view(
     conn: &Connection,
     input: RecurringTaxInputView,
 ) -> Result<RecurringTaxView, CommandError> {
-    let created = create_recurring_tax(conn, parse_saving_input(input)?)
-        .map_err(CommandError::from_ledger)?;
+    let created = create_recurring_tax(conn, parse_saving_input(input)?)?;
     tax_view_from_summary(conn, created.id)
 }
 
@@ -463,20 +416,19 @@ pub fn update_recurring_tax_view(
     id: i64,
     input: RecurringTaxInputView,
 ) -> Result<RecurringTaxView, CommandError> {
-    update_recurring_tax(conn, id, parse_saving_input(input)?)
-        .map_err(CommandError::from_ledger)?;
+    update_recurring_tax(conn, id, parse_saving_input(input)?)?;
     tax_view_from_summary(conn, id)
 }
 
 pub fn delete_recurring_tax_view(conn: &Connection, id: i64) -> Result<(), CommandError> {
-    delete_recurring_tax(conn, id).map_err(CommandError::from_ledger)
+    delete_recurring_tax(conn, id).map_err(Into::into)
 }
 
 fn expense_view_from_summary(
     conn: &Connection,
     id: i64,
 ) -> Result<RecurringExpenseView, CommandError> {
-    let summary = compute_cashflow_summary(conn).map_err(CommandError::from_ledger)?;
+    let summary = compute_cashflow_summary(conn)?;
     summary
         .expenses
         .into_iter()
@@ -489,23 +441,24 @@ fn saving_view_from_summary(
     conn: &Connection,
     id: i64,
 ) -> Result<RecurringSavingView, CommandError> {
-    let summary = compute_cashflow_summary(conn).map_err(CommandError::from_ledger)?;
-    summary
-        .savings
-        .into_iter()
-        .find(|row| row.id == id)
-        .map(saving_view)
-        .ok_or_else(|| CommandError::from_ledger(kinworth_core::Error::UnknownSaving(id)))
+    let summary = compute_cashflow_summary(conn)?;
+    find_saving_view(summary.savings, id, kinworth_core::Error::UnknownSaving(id))
 }
 
 fn tax_view_from_summary(conn: &Connection, id: i64) -> Result<RecurringTaxView, CommandError> {
-    let summary = compute_cashflow_summary(conn).map_err(CommandError::from_ledger)?;
-    summary
-        .taxes
-        .into_iter()
+    let summary = compute_cashflow_summary(conn)?;
+    find_saving_view(summary.taxes, id, kinworth_core::Error::UnknownTax(id))
+}
+
+fn find_saving_view(
+    rows: Vec<SavingCashflow>,
+    id: i64,
+    unknown: kinworth_core::Error,
+) -> Result<RecurringSavingView, CommandError> {
+    rows.into_iter()
         .find(|row| row.id == id)
         .map(saving_view)
-        .ok_or_else(|| CommandError::from_ledger(kinworth_core::Error::UnknownTax(id)))
+        .ok_or_else(|| CommandError::from_ledger(unknown))
 }
 
 fn parse_income_input(input: MemberIncomeInputView) -> Result<MemberIncomeInput, CommandError> {
@@ -570,15 +523,7 @@ fn cashflow_view(
 ) -> CashflowView {
     CashflowView {
         base_currency: summary.base_currency,
-        members: members
-            .into_iter()
-            .map(|member| crate::FamilyMemberView {
-                id: member.id,
-                name: member.name,
-                kind: member.kind,
-                sort_order: member.sort_order,
-            })
-            .collect(),
+        members: members.into_iter().map(Into::into).collect(),
         incomes: incomes.into_iter().map(income_view).collect(),
         expenses: summary.expenses.into_iter().map(expense_view).collect(),
         savings: summary.savings.into_iter().map(saving_view).collect(),
@@ -598,7 +543,6 @@ fn cashflow_view(
             .into_iter()
             .map(person_period_view)
             .collect(),
-        categories: summary.categories.into_iter().map(category_view).collect(),
         expense_categories: summary
             .expense_categories
             .into_iter()
@@ -629,30 +573,7 @@ fn cashflow_view(
             .into_iter()
             .map(category_view)
             .collect(),
-        joint_split_base: split_view(summary.joint_split_base),
-        joint_split_incl: split_view(summary.joint_split_incl),
-        income_monthly: summary.income_monthly.map(canonical_decimal),
         allowance_monthly: summary.allowance_monthly.map(canonical_decimal),
-        expenses_monthly: summary.expenses_monthly.map(canonical_decimal),
-        taxes_monthly: summary.taxes_monthly.map(canonical_decimal),
-        savings_monthly: summary.savings_monthly.map(canonical_decimal),
-        free_monthly: summary.free_monthly.map(canonical_decimal),
-        income_after_tax_monthly: summary.income_after_tax_monthly.map(canonical_decimal),
-        taxes_share_pct: summary.taxes_share_pct.map(canonical_decimal),
-        expense_share_pct: summary.expense_share_pct.map(canonical_decimal),
-        savings_share_pct: summary.savings_share_pct.map(canonical_decimal),
-        free_share_pct: summary.free_share_pct.map(canonical_decimal),
-        expense_after_tax_pct: summary.expense_after_tax_pct.map(canonical_decimal),
-        savings_after_tax_pct: summary.savings_after_tax_pct.map(canonical_decimal),
-        thirteenth_salary_base: summary.thirteenth_salary_base.map(canonical_decimal),
-        annual_bonus_base: summary.annual_bonus_base.map(canonical_decimal),
-        year_end_extra_base: summary.year_end_extra_base.map(canonical_decimal),
-        income_annual: summary.income_annual.map(canonical_decimal),
-        expenses_annual: summary.expenses_annual.map(canonical_decimal),
-        taxes_annual: summary.taxes_annual.map(canonical_decimal),
-        savings_annual: summary.savings_annual.map(canonical_decimal),
-        free_annual: summary.free_annual.map(canonical_decimal),
-        income_after_tax_annual: summary.income_after_tax_annual.map(canonical_decimal),
         missing_fx: summary.missing_fx,
     }
 }
@@ -691,10 +612,6 @@ fn expense_view(expense: ExpenseCashflow) -> RecurringExpenseView {
 }
 
 fn saving_view(saving: SavingCashflow) -> RecurringSavingView {
-    tax_or_saving_view(saving)
-}
-
-fn tax_or_saving_view(saving: TaxCashflow) -> RecurringSavingView {
     RecurringSavingView {
         id: saving.id,
         name: saving.name,
@@ -855,22 +772,5 @@ fn category_view(row: CategoryBreakdown) -> CategoryBreakdownView {
         category: row.category,
         monthly_base: row.monthly_base.map(canonical_decimal),
         share_pct: row.share_pct.map(canonical_decimal),
-    }
-}
-
-fn split_view(split: JointSplit) -> JointSplitView {
-    JointSplitView {
-        monthly_joint_expenses: split.monthly_joint_expenses.map(canonical_decimal),
-        equal: split.equal.into_iter().map(share_view).collect(),
-        proportional: split.proportional.into_iter().map(share_view).collect(),
-    }
-}
-
-fn share_view(share: SplitShare) -> SplitShareView {
-    SplitShareView {
-        member_id: share.member_id,
-        name: share.name,
-        amount: share.amount.map(canonical_decimal),
-        share_pct: share.share_pct.map(canonical_decimal),
     }
 }

@@ -1,19 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { Header } from "./components/Header";
 import { UndoToast } from "./components/UndoToast";
 import { shouldDismissMenu } from "./components/useDismissableMenu";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
-import { ThemeProvider } from "./theme";
+import { render } from "./testMarkup";
 import { UNDO_TIMEOUT_MS } from "./undo";
-
-function render(node: ReturnType<typeof createElement>): string {
-  return renderToStaticMarkup(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-}
 
 describe("menus and undo toast", () => {
 

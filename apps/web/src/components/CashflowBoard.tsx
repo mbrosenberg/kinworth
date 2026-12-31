@@ -6,7 +6,8 @@ import {
   isCustomCategory,
 } from "../cashflowCategories";
 import { filterCashflowForPerson } from "../cashflowFilter";
-import { addDecimal, subtractDecimal } from "../decimal";
+import { periodTotals } from "../cashflowMath";
+import { addDecimal } from "../decimal";
 import { memberLabel, useI18n, type Locale, type MessageKey } from "../i18n";
 import { formatMoney, formatPercent } from "../i18n/format";
 import { sanitizePersonFilter } from "../personFilter";
@@ -16,6 +17,7 @@ import type {
   CategoryBreakdown,
   FamilyMember,
   MemberIncomeView,
+  PeriodTotals,
   PersonCashflow,
   PersonPeriodTotals,
   RecurringExpenseView,
@@ -86,83 +88,12 @@ export function CashflowBoard({
     }
     return map;
   }, [scoped.members]);
-  const expenseCategories = scoped.expenseCategories ?? [];
-  const savingCategories = scoped.savingCategories ?? [];
-  const taxCategories = scoped.taxCategories ?? [];
-  const expenseBreakdown = scoped.expenseCategoryBreakdown ?? scoped.categories;
-  const savingBreakdown = scoped.savingCategoryBreakdown ?? [];
-  const taxBreakdown = scoped.taxCategoryBreakdown ?? [];
-  const savings = scoped.savings ?? [];
-  const taxes = scoped.taxes ?? [];
-  const incomeMonthly = scoped.incomeMonthly ?? scoped.householdMonthly?.income ?? scoped.householdBase.monthlyNetIncome;
-  const expensesMonthly = scoped.expensesMonthly ?? scoped.householdMonthly?.expenses ?? scoped.householdBase.monthlyExpenses;
-  const taxesMonthly = scoped.taxesMonthly ?? scoped.householdMonthly?.taxes ?? "0";
-  const savingsMonthly = scoped.savingsMonthly ?? scoped.householdMonthly?.savings ?? "0";
-  const incomeAfterTaxMonthly =
-    scoped.incomeAfterTaxMonthly ??
-    scoped.householdMonthly?.incomeAfterTax ??
-    (incomeMonthly === null ? null : subtractDecimal(incomeMonthly, taxesMonthly ?? "0"));
-  const freeMonthly =
-    scoped.freeMonthly ??
-    scoped.householdMonthly?.free ??
-    (incomeMonthly === null || expensesMonthly === null
-      ? scoped.householdBase.monthlySurplus
-      : subtractDecimal(
-          subtractDecimal(subtractDecimal(incomeMonthly, taxesMonthly ?? "0"), expensesMonthly),
-          savingsMonthly ?? "0",
-        ));
-  const allowanceMonthly = scoped.allowanceMonthly ?? "0";
-  const thirteenthSalary = scoped.thirteenthSalaryBase ?? scoped.householdMonthly?.thirteenthSalaryBase ?? "0";
-  const annualBonus = scoped.annualBonusBase ?? scoped.householdMonthly?.annualBonusBase ?? "0";
-  const yearEndExtra = scoped.yearEndExtraBase ?? scoped.householdMonthly?.yearEndExtraBase ?? "0";
-  const incomeAnnual =
-    scoped.incomeAnnual ??
-    scoped.householdAnnual?.income ??
-    (incomeMonthly === null ? null : addDecimal(multiplyByTwelve(incomeMonthly), yearEndExtra ?? "0"));
-  const expensesAnnual =
-    scoped.expensesAnnual ?? scoped.householdAnnual?.expenses ?? (expensesMonthly === null ? null : multiplyByTwelve(expensesMonthly));
-  const taxesAnnual =
-    scoped.taxesAnnual ?? scoped.householdAnnual?.taxes ?? (taxesMonthly === null ? null : multiplyByTwelve(taxesMonthly));
-  const savingsAnnual =
-    scoped.savingsAnnual ?? scoped.householdAnnual?.savings ?? (savingsMonthly === null ? null : multiplyByTwelve(savingsMonthly));
-  const incomeAfterTaxAnnual =
-    scoped.incomeAfterTaxAnnual ??
-    scoped.householdAnnual?.incomeAfterTax ??
-    (incomeAnnual === null || taxesAnnual === null ? null : subtractDecimal(incomeAnnual, taxesAnnual));
-  const freeAnnual =
-    scoped.freeAnnual ??
-    scoped.householdAnnual?.free ??
-    (incomeAnnual === null || taxesAnnual === null || expensesAnnual === null || savingsAnnual === null
-      ? null
-      : subtractDecimal(subtractDecimal(subtractDecimal(incomeAnnual, taxesAnnual), expensesAnnual), savingsAnnual));
+  const { savings, taxes, expenseCategories, savingCategories, taxCategories } = scoped;
   const isYear = period === "year";
-  const incomeValue = isYear ? incomeAnnual : incomeMonthly;
-  const expensesValue = isYear ? expensesAnnual : expensesMonthly;
-  const taxesValue = isYear ? taxesAnnual : taxesMonthly;
-  const savingsValue = isYear ? savingsAnnual : savingsMonthly;
-  const incomeAfterTaxValue = isYear ? incomeAfterTaxAnnual : incomeAfterTaxMonthly;
-  const freeValue = isYear ? freeAnnual : freeMonthly;
-  const taxShare = isYear
-    ? (scoped.householdAnnual?.taxesSharePct ?? shareOf(taxesAnnual, incomeAnnual))
-    : (scoped.taxesSharePct ?? scoped.householdMonthly?.taxesSharePct ?? shareOf(taxesMonthly, incomeMonthly));
-  const expenseShare = isYear
-    ? (scoped.householdAnnual?.expenseSharePct ?? shareOf(expensesAnnual, incomeAnnual))
-    : scoped.expenseSharePct;
-  const savingsShare = isYear
-    ? (scoped.householdAnnual?.savingsSharePct ?? shareOf(savingsAnnual, incomeAnnual))
-    : scoped.savingsSharePct;
-  const expenseAfterTaxShare = isYear
-    ? (scoped.householdAnnual?.expenseAfterTaxPct ?? shareOfAfterTax(expensesAnnual, incomeAfterTaxAnnual))
-    : (scoped.expenseAfterTaxPct ?? scoped.householdMonthly?.expenseAfterTaxPct ?? shareOfAfterTax(expensesMonthly, incomeAfterTaxMonthly));
-  const savingsAfterTaxShare = isYear
-    ? (scoped.householdAnnual?.savingsAfterTaxPct ?? shareOfAfterTax(savingsAnnual, incomeAfterTaxAnnual))
-    : (scoped.savingsAfterTaxPct ?? scoped.householdMonthly?.savingsAfterTaxPct ?? shareOfAfterTax(savingsMonthly, incomeAfterTaxMonthly));
-  const freeShare = isYear
-    ? (scoped.householdAnnual?.freeSharePct ?? shareOf(freeAnnual, incomeAnnual))
-    : scoped.freeSharePct;
+  const totals = shownTotals(scoped, isYear);
   const periodWord = isYear ? t("cashflow.periodYear") : t("cashflow.periodMonth");
-  const allowanceHint = isYear && allowanceMonthly !== null ? multiplyByTwelve(allowanceMonthly) : allowanceMonthly;
-  const yearEndNote = yearEndHint(isYear, thirteenthSalary, annualBonus, yearEndExtra, t, locale);
+  const allowance = scaleValue(scoped.allowanceMonthly, period);
+  const yearEndNote = yearEndHint(isYear, totals, t, locale);
 
   const visibleExpenses = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -260,18 +191,18 @@ export function CashflowBoard({
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         <KpiCard
           label={t("cashflow.incomeCard")}
-          value={incomeValue}
+          value={totals.income}
           hint={
-            Number(allowanceHint) > 0
+            isPositive(allowance)
               ? t(isYear ? "cashflow.incomeSublineYear" : "cashflow.incomeSubline", {
                   period: periodWord.toLowerCase(),
-                  amount: formatMoney(locale, allowanceHint ?? "0"),
+                  amount: formatMoney(locale, allowance),
                 })
               : t("cashflow.incomeSublinePlain", { period: periodWord.toLowerCase() })
           }
           note={
-            incomeAfterTaxValue
-              ? [yearEndNote, t("cashflow.incomeAfterTax", { amount: formatMoney(locale, incomeAfterTaxValue) })]
+            totals.incomeAfterTax
+              ? [yearEndNote, t("cashflow.incomeAfterTax", { amount: formatMoney(locale, totals.incomeAfterTax) })]
                   .filter(Boolean)
                   .join(" · ")
               : yearEndNote
@@ -279,23 +210,23 @@ export function CashflowBoard({
         />
         <KpiCard
           label={t("cashflow.taxCard")}
-          value={taxesValue}
+          value={totals.taxes}
           hint={
-            taxShare
-              ? t("cashflow.shareOfIncome", { value: formatPercent(locale, taxShare) })
+            totals.taxesSharePct
+              ? t("cashflow.shareOfIncome", { value: formatPercent(locale, totals.taxesSharePct) })
               : t("common.notAvailable")
           }
           tax
         />
         <KpiCard
           label={t("cashflow.expenseCard")}
-          value={expensesValue}
-          hint={shareHint(locale, t, expenseShare, expenseAfterTaxShare)}
+          value={totals.expenses}
+          hint={shareHint(locale, t, totals.expenseSharePct, totals.expenseAfterTaxPct)}
         />
         <KpiCard
           label={t("cashflow.savingsCard")}
-          value={savingsValue}
-          hint={shareHint(locale, t, savingsShare, savingsAfterTaxShare)}
+          value={totals.savings}
+          hint={shareHint(locale, t, totals.savingsSharePct, totals.savingsAfterTaxPct)}
         />
       </div>
 
@@ -304,16 +235,16 @@ export function CashflowBoard({
           <h2 className="font-serif text-xl tracking-tight">{t("cashflow.distributionTitle")}</h2>
           <span className="rounded-full bg-gold-soft px-3 py-1 text-sm font-semibold text-gold">
             {t("cashflow.freeAvailablePill", {
-              amount: formatMoney(locale, freeValue ?? "0"),
-              pct: freeShare ? formatPercent(locale, freeShare) : t("common.notAvailable"),
+              amount: formatMoney(locale, totals.free ?? "0"),
+              pct: totals.freeSharePct ? formatPercent(locale, totals.freeSharePct) : t("common.notAvailable"),
             })}
           </span>
         </div>
         <DistributionBar
-          taxPct={taxShare ?? "0"}
-          expensePct={expenseShare ?? "0"}
-          savingPct={savingsShare ?? "0"}
-          freePct={freeShare ?? "0"}
+          taxPct={totals.taxesSharePct ?? "0"}
+          expensePct={totals.expenseSharePct ?? "0"}
+          savingPct={totals.savingsSharePct ?? "0"}
+          freePct={totals.freeSharePct ?? "0"}
         />
       </section>
 
@@ -321,7 +252,7 @@ export function CashflowBoard({
         <CategoryPanel
           title={t("cashflow.categoriesTitle")}
           empty={t("cashflow.categoriesEmpty")}
-          rows={expenseBreakdown}
+          rows={scoped.expenseCategoryBreakdown}
           categories={expenseCategories}
           period={period}
           active={expenseCategory}
@@ -334,7 +265,7 @@ export function CashflowBoard({
         <CategoryPanel
           title={t("cashflow.savingsTitle")}
           empty={t("cashflow.savingsEmpty")}
-          rows={savingBreakdown}
+          rows={scoped.savingCategoryBreakdown}
           categories={savingCategories}
           period={period}
           active={savingCategory}
@@ -349,7 +280,7 @@ export function CashflowBoard({
       <CategoryPanel
         title={t("cashflow.taxesTitle")}
         empty={t("cashflow.taxesEmpty")}
-        rows={taxBreakdown}
+        rows={scoped.taxCategoryBreakdown}
         categories={taxCategories}
         period={period}
         active={taxCategory}
@@ -363,17 +294,9 @@ export function CashflowBoard({
       {showPeople ? (
         <PeopleTable
           people={scoped.people}
-          household={scoped}
+          figures={isYear ? scoped.peopleAnnual : scoped.peopleMonthly}
+          totals={totals}
           period={period}
-          income={incomeValue}
-          taxes={taxesValue}
-          expenses={expensesValue}
-          savings={savingsValue}
-          free={freeValue}
-          taxShare={taxShare}
-          expenseShare={expenseShare}
-          savingsShare={savingsShare}
-          freeShare={freeShare}
         />
       ) : null}
 
@@ -602,7 +525,7 @@ function CategoryPanel({
                     <span className="text-xs text-muted">
                       {row.sharePct === null ? "" : formatPercent(locale, row.sharePct)}
                     </span>
-                    <Money value={scaleValue(row.monthlyBase, period === "year" ? "12" : "1")} whole withCurrency />
+                    <Money value={scaleValue(row.monthlyBase, period)} whole withCurrency />
                   </span>
                 </button>
                 <div className="mt-1 h-2 overflow-hidden rounded-full bg-sand">
@@ -622,34 +545,16 @@ function CategoryPanel({
 
 function PeopleTable({
   people,
-  household,
+  figures,
+  totals,
   period,
-  income,
-  taxes,
-  expenses,
-  savings,
-  free,
-  taxShare,
-  expenseShare,
-  savingsShare,
-  freeShare,
 }: {
   people: PersonCashflow[];
-  household: CashflowView;
+  figures: PersonPeriodTotals[];
+  totals: PeriodTotals;
   period: Period;
-  income: string | null;
-  taxes: string | null;
-  expenses: string | null;
-  savings: string | null;
-  free: string | null;
-  taxShare: string | null | undefined;
-  expenseShare: string | null | undefined;
-  savingsShare: string | null | undefined;
-  freeShare: string | null | undefined;
 }) {
   const { t, locale } = useI18n();
-  const personRows = people.filter((person) => person.kind === "person");
-  const periodRows = period === "year" ? household.peopleAnnual : household.peopleMonthly;
   return (
     <section className="min-w-0 rounded-[22px] border border-line bg-card p-4 sm:p-5">
       <h2 className="font-serif text-xl tracking-tight">{t("cashflow.byPersonTitle")}</h2>
@@ -668,45 +573,42 @@ function PeopleTable({
             </tr>
           </thead>
           <tbody>
-            {personRows.map((person) => (
-              <PersonRow
-                key={person.memberId}
-                person={person}
-                period={period}
-                periodRow={periodRows?.find((row) => row.memberId === person.memberId)}
-                locale={locale}
-              />
-            ))}
+            {people.map((person) => {
+              const row = figures.find((item) => item.memberId === person.memberId);
+              return row ? (
+                <PersonRow key={person.memberId} person={person} figures={row} period={period} locale={locale} />
+              ) : null;
+            })}
             <tr className="bg-sand/50 font-semibold">
               <td className="py-2.5 pr-3">{t("cashflow.householdRow")}</td>
               <td className="py-2.5 pr-3 text-right">
-                <Money value={income} />
+                <Money value={totals.income} />
               </td>
               <td className="py-2.5 pr-3 text-right">
-                <Money value={income} />
+                <Money value={totals.income} />
                 <span className="ml-2 text-xs text-muted">100%</span>
               </td>
               <td className="py-2.5 pr-3 text-right">
-                <Money value={taxes} />
+                <Money value={totals.taxes} />
                 <span className="ml-2 text-xs text-muted">
-                  {taxShare ? formatPercent(locale, taxShare) : ""}
+                  {totals.taxesSharePct ? formatPercent(locale, totals.taxesSharePct) : ""}
                 </span>
               </td>
               <td className="py-2.5 pr-3 text-right">
-                <Money value={expenses} />
+                <Money value={totals.expenses} />
               </td>
               <td className="py-2.5 pr-3 text-right">
-                <Money value={savings} />
+                <Money value={totals.savings} />
               </td>
               <td className="py-2.5 pr-3 text-right">
-                <Money value={free} />
+                <Money value={totals.free} />
               </td>
               <td className="py-2.5">
                 <MiniBar
-                  taxPct={taxShare ?? "0"}
-                  expensePct={expenseShare ?? "0"}
-                  savingPct={savingsShare ?? "0"}
-                  freePct={freeShare ?? "0"}
+                  taxPct={totals.taxesSharePct ?? "0"}
+                  expensePct={totals.expenseSharePct ?? "0"}
+                  savingPct={totals.savingsSharePct ?? "0"}
+                  freePct={totals.freeSharePct ?? "0"}
                 />
               </td>
             </tr>
@@ -717,43 +619,32 @@ function PeopleTable({
   );
 }
 
+/** One person's figures. An amount without an exchange rate is shown as zero, unknown income stays open. */
 function PersonRow({
   person,
+  figures,
   period,
-  periodRow,
   locale,
 }: {
   person: PersonCashflow;
+  figures: PersonPeriodTotals;
   period: Period;
-  periodRow?: PersonPeriodTotals;
   locale: Locale;
 }) {
   const { t } = useI18n();
   const isYear = period === "year";
-  const salary = isYear ? annualSalary(person) : (person.salaryNetMonthly ?? person.monthlyNetBase);
-  const allowance = person.allowanceMonthly ?? person.monthlyAllowanceBase ?? "0";
-  const allowanceValue = isYear ? multiplyByTwelve(allowance) : allowance;
-  const income = periodRow?.income ?? (isYear ? person.incomeAnnual : person.totalIncomeMonthly) ?? person.regularMonthlyIncome ?? null;
-  const taxes = periodRow?.taxes ?? (isYear ? person.taxesAnnual : person.taxesMonthly) ?? "0";
-  const expenses = periodRow?.expenses ?? (isYear ? person.expensesAnnual : person.expensesMonthly) ?? "0";
-  const savings = periodRow?.savings ?? (isYear ? person.savingsAnnual : person.savingsMonthly) ?? "0";
-  const free = periodRow?.free ?? (isYear ? person.freeAnnual : person.freeMonthly) ?? "0";
-  const incomeShare = periodRow?.incomeSharePct ?? (isYear ? person.incomeShareAnnualPct : person.incomeSharePct);
-  const taxRate = periodRow?.taxesRatePct ?? (isYear ? person.taxesRateAnnualPct : person.taxesRatePct);
-  const expenseRate = periodRow?.expenseRatePct ?? (isYear ? person.expenseRateAnnualPct : person.expenseRatePct);
-  const savingsRate = periodRow?.savingsRatePct ?? (isYear ? person.savingsRateAnnualPct : person.savingsRatePct);
-  const freeRate = periodRow?.freeRatePct ?? (isYear ? person.freeRateAnnualPct : person.freeRatePct);
-  const extra = person.yearEndExtraBase ?? periodRow?.yearEndExtraBase ?? "0";
+  const allowance = scaleValue(person.allowanceMonthly, period);
+  const extra = person.yearEndExtraBase;
   return (
     <tr className="border-b border-line/70">
       <td className="py-2.5 pr-3">{memberLabel(locale, person.name)}</td>
       <td className="py-2.5 pr-3 text-right">
         <div>
-          <Money value={salary} />
+          <Money value={isYear ? annualSalary(person) : person.monthlyNetBase} />
         </div>
-        {allowance !== "0" ? (
+        {isPositive(allowance) ? (
           <div className="text-xs text-muted">
-            {t("cashflow.allowanceLine", { amount: formatMoney(locale, allowanceValue) })}
+            {t("cashflow.allowanceLine", { amount: formatMoney(locale, allowance) })}
           </div>
         ) : null}
         {isYear && isPositive(extra) ? (
@@ -763,41 +654,41 @@ function PersonRow({
         ) : null}
       </td>
       <td className="py-2.5 pr-3 text-right">
-        <Money value={income} />
+        <Money value={figures.income ?? person.regularMonthlyIncome} />
         <span className="ml-2 text-xs text-muted">
-          {incomeShare ? formatPercent(locale, incomeShare) : ""}
+          {figures.incomeSharePct ? formatPercent(locale, figures.incomeSharePct) : ""}
         </span>
       </td>
       <td className="py-2.5 pr-3 text-right">
-        <Money value={taxes} />
+        <Money value={figures.taxes ?? "0"} />
         <span className="ml-2 text-xs text-muted">
-          {taxRate ? formatPercent(locale, taxRate) : ""}
+          {figures.taxesRatePct ? formatPercent(locale, figures.taxesRatePct) : ""}
         </span>
       </td>
       <td className="py-2.5 pr-3 text-right">
-        <Money value={expenses} />
+        <Money value={figures.expenses ?? "0"} />
         <span className="ml-2 text-xs text-muted">
-          {expenseRate ? formatPercent(locale, expenseRate) : ""}
+          {figures.expenseRatePct ? formatPercent(locale, figures.expenseRatePct) : ""}
         </span>
       </td>
       <td className="py-2.5 pr-3 text-right">
-        <Money value={savings} />
+        <Money value={figures.savings ?? "0"} />
         <span className="ml-2 text-xs text-muted">
-          {savingsRate ? formatPercent(locale, savingsRate) : ""}
+          {figures.savingsRatePct ? formatPercent(locale, figures.savingsRatePct) : ""}
         </span>
       </td>
       <td className="py-2.5 pr-3 text-right">
-        <Money value={free} />
+        <Money value={figures.free ?? "0"} />
         <span className="ml-2 text-xs text-muted">
-          {freeRate ? formatPercent(locale, freeRate) : ""}
+          {figures.freeRatePct ? formatPercent(locale, figures.freeRatePct) : ""}
         </span>
       </td>
       <td className="py-2.5">
         <MiniBar
-          taxPct={taxRate ?? "0"}
-          expensePct={expenseRate ?? "0"}
-          savingPct={savingsRate ?? "0"}
-          freePct={freeRate ?? "0"}
+          taxPct={figures.taxesRatePct ?? "0"}
+          expensePct={figures.expenseRatePct ?? "0"}
+          savingPct={figures.savingsRatePct ?? "0"}
+          freePct={figures.freeRatePct ?? "0"}
         />
       </td>
     </tr>
@@ -931,8 +822,8 @@ function IncomeTable({
         <tbody>
           {people.map((person) => {
             const stored = incomes.find((income) => income.memberId === person.memberId);
-            const extra = person.yearEndExtraBase ?? "0";
-            const monthlyIncome = person.regularMonthlyIncome ?? person.totalIncomeMonthly ?? person.monthlyNetBase;
+            const extra = person.yearEndExtraBase;
+            const monthlyIncome = person.regularMonthlyIncome ?? person.monthlyNetBase;
             return (
               <tr key={person.memberId} className="border-b border-line/70">
                 <td className="py-2.5 pr-3">
@@ -950,7 +841,7 @@ function IncomeTable({
                   <Money value={person.monthlyNetBase} />
                 </td>
                 <td className="py-2.5 pr-3 text-right">
-                  <Money value={stored?.monthlyAllowance ?? person.monthlyAllowance ?? "0"} />
+                  <Money value={stored?.monthlyAllowance ?? person.monthlyAllowance} />
                 </td>
                 <td className="py-2.5 pr-3 text-right">{person.salaryMonths}</td>
                 <td className="py-2.5 text-right">
@@ -1004,16 +895,34 @@ function frequencyLabel(t: (key: MessageKey) => string, frequency: string): stri
   return key ? t(key) : frequency;
 }
 
-function scaleValue(value: string | null | undefined, scale: string): string | null {
-  if (value == null) {
-    return null;
+/**
+ * Household figures of one period. Taxes or savings without an exchange rate
+ * count as zero, so the household still sees what is left of the known amounts.
+ */
+function shownTotals(view: CashflowView, isYear: boolean): PeriodTotals {
+  const totals = isYear ? view.householdAnnual : view.householdMonthly;
+  if (totals.free !== null) {
+    return totals;
   }
-  if (scale === "1") {
-    return value;
-  }
-  return multiplyByTwelve(value);
+  const known = periodTotals(
+    totals.income ?? (isYear ? scaleValue(view.householdMonthly.income, "year") : null),
+    totals.expenses,
+    totals.savings ?? "0",
+    totals.taxes ?? "0",
+    totals.thirteenthSalaryBase,
+    totals.annualBonusBase,
+    totals.yearEndExtraBase,
+  );
+  // The month leaves the shares of such an amount open.
+  return isYear ? known : { ...known, savingsSharePct: totals.savingsSharePct, freeSharePct: totals.freeSharePct };
 }
 
+/** A monthly amount in the chosen period. */
+function scaleValue(value: string | null, period: Period): string | null {
+  return value === null || period === "month" ? value : multiplyByTwelve(value);
+}
+
+/** Added up, so a monthly amount keeps every digit. */
 function multiplyByTwelve(value: string): string {
   let total = "0";
   for (let index = 0; index < 12; index += 1) {
@@ -1022,39 +931,24 @@ function multiplyByTwelve(value: string): string {
   return total;
 }
 
+/** Twelve salaries plus the 13th salary and the bonus. */
 function annualSalary(person: PersonCashflow): string | null {
   if (person.monthlyNetBase === null) {
     return null;
   }
-  const twelve = multiplyByTwelve(person.monthlyNetBase);
-  const thirteenth = person.thirteenthSalaryBase ?? (person.salaryMonths === 13 ? person.monthlyNetBase : "0");
-  const bonus = person.annualBonusNetBase ?? "0";
-  return addDecimal(addDecimal(twelve, thirteenth ?? "0"), bonus);
+  const regular = multiplyByTwelve(person.monthlyNetBase);
+  return addDecimal(addDecimal(regular, person.thirteenthSalaryBase ?? "0"), person.annualBonusNetBase ?? "0");
 }
 
-function isPositive(value: string | null | undefined): boolean {
-  return value != null && value !== "0" && value !== "-0" && !/^-?0\.0+$/.test(value) && !value.startsWith("-");
-}
-
-function shareOf(part: string | null, whole: string | null): string | null {
-  if (part === null || whole === null || whole === "0") {
-    return null;
-  }
-  return dividePercent(part, whole);
-}
-
-function shareOfAfterTax(part: string | null, afterTax: string | null): string | null {
-  if (part === null || afterTax === null || afterTax === "0" || afterTax.startsWith("-")) {
-    return null;
-  }
-  return dividePercent(part, afterTax);
+function isPositive(value: string | null): value is string {
+  return value !== null && Number(value) > 0;
 }
 
 function shareHint(
   locale: Locale,
   t: (key: MessageKey, vars?: Record<string, string>) => string,
-  share: string | null | undefined,
-  afterTaxShare: string | null | undefined,
+  share: string | null,
+  afterTaxShare: string | null,
 ): string {
   if (!share) {
     return t("common.notAvailable");
@@ -1069,53 +963,18 @@ function shareHint(
   });
 }
 
-function dividePercent(part: string, whole: string): string {
-  const scale = 8;
-  const numerator = toScaled(part, scale) * 10n ** BigInt(scale) * 100n;
-  const denominator = toScaled(whole, scale);
-  if (denominator === 0n) {
-    return "0";
-  }
-  return fromScaled(numerator / denominator, scale);
-}
-
-function toScaled(value: string, scale: number): bigint {
-  const negative = value.startsWith("-");
-  const unsigned = negative ? value.slice(1) : value;
-  const [whole, fraction = ""] = unsigned.split(".");
-  const digits = `${whole}${fraction.padEnd(scale, "0").slice(0, scale)}`.replace(/^0+(?=\d)/, "") || "0";
-  const scaled = BigInt(digits);
-  return negative ? -scaled : scaled;
-}
-
-function fromScaled(value: bigint, scale: number): string {
-  const negative = value < 0n;
-  let digits = (negative ? -value : value).toString();
-  if (scale > 0) {
-    digits = digits.padStart(scale + 1, "0");
-    const whole = digits.slice(0, -scale).replace(/^0+(?=\d)/, "") || "0";
-    const fraction = digits.slice(-scale).replace(/0+$/, "");
-    const body = fraction.length > 0 ? `${whole}.${fraction}` : whole;
-    return negative && body !== "0" ? `-${body}` : body;
-  }
-  const body = digits.replace(/^0+(?=\d)/, "") || "0";
-  return negative && body !== "0" ? `-${body}` : body;
-}
-
 function yearEndHint(
   isYear: boolean,
-  thirteenthSalary: string | null,
-  annualBonus: string | null,
-  yearEndExtra: string | null,
+  totals: PeriodTotals,
   t: (key: MessageKey, vars?: Record<string, string>) => string,
   locale: Locale,
 ): string | null {
-  if (!isYear || !isPositive(yearEndExtra)) {
+  if (!isYear || !isPositive(totals.yearEndExtraBase)) {
     return null;
   }
-  const amount = formatMoney(locale, yearEndExtra ?? "0");
-  const hasThirteenth = isPositive(thirteenthSalary);
-  const hasBonus = isPositive(annualBonus);
+  const amount = formatMoney(locale, totals.yearEndExtraBase);
+  const hasThirteenth = isPositive(totals.thirteenthSalaryBase);
+  const hasBonus = isPositive(totals.annualBonusBase);
   if (hasThirteenth && hasBonus) {
     return `${t("cashflow.yearEndYearBoth", { amount })} · ${t("cashflow.yearEndYearFormula", { amount })}`;
   }

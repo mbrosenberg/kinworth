@@ -3,20 +3,18 @@
 //! A version 21 ledger upgrades in place. The current balance becomes the
 //! first entry, dated to the day it was last changed.
 
+mod common;
+
 use std::str::FromStr;
 
 use chrono::NaiveDate;
+use common::{dec, temp_dir};
 use kinworth_core::{
     create_account, delete_account, delete_account_cash_entry, list_account_cash,
     list_account_cash_history, open_in_memory, open_path, orphaned_account_row_count,
     set_account_cash, set_account_cash_on, AccountInput, Error, CASH_ACCOUNT_KIND,
 };
 use rusqlite::Connection;
-use rust_decimal::Decimal;
-
-fn dec(text: &str) -> Decimal {
-    Decimal::from_str(text).unwrap()
-}
 
 fn day(text: &str) -> NaiveDate {
     NaiveDate::from_str(text).unwrap()
@@ -56,15 +54,7 @@ fn row(currency: &str, date: &str, amount: &str) -> (String, String, String) {
 
 #[test]
 fn migrates_current_balances_into_dated_entries() {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v22-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("schema-v22");
     let path = dir.join("ledger-v21.db");
     {
         let conn = open_path(&path).unwrap();
@@ -85,7 +75,7 @@ fn migrates_current_balances_into_dated_entries() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         assert_eq!(
             entries(&conn),
             [

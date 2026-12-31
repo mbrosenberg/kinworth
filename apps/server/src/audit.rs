@@ -18,12 +18,14 @@ use axum::extract::{ConnectInfo, FromRequestParts, Query, State};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use axum::response::Response;
+use kinworth_app::CommandError;
 use kinworth_core::{append_audit_events, list_audit_log, AuditAction, AuditEvent, AuditOutcome};
 use serde::Deserialize;
 
-use crate::admin::{admin_json, map_user_error};
+use crate::admin::admin_json;
 use crate::error::ApiResult;
-use crate::routes::{require_admin, with_ledger, AppState};
+use crate::routes::{block_worker, require_admin, with_ledger, AppState};
+use crate::vault::lock_ledger;
 
 /// Events kept in memory while the ledger is locked. The oldest go first.
 const MAX_WAITING: usize = 200;
@@ -166,11 +168,8 @@ pub(crate) fn store_waiting(state: &AppState) {
     let Ok(ledger) = state.vault.ledger() else {
         return;
     };
-    let Ok(conn) = ledger.lock() else {
-        tracing::error!("could not write the audit log: the ledger lock is poisoned");
-        return;
-    };
-    if let Err(err) = state.audit.store(&conn) {
+    let stored = block_worker(|| state.audit.store(&lock_ledger(&ledger)));
+    if let Err(err) = stored {
         tracing::error!("could not write the audit log: {err}");
     }
 }
@@ -341,7 +340,7 @@ pub(crate) async fn list_admin_audit(
     }
     let limit = query.limit.unwrap_or(DEFAULT_PAGE);
     let page = with_ledger(&state, |conn| {
-        list_audit_log(conn, query.before, limit).map_err(map_user_error)
+        list_audit_log(conn, query.before, limit).map_err(CommandError::from_ledger)
     })?;
     Ok(admin_json(page))
 }

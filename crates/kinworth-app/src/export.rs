@@ -25,7 +25,7 @@ pub struct CsvExport {
 
 impl CsvExport {
     fn new(conn: &Connection, name: &str, bytes: Vec<u8>) -> Result<Self, CommandError> {
-        let today = snapshot_today(conn).map_err(CommandError::from_ledger)?;
+        let today = snapshot_today(conn)?;
         Ok(Self {
             file_name: format!("kinworth-{name}-{today}.csv"),
             bytes,
@@ -63,8 +63,7 @@ pub fn export_transactions(
         .ok_or_else(|| {
             CommandError::new("unknown_account", format!("no depot named '{account_key}'"))
         })?;
-    let rows = list_transactions(conn)
-        .map_err(CommandError::from_ledger)?
+    let rows = list_transactions(conn)?
         .into_iter()
         .filter(|row| row.account_label == account.label)
         .map(|row| {
@@ -188,7 +187,7 @@ fn holdings(conn: &Connection) -> Result<Vec<u8>, CommandError> {
 /// Every balance with the day it applies from.
 fn cash(conn: &Connection) -> Result<Vec<u8>, CommandError> {
     let names = Names::load(conn)?;
-    let entries = list_account_cash_history(conn).map_err(CommandError::from_ledger)?;
+    let entries = list_account_cash_history(conn)?;
     let rows = entries.into_iter().map(|entry| {
         let account = names.account(&entry.account_label);
         [
@@ -221,8 +220,7 @@ fn net_worth(conn: &Connection) -> Result<Vec<u8>, CommandError> {
     let names = Names::load(conn)?;
     let mut rows = Vec::new();
     for owner in std::iter::once(None).chain(names.member_ids.iter().copied().map(Some)) {
-        let snapshots =
-            list_net_worth_history_for_scope(conn, owner).map_err(CommandError::from_ledger)?;
+        let snapshots = list_net_worth_history_for_scope(conn, owner)?;
         rows.extend(snapshots.into_iter().map(|row| {
             [
                 row.snapshot_date.to_string(),
@@ -261,7 +259,7 @@ fn net_worth(conn: &Connection) -> Result<Vec<u8>, CommandError> {
 fn cash_flow(conn: &Connection) -> Result<Vec<u8>, CommandError> {
     let names = Names::load(conn)?;
     let mut rows = Vec::new();
-    for income in list_member_incomes(conn).map_err(CommandError::from_ledger)? {
+    for income in list_member_incomes(conn)? {
         for (name, amount, payments) in [
             (
                 "monthly_gross",
@@ -301,7 +299,7 @@ fn cash_flow(conn: &Connection) -> Result<Vec<u8>, CommandError> {
         }
     }
     let categories = category_names(conn, KIND_EXPENSE)?;
-    for expense in list_recurring_expenses(conn).map_err(CommandError::from_ledger)? {
+    for expense in list_recurring_expenses(conn)? {
         rows.push([
             "expense".to_string(),
             names.owner(Some(expense.owner_id)),
@@ -323,7 +321,7 @@ fn cash_flow(conn: &Connection) -> Result<Vec<u8>, CommandError> {
         (KIND_SAVING, list_recurring_savings(conn)),
     ] {
         let categories = category_names(conn, kind)?;
-        for row in allocations.map_err(CommandError::from_ledger)? {
+        for row in allocations? {
             rows.push([
                 kind.to_string(),
                 names.owner(Some(row.owner_id)),
@@ -356,8 +354,8 @@ fn cash_flow(conn: &Connection) -> Result<Vec<u8>, CommandError> {
 /// Real estate, debts, and other assets, then the yearly values of pillar 2.
 fn other_assets(conn: &Connection) -> Result<Vec<u8>, CommandError> {
     let names = Names::load(conn)?;
-    let items = list_manual_items(conn).map_err(CommandError::from_ledger)?;
-    let years = list_all_pillar2_entries(conn).map_err(CommandError::from_ledger)?;
+    let items = list_manual_items(conn)?;
+    let years = list_all_pillar2_entries(conn)?;
     let items = items.into_iter().map(|item| {
         [
             text(&item.category),
@@ -419,8 +417,8 @@ struct Names {
 
 impl Names {
     fn load(conn: &Connection) -> Result<Self, CommandError> {
-        let members = list_family_members(conn).map_err(CommandError::from_ledger)?;
-        let accounts = list_ledger_accounts(conn).map_err(CommandError::from_ledger)?;
+        let members = list_family_members(conn)?;
+        let accounts = list_ledger_accounts(conn)?;
         Ok(Self {
             member_ids: members.iter().map(|member| member.id).collect(),
             members: members
@@ -499,8 +497,7 @@ impl Names {
 }
 
 fn category_names(conn: &Connection, kind: &str) -> Result<HashMap<String, String>, CommandError> {
-    Ok(list_cashflow_categories(conn, kind)
-        .map_err(CommandError::from_ledger)?
+    Ok(list_cashflow_categories(conn, kind)?
         .into_iter()
         .map(|category| (category.slug, category.name))
         .collect())

@@ -1,14 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use chrono::NaiveDate;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use rust_decimal::Decimal;
 
 use crate::broker::{SkippedRow, StatementParser};
 use crate::cash::{self, set_account_cash};
-use crate::db_util::{column_exists, parse_date, table_exists, timestamp};
+use crate::db_util::{column_exists, parse_date, table_exists, text_column, timestamp};
 use crate::decimal_util::canonical_decimal;
 use crate::encryption::{restrict_db_permissions, MasterKey};
 use crate::error::{Error, Result};
@@ -81,6 +81,8 @@ CREATE TABLE security_prices (
 );
 ";
 
+/// Schema version 25: `pillar2_annual_entries.created_at` keeps the day a value was
+/// first entered.
 /// Schema version 24: `users.role` also accepts `viewer`. Every user is kept.
 /// Schema version 21: tax is a first-class cash-flow kind. Existing `Steuern`
 /// categories and their entries move in place. Existing ledger rows are never deleted.
@@ -142,7 +144,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 ";
 
-const SCHEMA_VERSION: i64 = 24;
+const SCHEMA_VERSION: i64 = 25;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Result of writing one parsed file into the ledger.
@@ -257,6 +259,23 @@ pub fn open_path_with_key(path: &Path, key: &MasterKey) -> Result<Connection> {
     keep_copy_before_upgrade(&conn, path)?;
     init(&conn)?;
     restrict_db_permissions(path)?;
+    Ok(conn)
+}
+
+/// Open another connection to a ledger that is open already, only to copy it.
+///
+/// It neither creates nor upgrades anything. The ledger is in WAL mode, so
+/// [`copy_ledger`] sees one state of it here while other connections go on.
+/// `key` is missing for a ledger without encryption.
+pub fn open_path_to_copy(path: &Path, key: Option<&MasterKey>) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    if let Some(key) = key {
+        apply_key(&conn, key)?;
+    }
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
 
@@ -780,6 +799,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         crate::historical_market::forget_pound_history(conn)?;
     }
     ensure_v24(conn)?;
+    ensure_v25(conn)?;
     set_schema_version(conn)
 }
 
@@ -887,6 +907,11 @@ fn ensure_v22(conn: &Connection) -> Result<()> {
 /// Accept the read-only role.
 fn ensure_v24(conn: &Connection) -> Result<()> {
     crate::users::ensure_viewer_role(conn)
+}
+
+/// Keep the day each Pillar 2 value was first entered.
+fn ensure_v25(conn: &Connection) -> Result<()> {
+    crate::pillar2::ensure_pillar2_created_at(conn)
 }
 
 fn migrate_market_prices_v5(conn: &Connection) -> Result<()> {
@@ -1095,17 +1120,12 @@ fn upsert_account(tx: &rusqlite::Transaction<'_>, label: &str, broker: &str) -> 
         });
     }
     if column_exists(tx, "accounts", "display_name")? {
-        let category = if label == "3a" {
-            crate::accounts::CATEGORY_PILLAR3A
-        } else {
-            crate::accounts::CATEGORY_FREE_ASSETS
-        };
         tx.execute(
             "UPDATE accounts
              SET display_name = COALESCE(NULLIF(display_name, ''), label),
                  category = COALESCE(NULLIF(category, ''), ?1)
              WHERE id = ?2",
-            params![category, id],
+            params![crate::accounts::default_pillar(label), id],
         )?;
     }
     Ok(id)
@@ -1147,13 +1167,17 @@ fn rebuild_positions(conn: &Connection, account_id: i64) -> Result<()> {
     let aliases = crate::isin_alias::alias_map(conn)?;
     let mut fills = load_fills(conn, account_id)?;
     crate::positions::remap_fill_isins(&mut fills, &aliases)?;
-    let positions = compute_positions(&fills);
+    let positions = compute_positions(&fills)?;
     conn.execute(
         "DELETE FROM positions WHERE account_id = ?1",
         params![account_id],
     )?;
+    if positions.is_empty() {
+        return Ok(());
+    }
+    let latest = latest_securities(conn, account_id, &aliases)?;
     for position in positions {
-        ensure_canonical_security(conn, account_id, &position.isin, &aliases)?;
+        ensure_canonical_security(conn, &position.isin, latest.get(&position.isin))?;
         insert_position(conn, account_id, &position)?;
     }
     Ok(())
@@ -1195,12 +1219,12 @@ fn load_fills(conn: &Connection, account_id: i64) -> Result<Vec<Fill>> {
 
 fn ensure_canonical_security(
     conn: &Connection,
-    account_id: i64,
     canonical: &str,
-    aliases: &std::collections::BTreeMap<String, String>,
+    latest: Option<&NamedOn>,
 ) -> Result<()> {
-    let latest = latest_merged_security(conn, account_id, canonical, aliases)?;
-    let (name, as_of) = latest.unwrap_or_else(|| (canonical.to_string(), "1970-01-01".to_string()));
+    let (name, as_of) = latest.map_or((canonical, "1970-01-01"), |(name, as_of)| {
+        (name.as_str(), as_of.as_str())
+    });
     conn.execute(
         "INSERT INTO securities (isin, name, as_of) VALUES (?1, ?2, ?3)
          ON CONFLICT(isin) DO UPDATE SET
@@ -1213,32 +1237,26 @@ fn ensure_canonical_security(
     Ok(())
 }
 
-fn latest_merged_security(
+/// Name of a security and the trade date it comes from.
+type NamedOn = (String, String);
+
+/// The name in the latest trade of each canonical ISIN in one account.
+fn latest_securities(
     conn: &Connection,
     account_id: i64,
-    canonical: &str,
-    aliases: &std::collections::BTreeMap<String, String>,
-) -> Result<Option<(String, String)>> {
+    aliases: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, NamedOn>> {
     let mut stmt = conn.prepare(
-        "SELECT isin, security_name, trade_date, id
+        "SELECT isin, security_name, trade_date
          FROM transactions
          WHERE account_id = ?1 AND isin IS NOT NULL
          ORDER BY trade_date, id",
     )?;
-    let rows = stmt.query_map(params![account_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-        ))
-    })?;
-    let mut latest: Option<(String, String)> = None;
-    for row in rows {
-        let (isin, name, trade_date, _) = row?;
-        if crate::isin_alias::resolve_isin(&isin, aliases)? == canonical {
-            latest = Some((name, trade_date));
-        }
+    let mut rows = stmt.query(params![account_id])?;
+    let mut latest = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let isin = crate::isin_alias::resolve_isin(text_column(row, 0)?, aliases)?;
+        latest.insert(isin, (row.get(1)?, row.get(2)?));
     }
     Ok(latest)
 }
@@ -1390,16 +1408,7 @@ pub fn portfolio_summary(conn: &Connection) -> Result<PortfolioSummary> {
         .iter()
         .map(|balance| balance.account_label.clone())
         .collect::<Vec<_>>();
-    let inputs = list_transactions(conn)?
-        .into_iter()
-        .map(|transaction| SummaryInput {
-            account_label: transaction.account_label,
-            kind: transaction.kind,
-            value: transaction.value,
-            value_currency: transaction.value_currency,
-        })
-        .collect::<Vec<_>>();
-    let mut summary = summarize(&labels, &inputs);
+    let mut summary = summarize(&labels, &summary_inputs(conn)?);
     for balance in balances {
         if let Some(account) = summary
             .accounts
@@ -1410,6 +1419,26 @@ pub fn portfolio_summary(conn: &Connection) -> Result<PortfolioSummary> {
         }
     }
     Ok(summary)
+}
+
+/// The columns of each transaction that the summary adds up, in no order.
+fn summary_inputs(conn: &Connection) -> Result<Vec<SummaryInput>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.label, t.kind, t.value, t.value_currency
+         FROM transactions t
+         JOIN accounts a ON a.id = t.account_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut inputs = Vec::new();
+    while let Some(row) = rows.next()? {
+        inputs.push(SummaryInput {
+            account_label: row.get(0)?,
+            kind: parse_kind(row.get(1)?)?,
+            value: parse_required_decimal(row.get(2)?)?,
+            value_currency: row.get(3)?,
+        });
+    }
+    Ok(inputs)
 }
 
 fn list_cash_balances(conn: &Connection) -> Result<Vec<CashBalance>> {
@@ -1489,6 +1518,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(price_table, 1);
+    }
+
+    #[test]
+    fn the_summary_equals_adding_up_the_listed_transactions() {
+        let mut conn = open_in_memory().unwrap();
+        let header = "date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,security name";
+        for (label, rows) in [
+            (
+                "Second",
+                "2024-03-01,Buy,CHF,10,2,20,,,IE00SYNTH001,20.15,CHF,Sample ETF
+2024-03-02,Sell,CHF,11,1,11,,,IE00SYNTH001,-10.905,CHF,Sample ETF
+2024-03-03,Buy,USD,10,1,10,,,IE00SYNTH001,10,USD,Sample ETF",
+            ),
+            (
+                "First",
+                "2024-01-02,Buy,CHF,7,1,7,,,IE00SYNTH002,7.001,CHF,Sample Bond
+2024-01-01,Dividend,CHF,1,,1,,,IE00SYNTH002,0.85,CHF,Sample Bond",
+            ),
+        ] {
+            let csv = format!("{header}\n{rows}\n");
+            let parser = crate::broker::DepotCsvParser;
+            import_bytes(&mut conn, &parser, label, None, csv.as_bytes()).unwrap();
+        }
+        crate::accounts::create_cash_account(&conn, "Empty").unwrap();
+
+        let listed: Vec<SummaryInput> = list_transactions(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|transaction| SummaryInput {
+                account_label: transaction.account_label,
+                kind: transaction.kind,
+                value: transaction.value,
+                value_currency: transaction.value_currency,
+            })
+            .collect();
+        assert_eq!(listed.len(), 5);
+        let expected = summarize(&["Second", "First", "Empty"], &listed);
+        assert_eq!(portfolio_summary(&conn).unwrap(), expected);
+        let bought = &expected.accounts[0].by_kind[&TransactionKind::Buy];
+        assert_eq!(bought.count, 2);
+        assert_eq!(bought.chf_total.to_string(), "20.15");
     }
 
     #[test]

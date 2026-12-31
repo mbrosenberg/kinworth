@@ -1,7 +1,8 @@
 //! Schema version 11 keeps every earlier table and adds per-person account metadata.
 
-use std::str::FromStr;
+mod common;
 
+use common::{dec, temp_dir};
 use kinworth_core::{
     create_account, create_crypto_holding, import_bytes, list_crypto_holdings, list_family_members,
     list_ledger_accounts, list_manual_items, list_member_incomes, list_positions,
@@ -12,10 +13,6 @@ use kinworth_core::{
 };
 use rusqlite::Connection;
 use rust_decimal::Decimal;
-
-fn dec(text: &str) -> Decimal {
-    Decimal::from_str(text).unwrap()
-}
 
 fn seed_v9_book(conn: &Connection) {
     conn.execute_batch(
@@ -336,7 +333,7 @@ fn assert_preserved(conn: &Connection) {
 
 #[test]
 fn migrates_schema_v9_to_v11_without_losing_rows() {
-    let dir = tempfile_dir();
+    let dir = temp_dir("schema-v11");
     let path = dir.join("ledger-v9.db");
     {
         let conn = Connection::open(&path).unwrap();
@@ -347,7 +344,7 @@ fn migrates_schema_v9_to_v11_without_losing_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     assert_preserved(&conn);
     upsert_isin_alias(&conn, "IE00SYNTH001", "IE00SYNTH002", Some("fund merger")).unwrap();
     assert_eq!(kinworth_core::list_isin_aliases(&conn).unwrap().len(), 1);
@@ -356,7 +353,7 @@ fn migrates_schema_v9_to_v11_without_losing_rows() {
 
 #[test]
 fn migrates_schema_v10_to_v11_and_keeps_isin_aliases() {
-    let dir = tempfile_dir();
+    let dir = temp_dir("schema-v11");
     let path = dir.join("ledger-v10.db");
     {
         let conn = Connection::open(&path).unwrap();
@@ -378,7 +375,7 @@ fn migrates_schema_v10_to_v11_and_keeps_isin_aliases() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     assert_preserved(&conn);
     let aliases = kinworth_core::list_isin_aliases(&conn).unwrap();
     assert_eq!(aliases.len(), 1);
@@ -493,16 +490,4 @@ fn assigns_institution_and_owner_on_per_person_accounts() {
         .unwrap();
     assert_eq!(edited.display_name, "Household free assets");
     assert_eq!(edited.institution.as_deref(), Some("Bank Alpha"));
-}
-
-fn tempfile_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v11-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

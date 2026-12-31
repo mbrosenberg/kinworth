@@ -31,16 +31,11 @@ test.describe("offline ledger API", () => {
     const cashflowBody = (await cashflow.json()) as {
       householdBase: { monthlyNetIncome: string; annualNetIncome: string };
       householdIncl: { annualNetIncome: string };
-      householdMonthly: { income: string };
+      householdMonthly: { income: string; savings: string; yearEndExtraBase: string };
       householdAnnual: { income: string };
-      incomeMonthly: string;
-      incomeAnnual: string;
-      yearEndExtraBase: string;
       expenses: Array<{ name: string }>;
       savings: Array<{ name: string }>;
       allowanceMonthly: string;
-      savingsMonthly: string;
-      freeMonthly: string;
       expenseCategories: Array<{ slug: string }>;
       savingCategories: Array<{ slug: string }>;
       people: Array<{ kind: string; regularMonthlyIncome: string; thirteenthSalaryBase: string }>;
@@ -51,12 +46,11 @@ test.describe("offline ledger API", () => {
     expect(Number(cashflowBody.householdIncl.annualNetIncome)).toBeGreaterThan(
       Number(cashflowBody.householdBase.annualNetIncome),
     );
-    expect(Number(cashflowBody.incomeMonthly)).toBe(Number(cashflowBody.householdMonthly.income));
-    expect(Number(cashflowBody.incomeAnnual)).toBe(
-      Number(cashflowBody.incomeMonthly) * 12 + Number(cashflowBody.yearEndExtraBase),
+    const extra = Number(cashflowBody.householdMonthly.yearEndExtraBase);
+    expect(Number(cashflowBody.householdAnnual.income)).toBe(
+      Number(cashflowBody.householdMonthly.income) * 12 + extra,
     );
-    expect(Number(cashflowBody.householdAnnual.income)).toBe(Number(cashflowBody.incomeAnnual));
-    expect(Number(cashflowBody.yearEndExtraBase)).toBeGreaterThan(0);
+    expect(extra).toBeGreaterThan(0);
     expect(Number(cashflowBody.people[0]?.thirteenthSalaryBase)).toBeGreaterThan(0);
     expect(cashflowBody.expenses.map((expense) => expense.name)).toEqual(
       expect.arrayContaining(["Household rent", "Transit pass"]),
@@ -65,7 +59,7 @@ test.describe("offline ledger API", () => {
       expect.arrayContaining(["ETF plan", "Holiday fund"]),
     );
     expect(Number(cashflowBody.allowanceMonthly)).toBe(300);
-    expect(Number(cashflowBody.savingsMonthly)).toBeGreaterThan(0);
+    expect(Number(cashflowBody.householdMonthly.savings)).toBeGreaterThan(0);
     expect(cashflowBody.expenseCategories.map((category) => category.slug)).toContain("housing");
     expect(cashflowBody.savingCategories.map((category) => category.slug)).toContain("etf_investments");
     expect(cashflowBody.people.every((person) => person.kind === "person")).toBeTruthy();

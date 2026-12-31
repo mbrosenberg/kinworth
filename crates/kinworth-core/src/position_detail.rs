@@ -2,9 +2,8 @@
 
 use rusqlite::Connection;
 use rust_decimal::Decimal;
+use serde::Serialize;
 
-use crate::accounts::list_ledger_accounts;
-use crate::cash::list_account_cash;
 use crate::crypto::get_crypto_holding;
 use crate::currency::crypto_instrument_id;
 use crate::decimal_util::canonical_decimal;
@@ -24,7 +23,8 @@ pub struct PositionQuery {
 }
 
 /// One ledger row shown in the position history.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PositionLedgerRow {
     pub trade_date: String,
     pub kind: String,
@@ -36,7 +36,8 @@ pub struct PositionLedgerRow {
 }
 
 /// Complete inspection payload for one position.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PositionDetail {
     pub kind: String,
     pub name: String,
@@ -45,6 +46,8 @@ pub struct PositionDetail {
     pub account_name: String,
     pub native_currency: String,
     pub quantity: String,
+    /// Costs in `native_currency`. `None` when the ledger only knows them in
+    /// another currency.
     pub avg_cost_native: Option<String>,
     pub avg_cost_base: Option<String>,
     pub cost_basis_native: Option<String>,
@@ -80,7 +83,7 @@ pub fn get_position_detail(conn: &Connection, query: &PositionQuery) -> Result<P
     let valuation = engine.value_portfolio(conn, None, &policy)?;
     match query.kind.as_str() {
         "security" => security_detail(conn, query, &valuation),
-        "cash" => cash_detail(conn, query, &valuation),
+        "cash" => cash_detail(query, &valuation),
         "crypto" => crypto_detail(conn, query, &valuation),
         "manual" => manual_detail(query, &valuation),
         _ => Err(Error::UnknownPositionKind(query.kind.clone())),
@@ -110,8 +113,10 @@ fn security_detail(
         .as_ref()
         .map(|quote| quote.currency.clone())
         .unwrap_or_else(|| "CHF".to_string());
-    let cost_basis_chf = stored.known_cost_basis_chf();
-    let avg_cost_native = cost_basis_chf.and_then(|cost| average(cost, stored.shares));
+    let cost_basis_native = stored
+        .known_cost_basis_chf()
+        .filter(|_| native_currency == "CHF");
+    let avg_cost_native = cost_basis_native.and_then(|cost| average(cost, stored.shares));
     let avg_cost_base = valued
         .cost_basis
         .and_then(|cost| average(cost, stored.shares));
@@ -144,7 +149,7 @@ fn security_detail(
         quantity: canonical_decimal(stored.shares),
         avg_cost_native: avg_cost_native.map(canonical_decimal),
         avg_cost_base: avg_cost_base.map(canonical_decimal),
-        cost_basis_native: cost_basis_chf.map(canonical_decimal),
+        cost_basis_native: cost_basis_native.map(canonical_decimal),
         cost_basis_base: valued.cost_basis.map(canonical_decimal),
         price: valued
             .price
@@ -182,20 +187,12 @@ fn security_detail(
     })
 }
 
-fn cash_detail(
-    conn: &Connection,
-    query: &PositionQuery,
-    valuation: &PortfolioValuation,
-) -> Result<PositionDetail> {
+fn cash_detail(query: &PositionQuery, valuation: &PortfolioValuation) -> Result<PositionDetail> {
     let line = valuation
         .cash
         .iter()
         .find(|line| line.account_label == query.account_key && line.currency == query.instrument)
         .ok_or_else(|| Error::UnknownAccount(query.account_key.clone()))?;
-    let stored = list_account_cash(conn, Some(&query.account_key))?
-        .into_iter()
-        .find(|row| row.currency == query.instrument);
-    let _ = stored;
     Ok(PositionDetail {
         kind: "cash".to_string(),
         name: query.instrument.clone(),
@@ -259,8 +256,8 @@ fn crypto_detail(
         .map(|quote| quote.currency.clone())
         .or_else(|| holding.cost_currency.clone())
         .unwrap_or_else(|| "USD".to_string());
-    let _ = crypto_instrument_id(&holding.symbol)?;
-    let _ = list_ledger_accounts(conn)?;
+    let cost_is_native = holding.cost_currency.as_deref() == Some(native_currency.as_str());
+    crypto_instrument_id(&holding.symbol)?;
     Ok(PositionDetail {
         kind: "crypto".to_string(),
         name: holding.name,
@@ -269,12 +266,18 @@ fn crypto_detail(
         account_name: holding.wallet_label,
         native_currency,
         quantity: canonical_decimal(holding.quantity),
-        avg_cost_native: holding.avg_buy_price.map(canonical_decimal),
+        avg_cost_native: holding
+            .avg_buy_price
+            .filter(|_| cost_is_native)
+            .map(canonical_decimal),
         avg_cost_base: valued
             .cost_basis
             .and_then(|cost| average(cost, holding.quantity))
             .map(canonical_decimal),
-        cost_basis_native: valued.cost_basis_native.map(canonical_decimal),
+        cost_basis_native: valued
+            .cost_basis_native
+            .filter(|_| cost_is_native)
+            .map(canonical_decimal),
         cost_basis_base: valued.cost_basis.map(canonical_decimal),
         price: valued
             .price

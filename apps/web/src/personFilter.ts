@@ -1,5 +1,6 @@
 /** Household vs. individual person filter helpers. */
 
+import { defaultStorage } from "./browserStorage";
 import type { FamilyMember } from "./types";
 
 export const PERSON_FILTER_STORAGE_KEY = "kinworth-person-filter";
@@ -113,14 +114,6 @@ export function readInitialPersonFilter(
     return fromSearch;
   }
   return readStoredPersonFilter(storage);
-}
-
-function defaultStorage(): Storage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
 }
 
 function defaultSearch(): string | null {

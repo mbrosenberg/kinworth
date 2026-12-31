@@ -3,18 +3,21 @@
 //! A version 20 ledger upgrades in place. Existing `Steuern` categories and
 //! their entries keep amounts, owners, frequency, notes, and ids.
 
+mod common;
+
+use common::{count, schema_version, temp_dir};
 use kinworth_core::{
     create_recurring_saving, list_cashflow_categories, list_recurring_savings,
     list_recurring_taxes, open_path, RecurringSavingInput, CATEGORY_TAXES, FREQUENCY_MONTHLY,
     KIND_SAVING, KIND_TAX,
 };
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
 #[test]
 fn fresh_database_is_schema_21_with_tax_kind() {
-    let path = tempfile_dir("fresh").join("fresh.db");
+    let path = temp_dir("schema-v21-fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     let taxes = list_cashflow_categories(&conn, KIND_TAX).unwrap();
     assert_eq!(taxes.len(), 1);
     assert_eq!(taxes[0].slug, CATEGORY_TAXES);
@@ -23,7 +26,7 @@ fn fresh_database_is_schema_21_with_tax_kind() {
 
 #[test]
 fn migrates_steuern_savings_to_tax_without_losing_rows() {
-    let path = tempfile_dir("upgrade").join("ledger-v20.db");
+    let path = temp_dir("schema-v21-upgrade").join("ledger-v20.db");
     {
         let conn = open_path(&path).unwrap();
         let members = kinworth_core::list_family_members(&conn).unwrap();
@@ -79,7 +82,7 @@ fn migrates_steuern_savings_to_tax_without_losing_rows() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     let category = list_cashflow_categories(&conn, KIND_TAX)
         .unwrap()
         .into_iter()
@@ -100,31 +103,6 @@ fn migrates_steuern_savings_to_tax_without_losing_rows() {
     );
 
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 24);
+    assert_eq!(schema_version(&reopened), 25);
     assert_eq!(list_recurring_taxes(&reopened).unwrap().len(), 1);
-}
-
-fn schema_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap()
-}
-
-fn count(conn: &Connection, table: &str) -> i64 {
-    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
-    })
-    .unwrap()
-}
-
-fn tempfile_dir(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v21-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

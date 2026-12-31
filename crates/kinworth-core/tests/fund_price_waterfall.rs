@@ -7,7 +7,7 @@ use kinworth_core::{
     fuw_fund_url, get_position_detail, import_bytes, list_fx_rates, list_market_prices,
     onvista_search_url, open_in_memory, refresh_market_data, swiss_fund_data_details_url,
     swiss_fund_data_suggestions_url, yahoo_search_url, DepotCsvParser, HttpResponse, MarketHttp,
-    PositionQuery,
+    PositionQuery, RefreshMode,
 };
 use rust_decimal::Decimal;
 
@@ -101,7 +101,7 @@ fn refresh_prices_an_unlisted_usd_fund_from_a_fallback_and_converts_to_chf() {
         seen: RefCell::new(Vec::new()),
     };
 
-    let report = refresh_market_data(&conn, &http).unwrap();
+    let report = refresh_market_data(&conn, &http, RefreshMode::Explicit).unwrap();
     assert_eq!(report.prices_updated, 1);
     assert_eq!(report.prices_failed, 0);
 
@@ -168,7 +168,7 @@ fn refresh_continues_after_one_holding_fails_every_provider() {
         seen: RefCell::new(Vec::new()),
     };
 
-    let report = refresh_market_data(&conn, &http).unwrap();
+    let report = refresh_market_data(&conn, &http, RefreshMode::Explicit).unwrap();
     assert_eq!(report.prices_updated, 1);
     assert_eq!(report.prices_failed, 1);
     assert!(report
@@ -241,7 +241,7 @@ fn stale_quote_is_ignored_during_refresh() {
         gets,
         seen: RefCell::new(Vec::new()),
     };
-    let report = refresh_market_data(&conn, &http).unwrap();
+    let report = refresh_market_data(&conn, &http, RefreshMode::Explicit).unwrap();
     assert_eq!(report.prices_updated, 1);
     let prices = list_market_prices(&conn, Some("CH0000000001")).unwrap();
     assert_eq!(prices[0].source, "swissfunddata");

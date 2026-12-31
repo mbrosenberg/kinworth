@@ -11,12 +11,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rust_decimal::Decimal;
 
 use crate::currency::normalize_currency;
-use crate::db_util::{column_exists, parse_decimal, table_exists, timestamp};
+use crate::db_util::{
+    add_column_if_missing, column_exists, parse_decimal, table_exists, timestamp,
+};
 use crate::decimal_util::canonical_decimal;
 use crate::error::{Error, Result};
 use crate::family::{
-    get_family_member, list_family_members, resolve_owner_id, FamilyMember, MEMBER_KIND_JOINT,
-    MEMBER_KIND_PERSON,
+    get_family_member, list_family_members, resolve_owner_id, FamilyMember, MEMBER_KIND_PERSON,
 };
 use crate::pricing::{CachePolicy, CachingPricingService, NoopProvider};
 use crate::settings::get_base_currency;
@@ -230,6 +231,73 @@ const LEGACY_DEFAULT_CATEGORY_COLORS: &[(&str, &str)] = &[
     (CATEGORY_PILLAR_2, "#6b7a8a"),
     (CATEGORY_OTHER_SAVING, "#7a756c"),
 ];
+
+/// Savings and taxes are stored alike, each in its own pair of tables.
+#[derive(Clone, Copy)]
+enum AllocationKind {
+    Saving,
+    Tax,
+}
+
+impl AllocationKind {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Saving => "recurring_savings",
+            Self::Tax => "recurring_taxes",
+        }
+    }
+
+    fn split_table(self) -> &'static str {
+        match self {
+            Self::Saving => "recurring_saving_splits",
+            Self::Tax => "recurring_tax_splits",
+        }
+    }
+
+    /// Column of the split table that points to the entry.
+    fn split_key(self) -> &'static str {
+        match self {
+            Self::Saving => "saving_id",
+            Self::Tax => "tax_id",
+        }
+    }
+
+    fn category_kind(self) -> &'static str {
+        match self {
+            Self::Saving => KIND_SAVING,
+            Self::Tax => KIND_TAX,
+        }
+    }
+
+    fn unknown(self, id: i64) -> Error {
+        match self {
+            Self::Saving => Error::UnknownSaving(id),
+            Self::Tax => Error::UnknownTax(id),
+        }
+    }
+
+    fn invalid_split(self) -> Error {
+        match self {
+            Self::Saving => Error::InvalidSavingSplit,
+            Self::Tax => Error::InvalidTaxSplit,
+        }
+    }
+
+    /// A saving belongs to a person. A tax may also belong to the household.
+    fn owner(self, conn: &Connection, owner_id: Option<i64>) -> Result<i64> {
+        match self {
+            Self::Saving => {
+                let owner_id = resolve_owner_id(conn, owner_id)?;
+                let member = get_family_member(conn, owner_id)?;
+                if member.kind != MEMBER_KIND_PERSON {
+                    return Err(Error::InvalidSavingOwner);
+                }
+                Ok(owner_id)
+            }
+            Self::Tax => resolve_owner_id(conn, owner_id).map_err(|_| Error::InvalidTaxOwner),
+        }
+    }
+}
 
 /// One stored cash-flow category.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -531,23 +599,6 @@ pub struct CategoryBreakdown {
     pub share_pct: Option<Decimal>,
 }
 
-/// One person's share of joint monthly expenses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SplitShare {
-    pub member_id: i64,
-    pub name: String,
-    pub amount: Option<Decimal>,
-    pub share_pct: Option<Decimal>,
-}
-
-/// Joint monthly expenses split equally and by net income.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JointSplit {
-    pub monthly_joint_expenses: Option<Decimal>,
-    pub equal: Vec<SplitShare>,
-    pub proportional: Vec<SplitShare>,
-}
-
 /// Full cash-flow summary in the portfolio base currency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CashflowSummary {
@@ -562,37 +613,13 @@ pub struct CashflowSummary {
     pub household_annual: PeriodTotals,
     pub people_monthly: Vec<PersonPeriodTotals>,
     pub people_annual: Vec<PersonPeriodTotals>,
-    pub categories: Vec<CategoryBreakdown>,
     pub expense_category_breakdown: Vec<CategoryBreakdown>,
     pub saving_category_breakdown: Vec<CategoryBreakdown>,
     pub tax_category_breakdown: Vec<CategoryBreakdown>,
     pub expense_categories: Vec<CashflowCategory>,
     pub saving_categories: Vec<CashflowCategory>,
     pub tax_categories: Vec<CashflowCategory>,
-    pub joint_split_base: JointSplit,
-    pub joint_split_incl: JointSplit,
-    pub income_monthly: Option<Decimal>,
     pub allowance_monthly: Option<Decimal>,
-    pub expenses_monthly: Option<Decimal>,
-    pub taxes_monthly: Option<Decimal>,
-    pub savings_monthly: Option<Decimal>,
-    pub free_monthly: Option<Decimal>,
-    pub income_after_tax_monthly: Option<Decimal>,
-    pub taxes_share_pct: Option<Decimal>,
-    pub expense_share_pct: Option<Decimal>,
-    pub savings_share_pct: Option<Decimal>,
-    pub free_share_pct: Option<Decimal>,
-    pub expense_after_tax_pct: Option<Decimal>,
-    pub savings_after_tax_pct: Option<Decimal>,
-    pub thirteenth_salary_base: Option<Decimal>,
-    pub annual_bonus_base: Option<Decimal>,
-    pub year_end_extra_base: Option<Decimal>,
-    pub income_annual: Option<Decimal>,
-    pub expenses_annual: Option<Decimal>,
-    pub taxes_annual: Option<Decimal>,
-    pub savings_annual: Option<Decimal>,
-    pub free_annual: Option<Decimal>,
-    pub income_after_tax_annual: Option<Decimal>,
     pub missing_fx: bool,
 }
 
@@ -961,45 +988,7 @@ pub fn delete_cashflow_category(
 
 /// Recurring savings ordered by name.
 pub fn list_recurring_savings(conn: &Connection) -> Result<Vec<RecurringSaving>> {
-    if !table_exists(conn, "recurring_savings")? {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare(
-        "SELECT id, name, category, amount, currency, frequency, owner_id, notes, updated_at
-         FROM recurring_savings
-         ORDER BY name, id",
-    )?;
-    let rows = stmt.query_map([], map_saving)?;
-    let mut savings = Vec::new();
-    for row in rows {
-        let mut saving = saving_from_row(row?)?;
-        saving.splits = list_saving_splits(conn, saving.id)?;
-        savings.push(saving);
-    }
-    Ok(savings)
-}
-
-/// Load one recurring saving by id.
-pub fn get_recurring_saving(conn: &Connection, id: i64) -> Result<RecurringSaving> {
-    if !table_exists(conn, "recurring_savings")? {
-        return Err(Error::UnknownSaving(id));
-    }
-    let row = conn
-        .query_row(
-            "SELECT id, name, category, amount, currency, frequency, owner_id, notes, updated_at
-             FROM recurring_savings WHERE id = ?1",
-            params![id],
-            map_saving,
-        )
-        .optional()?;
-    match row {
-        Some(row) => {
-            let mut saving = saving_from_row(row)?;
-            saving.splits = list_saving_splits(conn, saving.id)?;
-            Ok(saving)
-        }
-        None => Err(Error::UnknownSaving(id)),
-    }
+    list_allocations(conn, AllocationKind::Saving)
 }
 
 /// Insert a recurring savings allocation.
@@ -1007,27 +996,7 @@ pub fn create_recurring_saving(
     conn: &Connection,
     input: RecurringSavingInput,
 ) -> Result<RecurringSaving> {
-    let prepared = prepare_saving(conn, input)?;
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "INSERT INTO recurring_savings (
-            name, category, amount, currency, frequency, owner_id, notes, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            prepared.name,
-            prepared.category,
-            canonical_decimal(prepared.amount),
-            prepared.currency,
-            prepared.frequency,
-            prepared.owner_id,
-            prepared.notes,
-            timestamp(),
-        ],
-    )?;
-    let id = tx.last_insert_rowid();
-    replace_saving_splits(&tx, id, &prepared.splits)?;
-    tx.commit()?;
-    get_recurring_saving(conn, id)
+    create_allocation(conn, AllocationKind::Saving, input)
 }
 
 /// Replace the editable fields of an existing savings allocation.
@@ -1036,91 +1005,93 @@ pub fn update_recurring_saving(
     id: i64,
     input: RecurringSavingInput,
 ) -> Result<RecurringSaving> {
-    get_recurring_saving(conn, id)?;
-    let prepared = prepare_saving(conn, input)?;
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE recurring_savings
-         SET name = ?1, category = ?2, amount = ?3, currency = ?4, frequency = ?5,
-             owner_id = ?6, notes = ?7, updated_at = ?8
-         WHERE id = ?9",
-        params![
-            prepared.name,
-            prepared.category,
-            canonical_decimal(prepared.amount),
-            prepared.currency,
-            prepared.frequency,
-            prepared.owner_id,
-            prepared.notes,
-            timestamp(),
-            id,
-        ],
-    )?;
-    replace_saving_splits(&tx, id, &prepared.splits)?;
-    tx.commit()?;
-    get_recurring_saving(conn, id)
+    update_allocation(conn, AllocationKind::Saving, id, input)
 }
 
 /// Remove one recurring savings allocation.
 pub fn delete_recurring_saving(conn: &Connection, id: i64) -> Result<()> {
-    let changed = conn.execute("DELETE FROM recurring_savings WHERE id = ?1", params![id])?;
-    if changed == 0 {
-        return Err(Error::UnknownSaving(id));
-    }
-    Ok(())
+    delete_allocation(conn, AllocationKind::Saving, id)
 }
 
 /// Recurring tax allocations ordered by name.
 pub fn list_recurring_taxes(conn: &Connection) -> Result<Vec<RecurringTax>> {
-    if !table_exists(conn, "recurring_taxes")? {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare(
-        "SELECT id, name, category, amount, currency, frequency, owner_id, notes, updated_at
-         FROM recurring_taxes
-         ORDER BY name, id",
-    )?;
-    let rows = stmt.query_map([], map_saving)?;
-    let mut taxes = Vec::new();
-    for row in rows {
-        let mut tax = saving_from_row(row?)?;
-        tax.splits = list_tax_splits(conn, tax.id)?;
-        taxes.push(tax);
-    }
-    Ok(taxes)
-}
-
-/// Load one recurring tax allocation by id.
-pub fn get_recurring_tax(conn: &Connection, id: i64) -> Result<RecurringTax> {
-    if !table_exists(conn, "recurring_taxes")? {
-        return Err(Error::UnknownTax(id));
-    }
-    let row = conn
-        .query_row(
-            "SELECT id, name, category, amount, currency, frequency, owner_id, notes, updated_at
-             FROM recurring_taxes WHERE id = ?1",
-            params![id],
-            map_saving,
-        )
-        .optional()?;
-    match row {
-        Some(row) => {
-            let mut tax = saving_from_row(row)?;
-            tax.splits = list_tax_splits(conn, tax.id)?;
-            Ok(tax)
-        }
-        None => Err(Error::UnknownTax(id)),
-    }
+    list_allocations(conn, AllocationKind::Tax)
 }
 
 /// Insert a recurring tax allocation.
 pub fn create_recurring_tax(conn: &Connection, input: RecurringTaxInput) -> Result<RecurringTax> {
-    let prepared = prepare_tax(conn, input)?;
+    create_allocation(conn, AllocationKind::Tax, input)
+}
+
+/// Replace the editable fields of an existing tax allocation.
+pub fn update_recurring_tax(
+    conn: &Connection,
+    id: i64,
+    input: RecurringTaxInput,
+) -> Result<RecurringTax> {
+    update_allocation(conn, AllocationKind::Tax, id, input)
+}
+
+/// Remove one recurring tax allocation.
+pub fn delete_recurring_tax(conn: &Connection, id: i64) -> Result<()> {
+    delete_allocation(conn, AllocationKind::Tax, id)
+}
+
+fn list_allocations(conn: &Connection, kind: AllocationKind) -> Result<Vec<RecurringSaving>> {
+    let table = kind.table();
+    if !table_exists(conn, table)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, name, category, amount, currency, frequency, owner_id, notes, updated_at
+         FROM {table}
+         ORDER BY name, id"
+    ))?;
+    let rows = stmt.query_map([], map_expense)?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let mut entry = saving_from_row(row?)?;
+        entry.splits = list_splits(conn, kind, entry.id)?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn get_allocation(conn: &Connection, kind: AllocationKind, id: i64) -> Result<RecurringSaving> {
+    let table = kind.table();
+    if !table_exists(conn, table)? {
+        return Err(kind.unknown(id));
+    }
+    let row = conn
+        .query_row(
+            &format!(
+                "SELECT id, name, category, amount, currency, frequency, owner_id, notes, updated_at
+                 FROM {table} WHERE id = ?1"
+            ),
+            params![id],
+            map_expense,
+        )
+        .optional()?
+        .ok_or_else(|| kind.unknown(id))?;
+    let mut entry = saving_from_row(row)?;
+    entry.splits = list_splits(conn, kind, id)?;
+    Ok(entry)
+}
+
+fn create_allocation(
+    conn: &Connection,
+    kind: AllocationKind,
+    input: RecurringSavingInput,
+) -> Result<RecurringSaving> {
+    let prepared = prepare_allocation(conn, kind, input)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute(
-        "INSERT INTO recurring_taxes (
-            name, category, amount, currency, frequency, owner_id, notes, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        &format!(
+            "INSERT INTO {} (
+                name, category, amount, currency, frequency, owner_id, notes, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            kind.table()
+        ),
         params![
             prepared.name,
             prepared.category,
@@ -1133,25 +1104,28 @@ pub fn create_recurring_tax(conn: &Connection, input: RecurringTaxInput) -> Resu
         ],
     )?;
     let id = tx.last_insert_rowid();
-    replace_tax_splits(&tx, id, &prepared.splits)?;
+    replace_splits(&tx, kind, id, &prepared.splits)?;
     tx.commit()?;
-    get_recurring_tax(conn, id)
+    get_allocation(conn, kind, id)
 }
 
-/// Replace the editable fields of an existing tax allocation.
-pub fn update_recurring_tax(
+fn update_allocation(
     conn: &Connection,
+    kind: AllocationKind,
     id: i64,
-    input: RecurringTaxInput,
-) -> Result<RecurringTax> {
-    get_recurring_tax(conn, id)?;
-    let prepared = prepare_tax(conn, input)?;
+    input: RecurringSavingInput,
+) -> Result<RecurringSaving> {
+    get_allocation(conn, kind, id)?;
+    let prepared = prepare_allocation(conn, kind, input)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute(
-        "UPDATE recurring_taxes
-         SET name = ?1, category = ?2, amount = ?3, currency = ?4, frequency = ?5,
-             owner_id = ?6, notes = ?7, updated_at = ?8
-         WHERE id = ?9",
+        &format!(
+            "UPDATE {}
+             SET name = ?1, category = ?2, amount = ?3, currency = ?4, frequency = ?5,
+                 owner_id = ?6, notes = ?7, updated_at = ?8
+             WHERE id = ?9",
+            kind.table()
+        ),
         params![
             prepared.name,
             prepared.category,
@@ -1164,16 +1138,18 @@ pub fn update_recurring_tax(
             id,
         ],
     )?;
-    replace_tax_splits(&tx, id, &prepared.splits)?;
+    replace_splits(&tx, kind, id, &prepared.splits)?;
     tx.commit()?;
-    get_recurring_tax(conn, id)
+    get_allocation(conn, kind, id)
 }
 
-/// Remove one recurring tax allocation.
-pub fn delete_recurring_tax(conn: &Connection, id: i64) -> Result<()> {
-    let changed = conn.execute("DELETE FROM recurring_taxes WHERE id = ?1", params![id])?;
+fn delete_allocation(conn: &Connection, kind: AllocationKind, id: i64) -> Result<()> {
+    let changed = conn.execute(
+        &format!("DELETE FROM {} WHERE id = ?1", kind.table()),
+        params![id],
+    )?;
     if changed == 0 {
-        return Err(Error::UnknownTax(id));
+        return Err(kind.unknown(id));
     }
     Ok(())
 }
@@ -1207,6 +1183,10 @@ pub fn compute_cashflow_summary(conn: &Connection) -> Result<CashflowSummary> {
     )
 }
 
+/// Largest amount in the base currency that the summary adds up. It leaves room
+/// for the largest amount that can be entered, in any currency.
+const MAX_BASE_AMOUNT: i64 = 1_000_000_000_000_000_000;
+
 /// Pure cash-flow math. `convert` returns `None` when a required FX rate is missing.
 #[allow(clippy::too_many_arguments)]
 pub fn summarize_cashflow<F>(
@@ -1224,6 +1204,14 @@ pub fn summarize_cashflow<F>(
 where
     F: Fn(Decimal, &str) -> Result<Option<Decimal>>,
 {
+    // Every figure below is a sum of these amounts, and `Decimal` operators panic
+    // when a sum does not fit.
+    let convert = |amount: Decimal, currency: &str| match convert(amount, currency)? {
+        Some(value) if value.abs() > Decimal::from(MAX_BASE_AMOUNT) => Err(Error::Data(
+            "a cash flow amount is too large to calculate with".to_string(),
+        )),
+        converted => Ok(converted),
+    };
     let people_members: Vec<&FamilyMember> = members
         .iter()
         .filter(|member| member.kind == MEMBER_KIND_PERSON)
@@ -1274,21 +1262,6 @@ where
         monthly_taxes,
         tax_categories,
     );
-    let joint_id = members
-        .iter()
-        .find(|member| member.kind == MEMBER_KIND_JOINT)
-        .map(|member| member.id);
-    let joint_monthly = match joint_id {
-        Some(id) => sum_available(
-            expense_rows
-                .iter()
-                .filter(|row| row.owner_id == id)
-                .map(|row| row.monthly_base),
-        ),
-        None => Some(Decimal::ZERO),
-    };
-    let joint_split_base = joint_split(&people, joint_monthly, false);
-    let joint_split_incl = joint_split(&people, joint_monthly, true);
 
     let income_monthly = household_base.monthly_net_income;
     fill_person_breakdown(
@@ -1331,16 +1304,6 @@ where
     );
     let people_monthly = person_period_totals(&people, false);
     let people_annual = person_period_totals(&people, true);
-    let free_monthly = household_monthly.free;
-    let income_after_tax_monthly = household_monthly.income_after_tax;
-    let taxes_share_pct = household_monthly.taxes_share_pct;
-    let expense_share_pct = household_monthly.expense_share_pct;
-    let savings_share_pct = household_monthly.savings_share_pct;
-    let free_share_pct = household_monthly.free_share_pct;
-    let expense_after_tax_pct = household_monthly.expense_after_tax_pct;
-    let savings_after_tax_pct = household_monthly.savings_after_tax_pct;
-    let free_annual = household_annual.free;
-    let income_after_tax_annual = household_annual.income_after_tax;
     let missing_fx = people.iter().any(|person| person.missing_fx)
         || expense_rows.iter().any(|expense| expense.missing_fx)
         || saving_rows.iter().any(|saving| saving.missing_fx)
@@ -1358,37 +1321,13 @@ where
         household_annual,
         people_monthly,
         people_annual,
-        categories: expense_category_breakdown.clone(),
         expense_category_breakdown,
         saving_category_breakdown,
         tax_category_breakdown,
         expense_categories: expense_categories.to_vec(),
         saving_categories: saving_categories.to_vec(),
         tax_categories: tax_categories.to_vec(),
-        joint_split_base,
-        joint_split_incl,
-        income_monthly,
         allowance_monthly,
-        expenses_monthly: monthly_expenses,
-        taxes_monthly: monthly_taxes,
-        savings_monthly: monthly_savings,
-        free_monthly,
-        income_after_tax_monthly,
-        taxes_share_pct,
-        expense_share_pct,
-        savings_share_pct,
-        free_share_pct,
-        expense_after_tax_pct,
-        savings_after_tax_pct,
-        thirteenth_salary_base,
-        annual_bonus_base,
-        year_end_extra_base,
-        income_annual,
-        expenses_annual,
-        taxes_annual,
-        savings_annual,
-        free_annual,
-        income_after_tax_annual,
         missing_fx,
     })
 }
@@ -1464,7 +1403,7 @@ where
     let deduction_rate_pct = match (annual_gross_base, annual_net_base) {
         (Some(gross), Some(net)) if !gross.is_zero() => (gross - net)
             .checked_div(gross)
-            .map(|ratio| ratio * Decimal::from(100)),
+            .and_then(|ratio| ratio.checked_mul(Decimal::from(100))),
         _ => None,
     };
     let missing_fx = stored.is_some()
@@ -1544,7 +1483,7 @@ fn fill_person_breakdown(
                 .filter(|row| row.owner_id == person.member_id)
                 .map(|row| row.monthly_base),
         );
-        let savings_monthly = person_savings_monthly(person.member_id, savings);
+        let savings_monthly = person_allocation_monthly(person.member_id, savings);
         let taxes_monthly = person_allocation_monthly(person.member_id, taxes);
         let total_income = person.total_income_monthly;
         let income_after_tax = match (total_income, taxes_monthly) {
@@ -1608,10 +1547,6 @@ fn fill_person_annual_shares(people: &mut [PersonCashflow], household_income: Op
         person.savings_after_tax_annual_pct =
             share_of_after_tax(person.savings_annual, person.income_after_tax_annual);
     }
-}
-
-fn person_savings_monthly(member_id: i64, savings: &[SavingCashflow]) -> Option<Decimal> {
-    person_allocation_monthly(member_id, savings)
 }
 
 fn person_allocation_monthly(member_id: i64, rows: &[SavingCashflow]) -> Option<Decimal> {
@@ -1810,76 +1745,6 @@ where
     breakdown
 }
 
-fn joint_split(
-    people: &[PersonCashflow],
-    monthly_joint_expenses: Option<Decimal>,
-    include_extra: bool,
-) -> JointSplit {
-    let count = Decimal::from(people.len() as u64);
-    let equal_share = if people.is_empty() {
-        None
-    } else {
-        monthly_joint_expenses.and_then(|total| total.checked_div(count))
-    };
-    let equal_pct = if people.is_empty() {
-        None
-    } else {
-        Decimal::from(100).checked_div(count)
-    };
-    let equal = people
-        .iter()
-        .map(|person| SplitShare {
-            member_id: person.member_id,
-            name: person.name.clone(),
-            amount: equal_share,
-            share_pct: equal_pct,
-        })
-        .collect();
-
-    let weights: Vec<Option<Decimal>> = people
-        .iter()
-        .map(|person| {
-            if include_extra {
-                person.income_annual.or(person.annual_net_base)
-            } else {
-                add_opt(person.monthly_net_base, person.monthly_allowance_base)
-            }
-        })
-        .collect();
-    let total_weight = sum_available(weights.iter().copied());
-    let proportional = people
-        .iter()
-        .zip(weights.iter())
-        .map(|(person, weight)| {
-            let share_pct = match (*weight, total_weight) {
-                (Some(weight), Some(total)) if !total.is_zero() => weight
-                    .checked_div(total)
-                    .map(|ratio| ratio * Decimal::from(100)),
-                (Some(_), Some(total)) if total.is_zero() => equal_pct,
-                _ => None,
-            };
-            let amount = match (monthly_joint_expenses, share_pct) {
-                (Some(total), Some(pct)) => pct
-                    .checked_div(Decimal::from(100))
-                    .and_then(|ratio| total.checked_mul(ratio)),
-                _ => None,
-            };
-            SplitShare {
-                member_id: person.member_id,
-                name: person.name.clone(),
-                amount,
-                share_pct,
-            }
-        })
-        .collect();
-
-    JointSplit {
-        monthly_joint_expenses,
-        equal,
-        proportional,
-    }
-}
-
 fn convert_to_base(
     conn: &Connection,
     amount: Decimal,
@@ -2054,7 +1919,7 @@ fn share_of(part: Option<Decimal>, whole: Option<Decimal>) -> Option<Decimal> {
     match (part, whole) {
         (Some(part), Some(whole)) if !whole.is_zero() => part
             .checked_div(whole)
-            .map(|ratio| ratio * Decimal::from(100)),
+            .and_then(|ratio| ratio.checked_mul(Decimal::from(100))),
         _ => None,
     }
 }
@@ -2063,7 +1928,7 @@ fn share_of_after_tax(part: Option<Decimal>, income_after_tax: Option<Decimal>) 
     match (part, income_after_tax) {
         (Some(part), Some(after_tax)) if after_tax > Decimal::ZERO => part
             .checked_div(after_tax)
-            .map(|ratio| ratio * Decimal::from(100)),
+            .and_then(|ratio| ratio.checked_mul(Decimal::from(100))),
         (Some(_), Some(_)) => None,
         _ => None,
     }
@@ -2169,70 +2034,35 @@ struct PreparedSaving {
     splits: Vec<SavingSplit>,
 }
 
-fn prepare_saving(conn: &Connection, input: RecurringSavingInput) -> Result<PreparedSaving> {
-    let name = normalize_entry_name(&input.name)?;
-    if input.amount <= Decimal::ZERO {
-        return Err(Error::InvalidQuantity);
-    }
-    let splits = prepare_splits(conn, input.amount, &input.splits)?;
-    let owner_id = if splits.is_empty() {
-        resolve_person_owner(conn, input.owner_id)?
-    } else {
-        splits[0].member_id
-    };
-    Ok(PreparedSaving {
-        name,
-        category: require_category(conn, &input.category, KIND_SAVING)?,
-        amount: input.amount,
-        currency: normalize_currency(&input.currency)?,
-        frequency: normalize_frequency(&input.frequency)?,
-        owner_id,
-        notes: normalize_notes(input.notes)?,
-        splits,
-    })
-}
-
-fn prepare_tax(conn: &Connection, input: RecurringTaxInput) -> Result<PreparedSaving> {
-    let name = normalize_entry_name(&input.name)?;
-    if input.amount <= Decimal::ZERO {
-        return Err(Error::InvalidQuantity);
-    }
-    let splits = prepare_tax_splits(conn, input.amount, &input.splits)?;
-    let owner_id = if splits.is_empty() {
-        resolve_tax_owner(conn, input.owner_id)?
-    } else {
-        splits[0].member_id
-    };
-    Ok(PreparedSaving {
-        name,
-        category: require_category(conn, &input.category, KIND_TAX)?,
-        amount: input.amount,
-        currency: normalize_currency(&input.currency)?,
-        frequency: normalize_frequency(&input.frequency)?,
-        owner_id,
-        notes: normalize_notes(input.notes)?,
-        splits,
-    })
-}
-
-fn prepare_tax_splits(
+fn prepare_allocation(
     conn: &Connection,
-    amount: Decimal,
-    splits: &[SavingSplitInput],
-) -> Result<Vec<SavingSplit>> {
-    match prepare_splits(conn, amount, splits) {
-        Ok(prepared) => Ok(prepared),
-        Err(Error::InvalidSavingSplit) => Err(Error::InvalidTaxSplit),
-        Err(err) => Err(err),
+    kind: AllocationKind,
+    input: RecurringSavingInput,
+) -> Result<PreparedSaving> {
+    let name = normalize_entry_name(&input.name)?;
+    if input.amount <= Decimal::ZERO {
+        return Err(Error::InvalidQuantity);
     }
-}
-
-fn resolve_tax_owner(conn: &Connection, owner_id: Option<i64>) -> Result<i64> {
-    resolve_owner_id(conn, owner_id).map_err(|_| Error::InvalidTaxOwner)
+    let splits = prepare_splits(conn, kind, input.amount, &input.splits)?;
+    let owner_id = match splits.first() {
+        Some(split) => split.member_id,
+        None => kind.owner(conn, input.owner_id)?,
+    };
+    Ok(PreparedSaving {
+        name,
+        category: require_category(conn, &input.category, kind.category_kind())?,
+        amount: input.amount,
+        currency: normalize_currency(&input.currency)?,
+        frequency: normalize_frequency(&input.frequency)?,
+        owner_id,
+        notes: normalize_notes(input.notes)?,
+        splits,
+    })
 }
 
 fn prepare_splits(
     conn: &Connection,
+    kind: AllocationKind,
     amount: Decimal,
     splits: &[SavingSplitInput],
 ) -> Result<Vec<SavingSplit>> {
@@ -2244,34 +2074,27 @@ fn prepare_splits(
     let mut total = Decimal::ZERO;
     for split in splits {
         if split.amount <= Decimal::ZERO {
-            return Err(Error::InvalidSavingSplit);
+            return Err(kind.invalid_split());
         }
         let member = get_family_member(conn, split.member_id)?;
         if member.kind != MEMBER_KIND_PERSON {
-            return Err(Error::InvalidSavingSplit);
+            return Err(kind.invalid_split());
         }
         if !seen.insert(split.member_id) {
-            return Err(Error::InvalidSavingSplit);
+            return Err(kind.invalid_split());
         }
-        total += split.amount;
+        total = total
+            .checked_add(split.amount)
+            .ok_or_else(|| kind.invalid_split())?;
         prepared.push(SavingSplit {
             member_id: split.member_id,
             amount: split.amount,
         });
     }
     if total != amount {
-        return Err(Error::InvalidSavingSplit);
+        return Err(kind.invalid_split());
     }
     Ok(prepared)
-}
-
-fn resolve_person_owner(conn: &Connection, owner_id: Option<i64>) -> Result<i64> {
-    let owner_id = resolve_owner_id(conn, owner_id)?;
-    let member = get_family_member(conn, owner_id)?;
-    if member.kind != MEMBER_KIND_PERSON {
-        return Err(Error::InvalidSavingOwner);
-    }
-    Ok(owner_id)
 }
 
 fn require_category(conn: &Connection, raw: &str, kind: &str) -> Result<String> {
@@ -2418,11 +2241,12 @@ fn ensure_monthly_allowance_column(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "member_incomes")? {
         return Ok(());
     }
-    if !column_exists(conn, "member_incomes", "monthly_allowance")? {
-        conn.execute_batch(
-            "ALTER TABLE member_incomes ADD COLUMN monthly_allowance TEXT NOT NULL DEFAULT '0';",
-        )?;
-    }
+    add_column_if_missing(
+        conn,
+        "member_incomes",
+        "monthly_allowance",
+        "TEXT NOT NULL DEFAULT '0'",
+    )?;
     Ok(())
 }
 
@@ -2507,14 +2331,14 @@ fn move_savings_to_taxes(conn: &Connection, slug: &str) -> Result<()> {
         "SELECT id, name, category, amount, currency, frequency, owner_id, notes, updated_at
          FROM recurring_savings WHERE category = ?1",
     )?;
-    let rows = stmt.query_map(params![slug], map_saving)?;
+    let rows = stmt.query_map(params![slug], map_expense)?;
     let mut savings = Vec::new();
     for row in rows {
         savings.push(saving_from_row(row?)?);
     }
     drop(stmt);
     for saving in savings {
-        let splits = list_saving_splits(conn, saving.id)?;
+        let splits = list_splits(conn, AllocationKind::Saving, saving.id)?;
         insert_migrated_tax(conn, &saving, &splits)?;
         conn.execute(
             "DELETE FROM recurring_saving_splits WHERE saving_id = ?1",
@@ -2627,7 +2451,7 @@ fn insert_migrated_tax(
         )?;
         row.id
     };
-    replace_tax_splits(conn, tax_id, splits)?;
+    replace_splits(conn, AllocationKind::Tax, tax_id, splits)?;
     Ok(())
 }
 
@@ -2722,16 +2546,18 @@ fn income_allowance_select(conn: &Connection) -> Result<&'static str> {
     }
 }
 
-fn list_saving_splits(conn: &Connection, saving_id: i64) -> Result<Vec<SavingSplit>> {
-    if !table_exists(conn, "recurring_saving_splits")? {
+fn list_splits(conn: &Connection, kind: AllocationKind, id: i64) -> Result<Vec<SavingSplit>> {
+    let table = kind.split_table();
+    if !table_exists(conn, table)? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT member_id, amount FROM recurring_saving_splits
-         WHERE saving_id = ?1
+    let mut stmt = conn.prepare(&format!(
+        "SELECT member_id, amount FROM {table}
+         WHERE {} = ?1
          ORDER BY member_id",
-    )?;
-    let rows = stmt.query_map(params![saving_id], |row| {
+        kind.split_key()
+    ))?;
+    let rows = stmt.query_map(params![id], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
     })?;
     let mut splits = Vec::new();
@@ -2745,54 +2571,21 @@ fn list_saving_splits(conn: &Connection, saving_id: i64) -> Result<Vec<SavingSpl
     Ok(splits)
 }
 
-fn list_tax_splits(conn: &Connection, tax_id: i64) -> Result<Vec<SavingSplit>> {
-    if !table_exists(conn, "recurring_tax_splits")? {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare(
-        "SELECT member_id, amount FROM recurring_tax_splits
-         WHERE tax_id = ?1
-         ORDER BY member_id",
-    )?;
-    let rows = stmt.query_map(params![tax_id], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut splits = Vec::new();
-    for row in rows {
-        let (member_id, amount) = row?;
-        splits.push(SavingSplit {
-            member_id,
-            amount: parse_decimal(&amount)?,
-        });
-    }
-    Ok(splits)
-}
-
-fn replace_tax_splits(conn: &Connection, tax_id: i64, splits: &[SavingSplit]) -> Result<()> {
+fn replace_splits(
+    conn: &Connection,
+    kind: AllocationKind,
+    id: i64,
+    splits: &[SavingSplit],
+) -> Result<()> {
+    let (table, key) = (kind.split_table(), kind.split_key());
     conn.execute(
-        "DELETE FROM recurring_tax_splits WHERE tax_id = ?1",
-        params![tax_id],
+        &format!("DELETE FROM {table} WHERE {key} = ?1"),
+        params![id],
     )?;
     for split in splits {
         conn.execute(
-            "INSERT INTO recurring_tax_splits (tax_id, member_id, amount)
-             VALUES (?1, ?2, ?3)",
-            params![tax_id, split.member_id, canonical_decimal(split.amount)],
-        )?;
-    }
-    Ok(())
-}
-
-fn replace_saving_splits(conn: &Connection, saving_id: i64, splits: &[SavingSplit]) -> Result<()> {
-    conn.execute(
-        "DELETE FROM recurring_saving_splits WHERE saving_id = ?1",
-        params![saving_id],
-    )?;
-    for split in splits {
-        conn.execute(
-            "INSERT INTO recurring_saving_splits (saving_id, member_id, amount)
-             VALUES (?1, ?2, ?3)",
-            params![saving_id, split.member_id, canonical_decimal(split.amount)],
+            &format!("INSERT INTO {table} ({key}, member_id, amount) VALUES (?1, ?2, ?3)"),
+            params![id, split.member_id, canonical_decimal(split.amount)],
         )?;
     }
     Ok(())
@@ -2878,10 +2671,6 @@ fn expense_from_row(row: ExpenseRow) -> Result<RecurringExpense> {
     })
 }
 
-fn map_saving(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExpenseRow> {
-    map_expense(row)
-}
-
 fn saving_from_row(row: ExpenseRow) -> Result<RecurringSaving> {
     Ok(RecurringSaving {
         id: row.id,
@@ -2936,6 +2725,41 @@ mod tests {
             annual_bonus_net: dec(bonus),
             currency: "CHF".to_string(),
         }
+    }
+
+    #[test]
+    fn extreme_amounts_do_not_break_the_summary() {
+        let conn = open_in_memory().unwrap();
+        let (person_a, person_b) = sample_income(&conn);
+        let largest = "1000000000000";
+        upsert_member_income(&conn, person_a, income_input(largest, 13, largest)).unwrap();
+        upsert_member_income(&conn, person_b, income_input("0.0000000000000001", 12, "0")).unwrap();
+        for owner_id in [person_a, person_b] {
+            let expense = RecurringExpenseInput {
+                name: "Rent".to_string(),
+                category: "housing".to_string(),
+                amount: dec(largest),
+                currency: "CHF".to_string(),
+                frequency: FREQUENCY_MONTHLY.to_string(),
+                owner_id: Some(owner_id),
+                notes: None,
+            };
+            create_recurring_expense(&conn, expense).unwrap();
+        }
+        let summary = compute_cashflow_summary(&conn).unwrap();
+        assert_eq!(
+            summary.household_monthly.expenses,
+            Some(dec("2000000000000"))
+        );
+        // A share of this size does not fit into a decimal.
+        assert_eq!(summary.people[1].expense_rate_pct, None);
+
+        for person in [person_a, person_b] {
+            let stored = "70000000000000000000000000000";
+            upsert_member_income(&conn, person, income_input(stored, 12, "0")).unwrap();
+        }
+        let failed = compute_cashflow_summary(&conn).unwrap_err();
+        assert!(matches!(failed, Error::Data(_)), "{failed}");
     }
 
     #[test]
@@ -3095,25 +2919,18 @@ mod tests {
             Some(dec("125100"))
         );
         assert_eq!(summary.household_incl.monthly_net_income, Some(dec("9800")));
-        assert_eq!(
-            summary.joint_split_base.monthly_joint_expenses,
-            Some(dec("2400"))
-        );
-        assert_eq!(summary.joint_split_base.equal[0].amount, Some(dec("1200")));
-        let proportional_a = summary.joint_split_base.proportional[0].amount.unwrap();
-        assert_eq!(
-            proportional_a.round_dp(4),
-            (dec("2400") * dec("6000") / dec("9800")).round_dp(4)
-        );
         assert_eq!(summary.base_currency, "CHF");
         assert_eq!(summary.people[1].monthly_net_base, Some(dec("3800")));
         assert_eq!(summary.people[0].expenses_monthly, Some(dec("100")));
-        assert_eq!(summary.income_monthly, Some(dec("9800")));
-        assert_eq!(summary.free_monthly, Some(dec("7000")));
+        assert_eq!(summary.household_monthly.income, Some(dec("9800")));
+        assert_eq!(summary.household_monthly.free, Some(dec("7000")));
         assert_eq!(summary.people[0].salary_net_monthly, Some(dec("6000")));
         assert_eq!(summary.people[0].total_income_monthly, Some(dec("6000")));
-        assert_eq!(summary.year_end_extra_base, Some(dec("7500")));
-        assert_eq!(summary.income_annual, Some(dec("125100")));
+        assert_eq!(
+            summary.household_monthly.year_end_extra_base,
+            Some(dec("7500"))
+        );
+        assert_eq!(summary.household_annual.income, Some(dec("125100")));
     }
 
     #[test]
@@ -3263,7 +3080,7 @@ mod tests {
             Some(dec("96000"))
         );
         let housing = summary
-            .categories
+            .expense_category_breakdown
             .iter()
             .find(|row| row.category == CATEGORY_HOUSING)
             .unwrap();
@@ -3315,7 +3132,7 @@ mod tests {
             Some(dec("117600"))
         );
         assert_eq!(summary.people[0].allowance_monthly, Some(dec("200")));
-        assert_eq!(summary.income_monthly, Some(dec("9300")));
+        assert_eq!(summary.household_monthly.income, Some(dec("9300")));
         assert_eq!(
             summary.people[0].income_share_pct.unwrap().round_dp(4),
             (dec("6200") / dec("9300") * dec("100")).round_dp(4)
@@ -3391,18 +3208,27 @@ mod tests {
         assert_eq!(person_a_row.annual_bonus_net_base, Some(dec("1500")));
         assert_eq!(person_a_row.year_end_extra_base, Some(dec("7500")));
         assert_eq!(person_a_row.free_monthly, Some(dec("3800")));
-        assert_eq!(summary.income_monthly, Some(dec("9300")));
+        assert_eq!(summary.household_monthly.income, Some(dec("9300")));
         assert_eq!(summary.household_monthly.income, Some(dec("9300")));
         assert_eq!(summary.household_monthly.free, Some(dec("6900")));
-        assert_eq!(summary.free_monthly, Some(dec("6900")));
-        assert_eq!(summary.thirteenth_salary_base, Some(dec("6000")));
-        assert_eq!(summary.annual_bonus_base, Some(dec("1500")));
-        assert_eq!(summary.year_end_extra_base, Some(dec("7500")));
-        assert_eq!(summary.income_annual, Some(dec("119100")));
+        assert_eq!(summary.household_monthly.free, Some(dec("6900")));
+        assert_eq!(
+            summary.household_monthly.thirteenth_salary_base,
+            Some(dec("6000"))
+        );
+        assert_eq!(
+            summary.household_monthly.annual_bonus_base,
+            Some(dec("1500"))
+        );
+        assert_eq!(
+            summary.household_monthly.year_end_extra_base,
+            Some(dec("7500"))
+        );
         assert_eq!(summary.household_annual.income, Some(dec("119100")));
-        assert_eq!(summary.expenses_annual, Some(dec("24000")));
-        assert_eq!(summary.savings_annual, Some(dec("4800")));
-        assert_eq!(summary.free_annual, Some(dec("90300")));
+        assert_eq!(summary.household_annual.income, Some(dec("119100")));
+        assert_eq!(summary.household_annual.expenses, Some(dec("24000")));
+        assert_eq!(summary.household_annual.savings, Some(dec("4800")));
+        assert_eq!(summary.household_annual.free, Some(dec("90300")));
         assert_eq!(person_a_row.income_annual, Some(dec("81900")));
         assert_eq!(summary.people_monthly[0].income, Some(dec("6200")));
         assert_eq!(summary.people_annual[0].income, Some(dec("81900")));
@@ -3500,10 +3326,10 @@ mod tests {
         .unwrap();
         assert_eq!(saved.splits.len(), 2);
         let summary = compute_cashflow_summary(&conn).unwrap();
-        assert_eq!(summary.savings_monthly, Some(dec("600")));
+        assert_eq!(summary.household_monthly.savings, Some(dec("600")));
         assert_eq!(summary.people[0].savings_monthly, Some(dec("300")));
         assert_eq!(summary.people[1].savings_monthly, Some(dec("300")));
-        assert_eq!(summary.free_monthly, Some(dec("9400")));
+        assert_eq!(summary.household_monthly.free, Some(dec("9400")));
         update_recurring_saving(
             &conn,
             saved.id,
@@ -3641,22 +3467,24 @@ mod tests {
         .unwrap();
         assert_eq!(created.splits.len(), 2);
         let summary = compute_cashflow_summary(&conn).unwrap();
-        assert_eq!(summary.income_monthly, Some(dec("10000")));
-        assert_eq!(summary.taxes_monthly, Some(dec("1000")));
-        assert_eq!(summary.expenses_monthly, Some(dec("2000")));
-        assert_eq!(summary.savings_monthly, Some(dec("500")));
-        assert_eq!(summary.income_after_tax_monthly, Some(dec("9000")));
-        assert_eq!(summary.free_monthly, Some(dec("6500")));
-        assert_eq!(summary.taxes_share_pct.unwrap().round_dp(4), dec("10"));
-        assert_eq!(summary.expense_share_pct.unwrap().round_dp(4), dec("20"));
-        assert_eq!(summary.savings_share_pct.unwrap().round_dp(4), dec("5"));
-        assert_eq!(summary.free_share_pct.unwrap().round_dp(4), dec("65"));
+        let month = &summary.household_monthly;
+        let year = &summary.household_annual;
+        assert_eq!(month.income, Some(dec("10000")));
+        assert_eq!(month.taxes, Some(dec("1000")));
+        assert_eq!(month.expenses, Some(dec("2000")));
+        assert_eq!(month.savings, Some(dec("500")));
+        assert_eq!(month.income_after_tax, Some(dec("9000")));
+        assert_eq!(month.free, Some(dec("6500")));
+        assert_eq!(month.taxes_share_pct.unwrap().round_dp(4), dec("10"));
+        assert_eq!(month.expense_share_pct.unwrap().round_dp(4), dec("20"));
+        assert_eq!(month.savings_share_pct.unwrap().round_dp(4), dec("5"));
+        assert_eq!(month.free_share_pct.unwrap().round_dp(4), dec("65"));
         assert_eq!(
-            summary.expense_after_tax_pct.unwrap().round_dp(4),
+            month.expense_after_tax_pct.unwrap().round_dp(4),
             (dec("2000") / dec("9000") * dec("100")).round_dp(4)
         );
         assert_eq!(
-            summary.savings_after_tax_pct.unwrap().round_dp(4),
+            month.savings_after_tax_pct.unwrap().round_dp(4),
             (dec("500") / dec("9000") * dec("100")).round_dp(4)
         );
         assert_eq!(summary.people[0].taxes_monthly, Some(dec("700")));
@@ -3665,12 +3493,12 @@ mod tests {
             summary.people[0].taxes_rate_pct.unwrap().round_dp(4),
             (dec("700") / dec("6000") * dec("100")).round_dp(4)
         );
-        assert_eq!(summary.income_annual, Some(dec("127500")));
-        assert_eq!(summary.taxes_annual, Some(dec("12000")));
-        assert_eq!(summary.income_after_tax_annual, Some(dec("115500")));
-        assert_eq!(summary.free_annual, Some(dec("85500")));
-        assert_eq!(summary.household_monthly.income, Some(dec("10000")));
-        assert_eq!(summary.household_annual.taxes, Some(dec("12000")));
+        assert_eq!(year.income, Some(dec("127500")));
+        assert_eq!(year.taxes, Some(dec("12000")));
+        assert_eq!(year.income_after_tax, Some(dec("115500")));
+        assert_eq!(year.free, Some(dec("85500")));
+        assert_eq!(month.income, Some(dec("10000")));
+        assert_eq!(year.taxes, Some(dec("12000")));
         update_recurring_tax(
             &conn,
             created.id,
@@ -3723,9 +3551,9 @@ mod tests {
         )
         .unwrap();
         let summary = compute_cashflow_summary(&conn).unwrap();
-        assert_eq!(summary.income_after_tax_monthly, Some(dec("0")));
-        assert_eq!(summary.expense_after_tax_pct, None);
-        assert_eq!(summary.savings_after_tax_pct, None);
+        assert_eq!(summary.household_monthly.income_after_tax, Some(dec("0")));
+        assert_eq!(summary.household_monthly.expense_after_tax_pct, None);
+        assert_eq!(summary.household_monthly.savings_after_tax_pct, None);
         create_recurring_tax(
             &conn,
             RecurringTaxInput {
@@ -3741,9 +3569,9 @@ mod tests {
         )
         .unwrap();
         let over = compute_cashflow_summary(&conn).unwrap();
-        assert_eq!(over.income_after_tax_monthly, Some(dec("-200")));
-        assert_eq!(over.expense_after_tax_pct, None);
-        assert_eq!(over.savings_after_tax_pct, None);
+        assert_eq!(over.household_monthly.income_after_tax, Some(dec("-200")));
+        assert_eq!(over.household_monthly.expense_after_tax_pct, None);
+        assert_eq!(over.household_monthly.savings_after_tax_pct, None);
     }
 
     #[test]
@@ -3757,5 +3585,80 @@ mod tests {
             .unwrap()
             .iter()
             .all(|row| row.slug != CATEGORY_TAXES));
+    }
+
+    fn allocation_input(category: &str, owner_id: Option<i64>) -> RecurringSavingInput {
+        RecurringSavingInput {
+            name: "Entry".to_string(),
+            category: category.to_string(),
+            amount: dec("100"),
+            currency: "CHF".to_string(),
+            frequency: FREQUENCY_MONTHLY.to_string(),
+            owner_id,
+            notes: None,
+            splits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_saving_belongs_to_a_person() {
+        let conn = open_in_memory().unwrap();
+        let (person_a, _) = sample_income(&conn);
+        let joint = joint_member_id(&conn).unwrap();
+        let input = |owner_id| allocation_input(CATEGORY_CASH_RESERVES, owner_id);
+
+        let saved = create_recurring_saving(&conn, input(Some(person_a))).unwrap();
+        assert_eq!(saved.owner_id, person_a);
+        for owner_id in [None, Some(joint)] {
+            assert!(matches!(
+                create_recurring_saving(&conn, input(owner_id)),
+                Err(Error::InvalidSavingOwner)
+            ));
+        }
+        assert!(matches!(
+            update_recurring_saving(&conn, saved.id, input(Some(9999))),
+            Err(Error::UnknownMember(9999))
+        ));
+        let shared = RecurringSavingInput {
+            splits: vec![SavingSplitInput {
+                member_id: joint,
+                amount: dec("100"),
+            }],
+            ..input(None)
+        };
+        assert!(matches!(
+            create_recurring_saving(&conn, shared),
+            Err(Error::InvalidSavingSplit)
+        ));
+    }
+
+    #[test]
+    fn a_tax_may_belong_to_the_household() {
+        let conn = open_in_memory().unwrap();
+        let (person_a, _) = sample_income(&conn);
+        let joint = joint_member_id(&conn).unwrap();
+        let input = |owner_id| allocation_input(CATEGORY_TAXES, owner_id);
+
+        let saved = create_recurring_tax(&conn, input(Some(person_a))).unwrap();
+        assert_eq!(saved.owner_id, person_a);
+        for owner_id in [None, Some(joint)] {
+            let tax = create_recurring_tax(&conn, input(owner_id)).unwrap();
+            assert_eq!(tax.owner_id, joint);
+        }
+        assert!(matches!(
+            update_recurring_tax(&conn, saved.id, input(Some(9999))),
+            Err(Error::InvalidTaxOwner)
+        ));
+        let shared = RecurringTaxInput {
+            splits: vec![SavingSplitInput {
+                member_id: joint,
+                amount: dec("100"),
+            }],
+            ..input(None)
+        };
+        assert!(matches!(
+            create_recurring_tax(&conn, shared),
+            Err(Error::InvalidTaxSplit)
+        ));
     }
 }

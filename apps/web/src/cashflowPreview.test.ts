@@ -72,11 +72,10 @@ describe("preview cash-flow income", () => {
     assert.equal(view.people[0]?.totalIncomeMonthly, "6200");
     assert.equal(view.people[0]?.thirteenthSalaryBase, "6000");
     assert.equal(view.people[0]?.yearEndExtraBase, "7500");
-    assert.equal(view.incomeMonthly, "9300");
-    assert.equal(view.freeMonthly, "6900");
-    assert.equal(view.yearEndExtraBase, "10500");
-    assert.equal(view.incomeAnnual, "122100");
-    assert.equal(view.householdAnnual?.income, "122100");
+    assert.equal(view.householdMonthly.income, "9300");
+    assert.equal(view.householdMonthly.free, "6900");
+    assert.equal(view.householdMonthly.yearEndExtraBase, "10500");
+    assert.equal(view.householdAnnual.income, "122100");
     assert.equal(view.people[0]?.incomeAnnual, "81900");
     assert.equal(view.people[0]?.annualGrossBase, "108400");
     assert.equal(view.householdIncl.annualGrossIncome, "161600");
@@ -144,14 +143,14 @@ describe("preview cash-flow income", () => {
       ],
     );
 
-    assert.equal(view.taxesMonthly, "1000");
-    assert.equal(view.incomeAfterTaxMonthly, "5000");
-    assert.equal(view.freeMonthly, "2500");
-    assert.equal(view.taxesSharePct, "16.666666");
-    assert.equal(view.expenseAfterTaxPct, "40");
-    assert.equal(view.savingsAfterTaxPct, "10");
+    assert.equal(view.householdMonthly.taxes, "1000");
+    assert.equal(view.householdMonthly.incomeAfterTax, "5000");
+    assert.equal(view.householdMonthly.free, "2500");
+    assert.equal(view.householdMonthly.taxesSharePct, "16.666666");
+    assert.equal(view.householdMonthly.expenseAfterTaxPct, "40");
+    assert.equal(view.householdMonthly.savingsAfterTaxPct, "10");
     assert.equal(view.people[0]?.taxesMonthly, "1000");
-    assert.equal(view.householdAnnual?.taxes, "12000");
-    assert.equal(view.householdAnnual?.incomeAfterTax, "60000");
+    assert.equal(view.householdAnnual.taxes, "12000");
+    assert.equal(view.householdAnnual.incomeAfterTax, "60000");
   });
 });

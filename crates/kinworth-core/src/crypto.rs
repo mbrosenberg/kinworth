@@ -22,7 +22,9 @@ use crate::accounts::{
     CASH_ACCOUNT_BROKER, CATEGORY_FREE_ASSETS, CRYPTO_ACCOUNT_KIND,
 };
 use crate::currency::{normalize_crypto_symbol, normalize_currency};
-use crate::db_util::{column_exists, parse_decimal, table_exists, timestamp};
+use crate::db_util::{
+    add_column_if_missing, column_exists, parse_decimal, table_exists, timestamp,
+};
 use crate::decimal_util::canonical_decimal;
 use crate::error::{Error, Result};
 use crate::settings::DEFAULT_BASE_CURRENCY;
@@ -130,9 +132,7 @@ pub fn ensure_crypto_institution(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "crypto_holdings")? {
         return Ok(());
     }
-    if !column_exists(conn, "crypto_holdings", "institution")? {
-        conn.execute_batch("ALTER TABLE crypto_holdings ADD COLUMN institution TEXT;")?;
-    }
+    add_column_if_missing(conn, "crypto_holdings", "institution", "TEXT")?;
     Ok(())
 }
 
@@ -239,9 +239,7 @@ pub fn ensure_crypto_wallets(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "crypto_holdings")? || !table_exists(conn, "accounts")? {
         return Ok(());
     }
-    if !column_exists(conn, "crypto_holdings", "account_id")? {
-        conn.execute_batch("ALTER TABLE crypto_holdings ADD COLUMN account_id INTEGER;")?;
-    }
+    add_column_if_missing(conn, "crypto_holdings", "account_id", "INTEGER")?;
     let unlinked = unlinked_holdings(conn)?;
     if unlinked.is_empty() {
         return Ok(());

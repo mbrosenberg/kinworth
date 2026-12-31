@@ -6,16 +6,17 @@ use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::SecondsFormat;
+use kinworth_app::CommandError;
 use kinworth_core::{AuditAction, BackupResult, BackupSettings};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use crate::admin::{admin_json, map_user_error};
+use crate::admin::admin_json;
 use crate::audit::{Changes, Client, Event};
 use crate::backup::{is_overdue, list_backups, parse_name, run_backup};
 use crate::error::{ApiError, ApiResult};
-use crate::routes::{no_store, require_admin, with_ledger, AppState};
+use crate::routes::{blocking, no_store, require_admin, with_ledger, AppState};
 
 #[derive(Deserialize)]
 pub(crate) struct BackupSettingsBody {
@@ -53,7 +54,7 @@ pub(crate) async fn get_admin_backups(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
-    let view = blocking(move || Ok(backups_view(&state))).await?;
+    let view = blocking("background task failed", move || Ok(backups_view(&state))).await?;
     Ok(admin_json(view))
 }
 
@@ -69,10 +70,11 @@ pub(crate) async fn put_admin_backups(
         time: body.time,
         keep: body.keep,
     })
-    .map_err(map_user_error)?;
-    let view = blocking(move || {
+    .map_err(CommandError::from_ledger)?;
+    let view = blocking("background task failed", move || {
         let changes = with_ledger(&state, |conn| {
-            kinworth_core::save_backup_settings(conn, &settings).map_err(map_user_error)?;
+            kinworth_core::save_backup_settings(conn, &settings)
+                .map_err(CommandError::from_ledger)?;
             let changes = settings_changes(&state.backup.settings(), &settings);
             // Still under the ledger lock, so two saves cannot swap their order here.
             state.backup.apply(settings);
@@ -106,7 +108,7 @@ pub(crate) async fn run_admin_backup(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let actor = require_admin(&state, &headers)?;
-    let view = blocking(move || {
+    let view = blocking("background task failed", move || {
         let outcome = run_backup(&state, |event| event.via(client).by(&actor));
         if outcome.is_err() && !state.vault.is_unlocked() {
             return Err(ApiError::locked("locked"));
@@ -186,17 +188,4 @@ fn backups_view(state: &AppState) -> BackupsView {
             })
             .collect(),
     }
-}
-
-/// Run a job that waits on the disk or the network on the blocking pool.
-pub(crate) async fn blocking<T: Send + 'static>(
-    job: impl FnOnce() -> ApiResult<T> + Send + 'static,
-) -> ApiResult<T> {
-    tokio::task::spawn_blocking(job).await.map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("background task failed: {err}"),
-        )
-    })?
 }

@@ -59,7 +59,7 @@ export function grossIncomeForScope(
   return { value: Number.isFinite(value) ? Math.max(0, value) : 0, missing: false };
 }
 
-function amountOrZero(value: string | null): number {
+export function amountOrZero(value: string | null): number {
   if (value === null) {
     return 0;
   }

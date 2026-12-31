@@ -1,7 +1,7 @@
-use std::path::PathBuf;
-use std::str::FromStr;
+mod common;
 
 use chrono::NaiveDate;
+use common::{dec, fixture_bytes};
 use kinworth_core::{
     compute_positions, get_cash_balance, import_bytes, import_transactions, list_positions,
     list_transactions, open_in_memory, open_path, portfolio_summary, render_summary,
@@ -9,15 +9,6 @@ use kinworth_core::{
     TransactionKind,
 };
 use rust_decimal::Decimal;
-
-fn dec(text: &str) -> Decimal {
-    Decimal::from_str(text).unwrap()
-}
-
-fn fixture_bytes() -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic_depot.csv");
-    std::fs::read(path).unwrap()
-}
 
 struct OtherBroker;
 
@@ -86,7 +77,7 @@ fn synthetic_fixture_round_trip() {
         .iter()
         .map(|transaction| transaction.to_fill())
         .collect::<Vec<_>>();
-    let recomputed = compute_positions(&fills);
+    let recomputed = compute_positions(&fills).unwrap();
     assert_eq!(recomputed.len(), positions.len());
     for (expected, stored) in recomputed.iter().zip(&positions) {
         assert_eq!(expected.isin, stored.isin);

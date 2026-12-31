@@ -1,8 +1,11 @@
 //! SQLCipher encryption, envelope wraps, and in-place migration of a plaintext ledger.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::fs;
+use std::path::Path;
+
+use common::temp_dir;
 use kinworth_core::{
     abort_encrypted_copy, commit_encrypted_copy, create_account, create_envelope,
     create_kms_envelope, encrypting_tmp_path, is_plaintext_sqlite, key_file_exists,
@@ -11,14 +14,6 @@ use kinworth_core::{
     AccountInput, CASH_ACCOUNT_KIND,
 };
 use rusqlite::Connection;
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("kinworth-encryption-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn populate_plaintext(path: &Path) {
     let conn = open_path(path).unwrap();
@@ -39,7 +34,7 @@ fn populate_plaintext(path: &Path) {
 
 #[test]
 fn fresh_encrypted_database_is_unreadable_without_the_key() {
-    let dir = temp_dir("fresh");
+    let dir = temp_dir("encryption-fresh");
     let path = dir.join("ledger.db");
     let created = create_envelope("household-secret").unwrap();
     {
@@ -79,7 +74,7 @@ fn fresh_encrypted_database_is_unreadable_without_the_key() {
 
 #[test]
 fn in_place_migration_keeps_rows_and_schema_version() {
-    let dir = temp_dir("migrate");
+    let dir = temp_dir("encryption-migrate");
     let path = dir.join("ledger.db");
     populate_plaintext(&path);
     assert!(is_plaintext_sqlite(&path).unwrap());
@@ -88,7 +83,7 @@ fn in_place_migration_keeps_rows_and_schema_version() {
         conn.query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap()
     };
-    assert_eq!(version_before, 24);
+    assert_eq!(version_before, 25);
 
     let created = create_envelope("household-secret").unwrap();
     prepare_encrypted_copy(&path, &created.master_key).unwrap();
@@ -105,7 +100,7 @@ fn in_place_migration_keeps_rows_and_schema_version() {
     let version_after: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version_after, 24);
+    assert_eq!(version_after, 25);
     let accounts = list_ledger_accounts(&conn).unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].display_name, "Cash Alpha");
@@ -120,7 +115,7 @@ fn in_place_migration_keeps_rows_and_schema_version() {
 
 #[test]
 fn setup_writes_the_key_file_before_replacing_the_plaintext_ledger() {
-    let dir = temp_dir("order");
+    let dir = temp_dir("encryption-order");
     let path = dir.join("ledger.db");
     populate_plaintext(&path);
     let created = create_envelope("household-secret").unwrap();
@@ -159,7 +154,7 @@ fn setup_writes_the_key_file_before_replacing_the_plaintext_ledger() {
 
 #[test]
 fn failed_migration_keeps_the_plaintext_backup() {
-    let dir = temp_dir("failed-migration");
+    let dir = temp_dir("encryption-failed-migration");
     let path = dir.join("ledger.db");
     populate_plaintext(&path);
     let created = create_envelope("household-secret").unwrap();
@@ -191,7 +186,7 @@ fn kms_envelope_keeps_the_same_on_disk_wraps() {
 
 #[test]
 fn plaintext_open_rejects_an_encrypted_file() {
-    let dir = temp_dir("reject");
+    let dir = temp_dir("encryption-reject");
     let path = dir.join("ledger.db");
     let created = create_envelope("household-secret").unwrap();
     open_path_with_key(&path, &created.master_key).unwrap();
@@ -201,7 +196,7 @@ fn plaintext_open_rejects_an_encrypted_file() {
 
 #[test]
 fn an_upgrade_keeps_an_encrypted_copy_of_the_old_ledger() {
-    let dir = temp_dir("pre-upgrade");
+    let dir = temp_dir("encryption-pre-upgrade");
     let path = dir.join("ledger.db");
     let key = create_envelope("household-secret").unwrap().master_key;
     let copy = pre_upgrade_path(&path);

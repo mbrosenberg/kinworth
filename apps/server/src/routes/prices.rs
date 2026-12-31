@@ -4,27 +4,22 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use kinworth_app::{
-    clear_manual_price_view, delete_isin_alias_view, list_isin_alias_views, refresh_prices_view,
+    clear_manual_price_view, delete_isin_alias_view, list_isin_alias_views,
     refresh_prices_view_with, set_instrument_ticker_view, set_manual_price_view,
     upsert_isin_alias_view, CommandError, InstrumentTickerView, IsinAliasInput, IsinAliasView,
     ListingView, ManualPriceTarget, ManualPriceView, RefreshView,
 };
-use kinworth_core::MarketHttp;
+use kinworth_core::{MarketHttp, RefreshMode, UreqHttp};
 
 use crate::error::{ApiError, ApiResult};
 
-use super::{with_ledger, AppState};
+use super::{blocking, with_ledger, with_refresh_ledger, AppState};
 
 pub(super) async fn refresh_prices(State(state): State<AppState>) -> ApiResult<Json<RefreshView>> {
-    let report = tokio::task::spawn_blocking(move || refresh_market(&state))
-        .await
-        .map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database",
-                format!("refresh task failed: {err}"),
-            )
-        })??;
+    let report = blocking("refresh task failed", move || {
+        refresh_market(&state, RefreshMode::Explicit).map_err(ApiError::from)
+    })
+    .await?;
     Ok(Json(report))
 }
 
@@ -82,34 +77,15 @@ pub(super) async fn delete_isin_alias(
 /// The refresh connection's mutex also keeps two refreshes from overlapping.
 ///
 /// Blocks on the network. Call it off the async runtime.
-pub fn refresh_market(state: &AppState) -> Result<RefreshView, CommandError> {
-    if !state.vault.is_unlocked() {
-        return Err(CommandError::new("locked", "the ledger is locked"));
-    }
-    let ledger = state
-        .vault
-        .refresh_ledger()
-        .map_err(|err| CommandError::new("locked", err.to_string()))?;
-    let conn = ledger
-        .lock()
-        .map_err(|_| CommandError::new("database", "refresh lock poisoned"))?;
-    refresh_prices_view(&conn)
+pub fn refresh_market(state: &AppState, mode: RefreshMode) -> Result<RefreshView, CommandError> {
+    refresh_market_with(state, &UreqHttp::new(), mode)
 }
 
 /// [`refresh_market`] with a caller-supplied HTTP client.
 pub fn refresh_market_with(
     state: &AppState,
     http: &impl MarketHttp,
+    mode: RefreshMode,
 ) -> Result<RefreshView, CommandError> {
-    if !state.vault.is_unlocked() {
-        return Err(CommandError::new("locked", "the ledger is locked"));
-    }
-    let ledger = state
-        .vault
-        .refresh_ledger()
-        .map_err(|err| CommandError::new("locked", err.to_string()))?;
-    let conn = ledger
-        .lock()
-        .map_err(|_| CommandError::new("database", "refresh lock poisoned"))?;
-    refresh_prices_view_with(&conn, http)
+    with_refresh_ledger(state, |conn| refresh_prices_view_with(conn, http, mode))
 }

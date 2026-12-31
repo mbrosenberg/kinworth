@@ -36,6 +36,15 @@ pub fn canonical_decimal(value: Decimal) -> String {
     }
 }
 
+/// Largest amount, quantity, or price that is accepted. The product of two still
+/// fits into a [`Decimal`], whose operators panic when it does not.
+const MAX_AMOUNT: i64 = 1_000_000_000_000;
+
+/// Whether a typed or imported number is small enough to calculate with.
+pub fn amount_in_range(value: Decimal) -> bool {
+    value.abs() <= Decimal::from(MAX_AMOUNT)
+}
+
 /// Parse an amount written with Swiss or other European number formatting.
 ///
 /// Spaces, non-breaking spaces, and apostrophes are grouping marks and are
@@ -43,7 +52,7 @@ pub fn canonical_decimal(value: Decimal) -> String {
 /// and a dot, the one written last is the decimal mark: `1,234.50` and
 /// `1.234,50` are the same amount. A single comma without a dot is a decimal
 /// comma, and several commas without a dot are grouping marks. Returns `None`
-/// when the rest is not a plain decimal.
+/// when the rest is not a plain decimal, or when it is above 10^12.
 pub fn parse_localized_decimal(raw: &str) -> Option<Decimal> {
     let compact: String = raw
         .trim()
@@ -65,7 +74,9 @@ pub fn parse_localized_decimal(raw: &str) -> Option<Decimal> {
         (Some(_), None) => compact.replace(',', "."),
         (None, _) => compact,
     };
-    Decimal::from_str(&normalized).ok()
+    Decimal::from_str(&normalized)
+        .ok()
+        .filter(|value| amount_in_range(*value))
 }
 
 #[cfg(test)]
@@ -95,6 +106,15 @@ mod tests {
         assert_eq!(parse_localized_decimal(""), None);
         assert_eq!(parse_localized_decimal("abc"), None);
         assert_eq!(parse_localized_decimal("1.2.3"), None);
+    }
+
+    #[test]
+    fn refuses_amounts_that_are_too_large_to_calculate_with() {
+        let largest = Some(dec("1000000000000"));
+        assert_eq!(parse_localized_decimal("1'000'000'000'000.00"), largest);
+        assert_eq!(parse_localized_decimal("1000000000000.01"), None);
+        assert_eq!(parse_localized_decimal("-1000000000001"), None);
+        assert_eq!(parse_localized_decimal("7e28"), None);
     }
 
     #[test]

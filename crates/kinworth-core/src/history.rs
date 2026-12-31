@@ -18,7 +18,9 @@ use rust_decimal::Decimal;
 use crate::accounts::{list_ledger_accounts, CATEGORY_PILLAR3A};
 use crate::crypto::list_crypto_holdings;
 use crate::csv_text::restore_csv_text;
-use crate::db_util::{column_exists, parse_date, parse_decimal, timestamp};
+use crate::db_util::{
+    add_column_if_missing, column_exists, has_plausible_year, parse_date, parse_decimal, timestamp,
+};
 use crate::decimal_util::{canonical_decimal, parse_localized_decimal};
 use crate::error::{Error, Result};
 use crate::family::{get_family_member, list_family_members};
@@ -151,16 +153,18 @@ pub fn ensure_snapshots_table(conn: &Connection) -> Result<()> {
 /// Add manual asset and liability columns used by schema version 8.
 pub fn ensure_snapshot_manual_columns(conn: &Connection) -> Result<()> {
     ensure_snapshots_table(conn)?;
-    if !column_exists(conn, "net_worth_snapshots", "manual_assets")? {
-        conn.execute_batch(
-            "ALTER TABLE net_worth_snapshots ADD COLUMN manual_assets TEXT NOT NULL DEFAULT '0';",
-        )?;
-    }
-    if !column_exists(conn, "net_worth_snapshots", "liabilities")? {
-        conn.execute_batch(
-            "ALTER TABLE net_worth_snapshots ADD COLUMN liabilities TEXT NOT NULL DEFAULT '0';",
-        )?;
-    }
+    add_column_if_missing(
+        conn,
+        "net_worth_snapshots",
+        "manual_assets",
+        "TEXT NOT NULL DEFAULT '0'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "net_worth_snapshots",
+        "liabilities",
+        "TEXT NOT NULL DEFAULT '0'",
+    )?;
     Ok(())
 }
 
@@ -194,28 +198,22 @@ pub fn ensure_snapshot_owner_scope(conn: &Connection) -> Result<()> {
 /// snapshot write fills them.
 pub fn ensure_snapshot_history_columns(conn: &Connection) -> Result<()> {
     ensure_snapshot_owner_scope(conn)?;
-    if !column_exists(conn, "net_worth_snapshots", "free_assets")? {
-        conn.execute_batch("ALTER TABLE net_worth_snapshots ADD COLUMN free_assets TEXT;")?;
-    }
-    if !column_exists(conn, "net_worth_snapshots", "pillar_3a")? {
-        conn.execute_batch("ALTER TABLE net_worth_snapshots ADD COLUMN pillar_3a TEXT;")?;
-    }
-    if !column_exists(conn, "net_worth_snapshots", "pillar_2")? {
-        conn.execute_batch("ALTER TABLE net_worth_snapshots ADD COLUMN pillar_2 TEXT;")?;
-    }
-    if !column_exists(conn, "net_worth_snapshots", "is_monthly_checkin")? {
-        conn.execute_batch(
-            "ALTER TABLE net_worth_snapshots ADD COLUMN is_monthly_checkin INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    if !column_exists(conn, "net_worth_snapshots", "checkin_note")? {
-        conn.execute_batch("ALTER TABLE net_worth_snapshots ADD COLUMN checkin_note TEXT;")?;
-    }
-    if !column_exists(conn, "net_worth_snapshots", "source")? {
-        conn.execute_batch(
-            "ALTER TABLE net_worth_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'auto';",
-        )?;
-    }
+    add_column_if_missing(conn, "net_worth_snapshots", "free_assets", "TEXT")?;
+    add_column_if_missing(conn, "net_worth_snapshots", "pillar_3a", "TEXT")?;
+    add_column_if_missing(conn, "net_worth_snapshots", "pillar_2", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "net_worth_snapshots",
+        "is_monthly_checkin",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(conn, "net_worth_snapshots", "checkin_note", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "net_worth_snapshots",
+        "source",
+        "TEXT NOT NULL DEFAULT 'auto'",
+    )?;
     Ok(())
 }
 
@@ -995,6 +993,9 @@ fn clean_note(raw: Option<&str>) -> Option<String> {
 }
 
 /// Import historical monthly wealth totals from a CSV payload.
+///
+/// A row that cannot be read is skipped and counted. That includes a date with
+/// a two-digit year or after today.
 pub fn import_history_csv(conn: &Connection, csv_text: &str) -> Result<HistoryImportOutcome> {
     ensure_snapshot_history_columns(conn)?;
     let text = csv_text.trim_start_matches('\u{feff}').trim();
@@ -1028,6 +1029,7 @@ pub fn import_history_csv(conn: &Connection, csv_text: &str) -> Result<HistoryIm
     }
     let members = list_family_members(conn)?;
     let base = get_base_currency(conn)?;
+    let today = snapshot_today(conn)?;
     let mut imported = 0u64;
     let mut skipped = 0u64;
     for (offset, record) in reader.records().enumerate() {
@@ -1054,6 +1056,7 @@ pub fn import_history_csv(conn: &Connection, csv_text: &str) -> Result<HistoryIm
             note_idx,
             &members,
             &base,
+            today,
         ) {
             Ok(()) => imported += 1,
             Err(_) => {
@@ -1078,8 +1081,9 @@ fn import_history_row(
     note_idx: Option<usize>,
     members: &[crate::family::FamilyMember],
     base: &str,
+    today: NaiveDate,
 ) -> Result<()> {
-    let date = parse_history_date(field(record, date_idx))?;
+    let date = parse_history_date(field(record, date_idx), today)?;
     let free_assets = optional_history_amount(record, free_idx)?;
     let pillar_3a = optional_history_amount(record, pillar_3a_idx)?;
     let pillar_2 = optional_history_amount(record, pillar_2_idx)?;
@@ -1117,52 +1121,7 @@ fn import_history_row(
         checkin_note: note,
         source: SNAPSHOT_SOURCE_IMPORT.to_string(),
     };
-    upsert_imported_snapshot(conn, &snapshot)
-}
-
-fn upsert_imported_snapshot(conn: &Connection, snapshot: &NetWorthSnapshot) -> Result<()> {
-    conn.execute(
-        "INSERT INTO net_worth_snapshots (
-            snapshot_date, base_currency, owner_id, owner_key, total_net_worth, invested_assets, cash_total,
-            crypto_total, unrealized_pnl, recorded_at, manual_assets, liabilities,
-            free_assets, pillar_3a, pillar_2, is_monthly_checkin, checkin_note, source
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16, ?17)
-         ON CONFLICT(snapshot_date, base_currency, owner_key) DO UPDATE SET
-            total_net_worth = excluded.total_net_worth,
-            invested_assets = excluded.invested_assets,
-            cash_total = excluded.cash_total,
-            crypto_total = excluded.crypto_total,
-            unrealized_pnl = excluded.unrealized_pnl,
-            recorded_at = excluded.recorded_at,
-            manual_assets = excluded.manual_assets,
-            liabilities = excluded.liabilities,
-            free_assets = excluded.free_assets,
-            pillar_3a = excluded.pillar_3a,
-            pillar_2 = excluded.pillar_2,
-            is_monthly_checkin = 1,
-            checkin_note = COALESCE(excluded.checkin_note, net_worth_snapshots.checkin_note),
-            source = excluded.source",
-        params![
-            snapshot.snapshot_date.to_string(),
-            snapshot.base_currency,
-            snapshot.owner_id,
-            snapshot.owner_id.unwrap_or(0),
-            canonical_decimal(snapshot.total_net_worth),
-            canonical_decimal(snapshot.invested_assets),
-            canonical_decimal(snapshot.cash_total),
-            canonical_decimal(snapshot.crypto_total),
-            canonical_decimal(snapshot.unrealized_pnl),
-            snapshot.recorded_at,
-            canonical_decimal(snapshot.manual_assets),
-            canonical_decimal(snapshot.liabilities),
-            snapshot.free_assets.map(canonical_decimal),
-            snapshot.pillar_3a.map(canonical_decimal),
-            snapshot.pillar_2.map(canonical_decimal),
-            snapshot.checkin_note,
-            snapshot.source,
-        ],
-    )?;
-    Ok(())
+    upsert_snapshot(conn, &snapshot)
 }
 
 fn detect_delimiter(text: &str) -> u8 {
@@ -1186,12 +1145,13 @@ fn field_opt(record: &csv::StringRecord, index: Option<usize>) -> Option<&str> {
     index.map(|index| field(record, index))
 }
 
-fn parse_history_date(raw: &str) -> Result<NaiveDate> {
+fn parse_history_date(raw: &str, today: NaiveDate) -> Result<NaiveDate> {
     let value = raw.trim();
-    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-        return Ok(date);
-    }
-    NaiveDate::parse_from_str(value, "%d.%m.%Y").map_err(|_| Error::InvalidDate(value.to_string()))
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(value, "%d.%m.%Y"))
+        .ok()
+        .filter(|date| has_plausible_year(*date) && *date <= today)
+        .ok_or_else(|| Error::InvalidDate(value.to_string()))
 }
 
 fn optional_history_amount(
@@ -1860,5 +1820,23 @@ date,free_assets,pillar_3a,pillar_2,note
             .unwrap();
         assert_eq!(march.total_net_worth, dec("12345.67"));
         assert_eq!(march.free_assets, None);
+    }
+
+    #[test]
+    fn import_skips_two_digit_years_and_future_dates() {
+        let conn = open_in_memory().unwrap();
+        let today = snapshot_today(&conn).unwrap();
+        let tomorrow = today.succ_opt().unwrap();
+        let csv = format!(
+            "date,total_net_worth\n31.12.24,1\n24-12-31,2\n0024-12-31,3\n31.12.1899,4\n{tomorrow},5\n{today},6\n01.01.1900,7\n"
+        );
+        let outcome = import_history_csv(&conn, &csv).unwrap();
+        assert_eq!((outcome.imported, outcome.skipped), (2, 5));
+        let dates: Vec<String> = list_net_worth_history(&conn)
+            .unwrap()
+            .iter()
+            .map(|row| row.snapshot_date.to_string())
+            .collect();
+        assert_eq!(dates, ["1900-01-01".to_string(), today.to_string()]);
     }
 }

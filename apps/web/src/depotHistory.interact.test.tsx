@@ -1,32 +1,12 @@
+import { renderClient } from "./testRender";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { JSDOM } from "jsdom";
 import { createElement, useRef, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { act } from "react";
 
 import { DepotHistoryPanel } from "./components/DepotHistoryPanel";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
-import { ThemeProvider } from "./theme";
 import type { DepotHistory, DepotHistoryQuery } from "./types";
-
-function installDom() {
-  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost/" });
-  const { window } = dom;
-  Object.defineProperty(globalThis, "window", { value: window, configurable: true });
-  Object.defineProperty(globalThis, "document", { value: window.document, configurable: true });
-  Object.defineProperty(globalThis, "navigator", { value: window.navigator, configurable: true });
-  Object.defineProperty(globalThis, "HTMLElement", { value: window.HTMLElement, configurable: true });
-  Object.defineProperty(globalThis, "Node", { value: window.Node, configurable: true });
-  Object.defineProperty(globalThis, "MutationObserver", { value: window.MutationObserver, configurable: true });
-  Object.defineProperty(globalThis, "getComputedStyle", { value: window.getComputedStyle.bind(window), configurable: true });
-  Object.defineProperty(globalThis, "requestAnimationFrame", {
-    value: (callback: FrameRequestCallback) => setTimeout(() => callback(0), 0),
-    configurable: true,
-  });
-}
 
 function series(range: string, market: string, ownerId: number | null = null): DepotHistory {
   return {
@@ -118,17 +98,6 @@ function Harness({
   });
 }
 
-async function renderClient(node: ReturnType<typeof createElement>) {
-  installDom();
-  const host = document.createElement("div");
-  document.body.appendChild(host);
-  const root = createRoot(host);
-  await act(async () => {
-    root.render(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-  });
-  return { host, root };
-}
-
 function clickLabel(host: HTMLElement, label: string) {
   const button = [...host.querySelectorAll("button")].find((item) => item.textContent === label);
   assert.ok(button, `missing button ${label}`);
@@ -164,10 +133,6 @@ describe("depot history interactions", () => {
   });
 
   it("ignores a slower previous range response after rapid clicks", async () => {
-    installDom();
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    const root = createRoot(host);
     function Race() {
       const [filters, setFilters] = useState<DepotHistoryQuery>({ range: "1Y", category: "all", accountKey: null, ownerId: null });
       const [depot, setDepot] = useState<DepotHistory | null>(series("1Y", "1900"));
@@ -191,9 +156,7 @@ describe("depot history interactions", () => {
         },
       });
     }
-    await act(async () => {
-      root.render(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, createElement(Race))));
-    });
+    const { host } = await renderClient(createElement(Race));
     await act(async () => {
       clickLabel(host, "1M");
       clickLabel(host, "3M");

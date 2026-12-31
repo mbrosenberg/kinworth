@@ -22,13 +22,15 @@ Yahoo Finance sometimes repeats one price for a listing, mixes two currencies, o
 
 A request contains the ISIN, ticker, coin, or currency pair that is needed, and it comes from your IP address. Amounts, quantities, names, and accounts are never sent. The server contacts nothing else, apart from your own identity provider or OpenBao if you set them up.
 
-Requests happen when you choose **Update prices** or **Load / update historical prices**, before the daily snapshot, and at the interval you set. If the server missed a snapshot, it catches up right after the ledger is unlocked. To stay offline, turn off the snapshot and the interval under **Settings → Automation**, and do not use the two buttons.
+Requests happen when you choose **Update prices** or **Load / update historical prices**, before the daily snapshot, and at the interval you set. If the server missed a snapshot, it catches up right after the ledger is unlocked. The two automatic updates skip a security or coin that already has a price from today. **Update prices** always asks again.
+
+To stay offline, turn off the snapshot and the interval under **Settings → Automation**, and do not use the two buttons.
 
 ## Missing and manual prices
 
 If a price is missing, the position says so. The totals leave the position out, and the wealth view says how many are missing. Open the position to:
 
-- set another **ticker**, which stays until you change it, or
+- set another **ticker**, which stays until you change it. This drops today's automatic price, and the next update asks for the new ticker.
 - enter a **price** by hand. It wins over every automatic price until you remove it.
 
 If a fund got a new ISIN, link the old one to the new one in the same place.
@@ -41,7 +43,7 @@ The chart starts on the first day an amount is known and ends with today. It is 
 
 - **Depots** are replayed from their transactions with daily closes. Days before the first close, and days after closes that ended more than five days ago, lie on a straight line between the known prices around them.
 - **Bank accounts** hold a balance until the next one. Add older ones under **Earlier balances** in the account, and enter 0 for a time when the account was empty or not open yet.
-- **Pillar 2** holds the yearly value until the next year.
+- **Pillar 2** holds the yearly value until the next year. The value of the current year counts from the day you first entered it. A correction replaces it for that whole time. A pension depot takes no yearly value, because it counts with its positions.
 - **Crypto, property, and debt** have no dated values. They come from the daily snapshots, so their past starts with the first snapshot.
 
 Point at the chart, or touch it, to read the values of a day. If an amount is not known on that day, the total is marked as incomplete, and the note under the chart names what is missing. A change over a period compares only complete days.

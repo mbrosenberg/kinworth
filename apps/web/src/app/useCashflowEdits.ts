@@ -28,7 +28,7 @@ export type CashflowEdits = ReturnType<typeof useCashflowEdits>;
 
 /** Changes to income, expenses, savings, taxes, and their categories. */
 export function useCashflowEdits(ledger: Ledger, cashflow: CashflowView | null) {
-  const { clientRef, notices, mutate, reloadCashflow, undo } = ledger;
+  const { clientRef, notices, mutate, reloadCashflow, showChange, undo } = ledger;
   const [entry, setEntry] = useState<CashflowEntry | null>(null);
   const [categoriesOpen, setCategoriesOpen] = useState(false);
   const [categoryKind, setCategoryKind] = useState<CashflowCategoryKind>("expense");
@@ -127,7 +127,7 @@ export function useCashflowEdits(ledger: Ledger, cashflow: CashflowView | null) 
     }
     try {
       const created = await client.createCashflowCategory({ kind, name, color });
-      await reloadCashflow();
+      await showChange(reloadCashflow);
       return created;
     } catch (err) {
       notices.showFailure(err);

@@ -7,17 +7,18 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
+use kinworth_app::CommandError;
 use kinworth_core::{AuditAction, OidcClientSettings};
 use serde::{Deserialize, Serialize};
 
-use crate::admin::{admin_json, map_user_error, settings_view};
+use crate::admin::{admin_json, settings_view};
 use crate::audit::{Changes, Client, Event};
 use crate::auth::session_token;
 use crate::config::{OidcConfig, OidcConfigError, RuntimeSettings};
 use crate::error::{ApiError, ApiResult};
 use crate::oidc::{callback_redirect_uri, probe_provider, resolve_group_role, ProviderProbe};
 use crate::routes::{
-    oidc_login_enabled, redact_oidc_diagnostic, require_admin, with_ledger, AppState,
+    blocking, oidc_login_enabled, redact_oidc_diagnostic, require_admin, with_ledger, AppState,
 };
 
 #[derive(Default, Deserialize)]
@@ -108,15 +109,10 @@ pub(crate) async fn test_admin_sso(
         None => provider_from(&state, body)?,
     };
     let redirect_uri = callback_redirect_uri(&headers).unwrap_or_default();
-    let probe = tokio::task::spawn_blocking(move || probe_provider(&config, &redirect_uri))
-        .await
-        .map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database",
-                format!("provider test failed: {err}"),
-            )
-        })?;
+    let probe = blocking("provider test failed", move || {
+        Ok(probe_provider(&config, &redirect_uri))
+    })
+    .await?;
     let (ok, status, detail) = match probe {
         ProviderProbe::Accepted => (true, "ok", None),
         ProviderProbe::Reachable => (true, "credentials_unchecked", None),
@@ -218,9 +214,9 @@ fn store(
             require_own_admin_group(state, conn, headers, config)?;
         }
         kinworth_core::save_oidc_client(conn, settings.as_ref(), enabled, provider_name)
-            .map_err(map_user_error)?;
+            .map_err(CommandError::from_ledger)?;
         let sso_users: Vec<String> = kinworth_core::list_users(conn)
-            .map_err(map_user_error)?
+            .map_err(CommandError::from_ledger)?
             .into_iter()
             .filter(|user| user.auth_mode != kinworth_core::AUTH_MODE_LOCAL)
             .map(|user| user.id)
@@ -263,23 +259,41 @@ fn store(
 pub(crate) fn require_password_admin(
     state: &AppState,
     conn: &kinworth_core::Connection,
-) -> Result<(), kinworth_app::CommandError> {
+) -> Result<(), CommandError> {
     if !only_sso_opens(state, conn)? {
         return Ok(());
     }
-    Err(kinworth_app::CommandError::new(
+    Err(admin_lockout())
+}
+
+/// Refuse the switch to OpenBao while only the household password lets an
+/// administrator in, because it opens no session afterwards.
+pub(crate) fn require_admin_after_switch(
+    state: &AppState,
+    conn: &kinworth_core::Connection,
+) -> Result<(), CommandError> {
+    if oidc_login_enabled(state)
+        || kinworth_core::has_password_admin(conn).map_err(CommandError::from_ledger)?
+    {
+        return Ok(());
+    }
+    Err(admin_lockout())
+}
+
+fn admin_lockout() -> CommandError {
+    CommandError::new(
         "admin_lockout",
         "without SSO, no administrator could sign in; give one a password first",
-    ))
+    )
 }
 
 /// True when an administrator can only sign in through SSO.
 fn only_sso_opens(
     state: &AppState,
     conn: &kinworth_core::Connection,
-) -> Result<bool, kinworth_app::CommandError> {
+) -> Result<bool, CommandError> {
     Ok(crate::kms_mode_active(state.vault.db_path())
-        && !kinworth_core::has_password_admin(conn).map_err(map_user_error)?)
+        && !kinworth_core::has_password_admin(conn).map_err(CommandError::from_ledger)?)
 }
 
 /// Refuse new groups at the same provider that would not let the caller back in
@@ -292,7 +306,7 @@ fn require_own_admin_group(
     conn: &kinworth_core::Connection,
     headers: &HeaderMap,
     config: &OidcConfig,
-) -> Result<(), kinworth_app::CommandError> {
+) -> Result<(), CommandError> {
     let same_provider = state
         .oidc_client()
         .is_some_and(|old| old != *config && old.same_client(config));
@@ -306,7 +320,7 @@ fn require_own_admin_group(
     if stays_admin || !only_sso_opens(state, conn)? {
         return Ok(());
     }
-    Err(kinworth_app::CommandError::new(
+    Err(CommandError::new(
         "admin_groups_lockout",
         "you are in none of the admin groups, and no administrator has a password",
     ))

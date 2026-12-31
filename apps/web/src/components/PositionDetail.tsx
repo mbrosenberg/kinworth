@@ -104,9 +104,13 @@ export function PositionDetail({
       ) : null}
       <dl className="grid grid-cols-2 gap-3 text-sm">
         <Metric label={t("detail.quantity")} value={formatAmount(locale, detail.quantity, 0)} />
-        <Metric label={t("detail.avgCostNative")} value={detail.avgCostNative} money />
+        {detail.avgCostNative === null ? null : (
+          <Metric label={t("detail.avgCostNative")} value={detail.avgCostNative} money />
+        )}
         <Metric label={t("detail.avgCostBase", { base: baseCurrency })} value={detail.avgCostBase} money />
-        <Metric label={t("detail.costNative")} value={detail.costBasisNative} money />
+        {detail.costBasisNative === null ? null : (
+          <Metric label={t("detail.costNative")} value={detail.costBasisNative} money />
+        )}
         <Metric label={t("detail.costBase", { base: baseCurrency })} value={detail.costBasisBase} money />
         <Metric
           label={t("detail.price")}

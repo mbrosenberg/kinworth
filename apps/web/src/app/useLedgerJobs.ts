@@ -7,7 +7,7 @@ import type { Ledger } from "./useLedger";
 export type LedgerJobs = ReturnType<typeof useLedgerJobs>;
 
 /** Longer runs over the whole ledger. Each one blocks only its own button. */
-export function useLedgerJobs({ clientRef, notices, reload }: Ledger) {
+export function useLedgerJobs({ clientRef, notices, reload, showChange }: Ledger) {
   const [refreshing, setRefreshing] = useState(false);
   const [savingMonth, setSavingMonth] = useState(false);
   const [importingHistory, setImportingHistory] = useState(false);
@@ -20,8 +20,7 @@ export function useLedgerJobs({ clientRef, notices, reload }: Ledger) {
     setRefreshing(true);
     try {
       const report = await client.refreshPrices();
-      await reload();
-      notices.setNotice({ kind: "refreshed", banner: classifyRefresh(report), report });
+      await showChange(reload, { kind: "refreshed", banner: classifyRefresh(report), report });
     } catch (err) {
       notices.showFailure(err);
     } finally {
@@ -48,8 +47,7 @@ export function useLedgerJobs({ clientRef, notices, reload }: Ledger) {
         }
       }
       await client.recordSnapshot({ monthlyCheckin: true });
-      await reload();
-      notices.setNotice({ kind: "monthly" });
+      await showChange(reload, { kind: "monthly" });
       return true;
     } catch (err) {
       // Entries before the failed one are stored, so show them.
@@ -69,8 +67,7 @@ export function useLedgerJobs({ clientRef, notices, reload }: Ledger) {
     setImportingHistory(true);
     try {
       const report = await client.importHistory(csv);
-      await reload();
-      notices.setNotice({
+      await showChange(reload, {
         kind: "historyImported",
         imported: String(report.imported),
         skipped: String(report.skipped),

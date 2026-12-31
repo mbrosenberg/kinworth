@@ -4,7 +4,7 @@ import { formatManualRowLabel, manualCategoryBadge } from "../accountDisplay";
 import { memberLabel, useI18n, type MessageKey } from "../i18n";
 import { formatDate } from "../i18n/format";
 import { formatMoney } from "../i18n/format";
-import { formatZurichClock } from "../timezone";
+import { formatZurichClock, formatZurichDay } from "../timezone";
 import type { AccountSnapshot, FamilyMember, IsinAliasView, ManualRow } from "../types";
 import { LanguageToggle } from "./LanguageToggle";
 import { ThemeToggle } from "./ThemeToggle";
@@ -48,7 +48,6 @@ export function ManageHub({
 }) {
   const { t, locale } = useI18n();
   const people = members.filter((member) => member.kind !== "joint");
-  const time = lastMarketRefreshAt ? formatZurichClock(lastMarketRefreshAt) : null;
   const pillar2 = manuals.filter((item) => item.category === "pillar2");
   const property = manuals.filter((item) => item.category !== "pillar2");
 
@@ -111,7 +110,14 @@ export function ManageHub({
           <Row label={t("manageHub.unmapped")} value={t("manageHub.unmappedCount", { count: String(unpricedCount) })} />
           <Row
             label={t("manageHub.quotesStatus")}
-            value={time ? t("manageHub.quotesCurrent", { time }) : t("manageHub.never")}
+            value={
+              lastMarketRefreshAt
+                ? t("manageHub.quotesUpdated", {
+                    day: formatZurichDay(locale, lastMarketRefreshAt),
+                    time: formatZurichClock(lastMarketRefreshAt),
+                  })
+                : t("manageHub.never")
+            }
           />
           <Row label={t("manageHub.mapped")} value={String(aliases.length)} />
           <button

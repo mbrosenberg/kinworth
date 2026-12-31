@@ -3,14 +3,15 @@
 // Every test binary compiles this module and uses only a part of it.
 #![allow(dead_code)]
 
+pub mod openbao;
+
 use std::path::Path;
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
-use kinworth_server::{
-    app, state_from_config, AppState, BackupConfig, Config, OidcConfig, SnapshotSchedule, Vault,
-};
+use kinworth_core::AppSettings;
+use kinworth_server::{app, state_from_config, AppState, BackupConfig, Config, OidcConfig, Vault};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -18,17 +19,17 @@ pub const TEST_PASSWORD: &str = "household-secret";
 
 /// Start the server state the way the binary does, on the ledger in `dir`.
 fn state_for(dir: &Path, insecure_no_auth: bool, oidc: Option<OidcConfig>) -> AppState {
+    let mut settings = AppSettings::default();
+    if let Some(oidc) = &oidc {
+        settings.oidc_enabled = true;
+        settings.oidc_provider_name = oidc.provider_name.clone();
+    }
     state_from_config(&Config {
         db_path: dir.join("ledger.db"),
         bind: "127.0.0.1:0".parse().unwrap(),
         static_dir: dir.join("static"),
         setup_code: None,
-        refresh_interval: None,
-        snapshot: SnapshotSchedule {
-            enabled: true,
-            time: "22:30".to_string(),
-            timezone: "Europe/Zurich".to_string(),
-        },
+        settings,
         backup: BackupConfig::beside(&dir.join("ledger.db")),
         insecure_no_auth,
         oidc,
@@ -55,8 +56,12 @@ pub fn setup_state_with_oidc(oidc: Option<OidcConfig>) -> (tempfile::TempDir, Ap
 /// State of a server without authentication and encryption.
 pub fn insecure_state() -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
-    let state = state_for(dir.path(), true, None);
+    let state = insecure_started_in(dir.path());
     (dir, state)
+}
+
+pub fn insecure_started_in(dir: &Path) -> AppState {
+    state_for(dir, true, None)
 }
 
 /// Run the setup. Returns the administrator's cookie and the recovery key.

@@ -1,4 +1,4 @@
-import { addDecimal, subtractDecimal } from "./decimal";
+import { addDecimal, percentOf, subtractDecimal } from "./decimal";
 import {
   type AccountSnapshot,
   type CryptoRow,
@@ -30,14 +30,14 @@ export function portfolioWeight(value: string | null, total: string | null): str
   if (value === null || total === null || total === "0") {
     return null;
   }
-  return ratioPercent(value, total);
+  return percentOf(value, total, 6);
 }
 
 export function returnPercent(pnl: string | null, cost: string | null): string | null {
   if (pnl === null || cost === null || cost === "0") {
     return null;
   }
-  return ratioPercent(pnl, cost);
+  return percentOf(pnl, cost, 6);
 }
 
 /** Sum valued amounts and ignore missing ones. `None` only when every value is missing. */
@@ -57,35 +57,6 @@ export function sumValued(values: Array<string | null>): string | null {
     return null;
   }
   return total;
-}
-
-function ratioPercent(part: string, whole: string): string {
-  const scale = 6;
-  const numerator = toScaled(part, scale) * 100n * 10n ** BigInt(scale);
-  const denominator = toScaled(whole, scale);
-  if (denominator === 0n) {
-    return "0";
-  }
-  return fromScaled(numerator / denominator, scale);
-}
-
-function toScaled(value: string, scale: number): bigint {
-  const negative = value.startsWith("-");
-  const unsigned = negative ? value.slice(1) : value;
-  const [whole, fraction = ""] = unsigned.split(".");
-  const digits = `${whole}${fraction.padEnd(scale, "0").slice(0, scale)}`.replace(/^0+(?=\d)/, "") || "0";
-  const scaled = BigInt(digits);
-  return negative ? -scaled : scaled;
-}
-
-function fromScaled(value: bigint, scale: number): string {
-  const negative = value < 0n;
-  let digits = (negative ? -value : value).toString();
-  digits = digits.padStart(scale + 1, "0");
-  const whole = digits.slice(0, -scale).replace(/^0+(?=\d)/, "") || "0";
-  const fraction = digits.slice(-scale).replace(/0+$/, "");
-  const body = fraction.length > 0 ? `${whole}.${fraction}` : whole;
-  return negative && body !== "0" ? `-${body}` : body;
 }
 
 /**

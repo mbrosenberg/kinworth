@@ -314,6 +314,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1059,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "kinworth-app"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "chrono",
  "csv",
@@ -1070,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "kinworth-cli"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "chrono",
  "clap",
@@ -1080,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "kinworth-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1089,7 +1100,7 @@ dependencies = [
  "chrono-tz",
  "csv",
  "hex",
- "rand 0.9.5",
+ "rand 0.10.5",
  "rusqlite",
  "rust_decimal",
  "serde",
@@ -1102,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "kinworth-server"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "axum",
  "base64",
@@ -1114,7 +1125,7 @@ dependencies = [
  "jsonwebtoken",
  "kinworth-app",
  "kinworth-core",
- "rand 0.9.5",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "sha2",
@@ -1497,6 +1508,17 @@ checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
 dependencies = [
  "rand_chacha 0.9.0",
  "rand_core 0.9.5",
+]
+
+[[package]]
+name = "rand"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
+dependencies = [
+ "chacha20",
+ "getrandom 0.4.4",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2024,9 +2046,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",

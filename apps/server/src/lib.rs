@@ -58,9 +58,8 @@ pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Err
     backup::remove_leftovers(&config.db_path);
     if vault.is_unlocked() {
         if let Ok(refresh) = vault.refresh_ledger() {
-            if let Ok(conn) = refresh.lock() {
-                kinworth_core::set_snapshot_timezone(&conn, &config.snapshot.timezone)?;
-            }
+            let conn = vault::lock_ledger(&refresh);
+            kinworth_core::set_snapshot_timezone(&conn, &config.settings.snapshot_tz)?;
         }
     }
     let state = AppState {
@@ -68,7 +67,7 @@ pub fn state_from_config(config: &Config) -> Result<AppState, kinworth_core::Err
         sessions: Arc::new(auth::SessionStore::default()),
         login_limiter: Arc::new(auth::LoginLimiter::default()),
         static_dir: config.static_dir.clone(),
-        snapshot: config.snapshot.clone(),
+        snapshot: (&config.settings).into(),
         oidc_env: config.oidc.clone(),
         oidc_pending: Arc::new(oidc::OidcPendingStore::default()),
         runtime: Arc::new(std::sync::Mutex::new(RuntimeSettings::from_config(config))),
@@ -178,12 +177,7 @@ pub(crate) fn open_test_state(dir: &std::path::Path) -> AppState {
         bind: "127.0.0.1:0".parse().unwrap(),
         static_dir: dir.join("static"),
         setup_code: None,
-        refresh_interval: None,
-        snapshot: SnapshotSchedule {
-            enabled: true,
-            time: "22:30".to_string(),
-            timezone: "Europe/Zurich".to_string(),
-        },
+        settings: kinworth_core::AppSettings::default(),
         insecure_no_auth: true,
         oidc: None,
     })

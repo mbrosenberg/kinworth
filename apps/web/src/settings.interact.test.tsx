@@ -1,26 +1,11 @@
-import "./installTestDom";
+import { renderClient } from "./testRender";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { act, createElement } from "react";
-import { createRoot } from "react-dom/client";
 
 import type { AdminOpenBao, AdminSettings, AdminUser } from "./api";
 import { SettingsPage } from "./components/SettingsPage";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
-import { installTestDom } from "./installTestDom";
-import { ThemeProvider } from "./theme";
-
-async function renderClient(node: ReturnType<typeof createElement>) {
-  installTestDom();
-  const host = document.createElement("div");
-  document.body.appendChild(host);
-  const root = createRoot(host);
-  await act(async () => {
-    root.render(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-  });
-  return { host, root };
-}
 
 const users: AdminUser[] = [
   {
@@ -47,6 +32,7 @@ const openbao: AdminOpenBao = {
   autoUnlockedOnBoot: false,
   status: "unconfigured",
   statusMessage: "OpenBao is not configured",
+  vaultKeyMode: "local_password",
 };
 
 const settings: AdminSettings = {
@@ -74,6 +60,7 @@ describe("settings interactions", () => {
     const { host } = await renderClient(
       createElement(SettingsPage, {
         vaultUnlocked: true,
+        onKeySwitched: () => undefined,
         initialUsers: users,
         initialSettings: settings,
         initialOpenBao: openbao,
@@ -136,6 +123,7 @@ describe("settings interactions", () => {
       const { host } = await renderClient(
         createElement(SettingsPage, {
           vaultUnlocked: true,
+          onKeySwitched: () => undefined,
           initialUsers: users,
           initialSettings: {
             ...settings,
@@ -199,6 +187,7 @@ describe("settings interactions", () => {
     const { host } = await renderClient(
       createElement(SettingsPage, {
         vaultUnlocked: true,
+        onKeySwitched: () => undefined,
         initialUsers: users,
         initialSettings: settings,
         initialOpenBao: openbao,
@@ -238,6 +227,45 @@ describe("settings interactions", () => {
     assert.equal(host.querySelector("#sso-issuer"), null);
   });
 
+  it("replaces the key of another server in OpenBao only after a second question", async () => {
+    const sent: boolean[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const { overwriteKey } = JSON.parse(String(init?.body)) as { overwriteKey: boolean };
+      sent.push(overwriteKey);
+      return overwriteKey
+        ? jsonResponse({ ...openbao, enabled: true, status: "connected" })
+        : jsonResponse({ code: "openbao_key_exists", detail: "raw server text" }, 409);
+    }) as typeof fetch;
+    const { host } = await renderClient(
+      createElement(SettingsPage, {
+        vaultUnlocked: true,
+        initialUsers: users,
+        initialSettings: settings,
+        initialOpenBao: openbao,
+        onKeySwitched: () => undefined,
+      }),
+    );
+    const originalConfirm = window.confirm;
+    let mayOverwrite = false;
+    window.confirm = (question) => question !== de.settings.openbaoConfirmOverwrite || mayOverwrite;
+    try {
+      await click(host, de.settings.vault);
+      await click(host, de.settings.vaultSwitchToKms);
+      assert.deepEqual(sent, [false]);
+      assert.match(host.textContent ?? "", new RegExp(de.errors.openbao_key_exists));
+      assert.doesNotMatch(host.textContent ?? "", /raw server text/);
+
+      mayOverwrite = true;
+      await click(host, de.settings.vaultSwitchToKms);
+      assert.deepEqual(sent, [false, false, true]);
+      assert.match(host.textContent ?? "", new RegExp(de.settings.openbaoEnabled));
+    } finally {
+      globalThis.fetch = originalFetch;
+      window.confirm = originalConfirm;
+    }
+  });
+
   it("toggles AppRole and token fields and runs OpenBao actions", async () => {
     const calls: Array<{ url: string; method: string; body: string | null }> = [];
     const originalFetch = globalThis.fetch;
@@ -269,6 +297,7 @@ describe("settings interactions", () => {
       const { host } = await renderClient(
         createElement(SettingsPage, {
           vaultUnlocked: true,
+          onKeySwitched: () => undefined,
           initialUsers: users,
           initialSettings: settings,
           initialOpenBao: openbao,

@@ -1,11 +1,9 @@
-import "./installTestDom";
+import { renderClient } from "./testRender";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { createRoot } from "react-dom/client";
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { installTestDom } from "./installTestDom";
 
 import { ImportPanel } from "./components/ImportPanel";
 import { I18nProvider } from "./i18n";
@@ -86,6 +84,7 @@ function panel(props: {
         accounts,
         members,
         pending: false,
+        awaitingAccount: false,
         previewing: false,
         preview: props.preview ?? null,
         fileName: props.preview ? "sample.csv" : null,
@@ -101,17 +100,6 @@ function panel(props: {
 
 function renderMarkup(node: ReturnType<typeof createElement>): string {
   return renderToStaticMarkup(node);
-}
-
-async function renderClient(node: ReturnType<typeof createElement>) {
-  installTestDom();
-  const host = document.createElement("div");
-  document.body.appendChild(host);
-  const root = createRoot(host);
-  await act(async () => {
-    root.render(node);
-  });
-  return { host, root };
 }
 
 describe("CSV import preview", () => {

@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::crypto::{default_coingecko_id, list_crypto_holdings, CryptoHolding};
 use crate::currency::{crypto_instrument_id, normalize_crypto_symbol};
 use crate::error::{Error, Result};
-use crate::http::{get_retrying, MarketHttp};
+use crate::http::{get_ok, MarketHttp};
 use crate::pricing::{upsert_market_price, PriceQuote};
 use crate::yahoo::{parse_chart_close, YAHOO_SOURCE};
 
@@ -24,6 +24,14 @@ pub const COINGECKO_SOURCE: &str = "coingecko";
 pub const KRAKEN_SOURCE: &str = "kraken";
 /// Source stored for a Binance public ticker quote.
 pub const BINANCE_SOURCE: &str = "binance";
+
+/// Sources of automatic coin prices.
+pub(crate) const AUTOMATIC_CRYPTO_SOURCES: &[&str] = &[
+    COINGECKO_SOURCE,
+    KRAKEN_SOURCE,
+    BINANCE_SOURCE,
+    YAHOO_SOURCE,
+];
 
 const COINGECKO_PRICE_URL: &str = "https://api.coingecko.com/api/v3/simple/price";
 const KRAKEN_TICKER_URL: &str = "https://api.kraken.com/0/public/Ticker";
@@ -118,17 +126,6 @@ fn fetch_yahoo(
     let url = format!("{YAHOO_CHART_URL}/{symbol}-USD?interval=1d&range=5d");
     let body = get_ok(http, YAHOO_SOURCE, &url)?;
     parse_chart_close(instrument, &body)
-}
-
-fn get_ok(http: &impl MarketHttp, provider: &'static str, url: &str) -> Result<String> {
-    let response = get_retrying(http, url)?;
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider,
-            message: format!("HTTP {}", response.status),
-        });
-    }
-    Ok(response.body)
 }
 
 /// Parse CoinGecko `/simple/price` JSON.

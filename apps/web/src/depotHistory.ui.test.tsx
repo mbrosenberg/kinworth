@@ -1,21 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { AccountDrawer } from "./components/AccountDrawer";
 import { DepotHistoryPanel } from "./components/DepotHistoryPanel";
 import { Header } from "./components/Header";
 import { HistoryView } from "./components/HistoryView";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
 import { groupPillars, wealthTotals } from "./pillars";
-import { ThemeProvider } from "./theme";
+import { sampleAccount, sampleDashboard, sampleHolding, sampleMembers } from "./testData";
+import { render } from "./testMarkup";
 import { FREE_ASSETS_ACCOUNT, type Dashboard, type DepotHistory, type NetWorthSnapshot } from "./types";
-
-function render(node: ReturnType<typeof createElement>): string {
-  return renderToStaticMarkup(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-}
 
 function point(date: string, total: string): NetWorthSnapshot {
   return {
@@ -97,92 +92,42 @@ const historyProps = {
   onMarkMonthly: () => undefined,
 };
 
-function sampleDashboard(): Dashboard {
-  return {
-    scope: null,
+function testDashboard(): Dashboard {
+  return sampleDashboard({
     headline: {
-      cashBalanceChf: "0",
       investedCost: "50",
       cashPlusCost: "50",
       marketValue: "55",
       unrealizedPnl: "5",
       portfolioValue: "55",
-      realizedPnl: "0",
-      dividends: "0",
-      interest: "0",
       buys: "50",
-      sells: "0",
       transactionCount: 1,
-      fxCount: 0,
-      pricesComplete: true,
-      figuresIncomplete: false,
-      baseCurrency: "CHF",
-      cashLines: [],
-      cashTotalBase: "0",
       pricesAsOf: "2026-12-21",
       fxAsOf: "2026-12-21",
-      missingFx: false,
-      manualAssetsTotal: "0",
-      liabilitiesTotal: "0",
     },
     accounts: [
       {
-        key: FREE_ASSETS_ACCOUNT,
-        kind: "broker",
+        ...sampleAccount(FREE_ASSETS_ACCOUNT, "broker", "free_assets", 1, "55", "0"),
         name: "ETF",
-        cashBalanceChf: "0",
-        cashUpdatedAt: null,
         investedCost: "50",
-        marketValue: "55",
         unrealizedPnl: "5",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
         transactionCount: 1,
-        pricesComplete: true,
-        cashLines: [],
-        cashTotalBase: "0",
-        ownerId: 1,
         institution: "Broker Alpha",
-        category: "free_assets",
       },
     ],
     holdings: [
-      {
-        accountKey: FREE_ASSETS_ACCOUNT,
+      sampleHolding({
         isin: "TEST00000001",
         securityName: "Synthetic Equity",
         shares: "1",
-        costBasisChf: "50",
-        costBasis: "50",
-        realizedPnlChf: "0",
-        realizedPnl: "0",
-        dividendsChf: "0",
-        dividends: "0",
         price: "55",
-        priceCurrency: "CHF",
-        marketValue: "55",
-        unrealizedPnl: "5",
-        closed: false,
-        missingPrice: false,
-        missingFx: false,
-        figuresIncomplete: false,
         priceAsOf: "2026-12-21",
-        priceSource: "manual",
-        ownerId: 1,
-      },
+      }),
     ],
-    crypto: [],
-    manuals: [],
-    familyMembers: [
-      { id: 1, name: "Person A", kind: "person", sortOrder: 1 },
-      { id: 2, name: "Person B", kind: "person", sortOrder: 2 },
-    ],
-    owners: [],
+    familyMembers: sampleMembers().filter((member) => member.kind === "person"),
     hasTransactions: true,
-    unpricedOpenCount: 0,
     institutions: [],
-  };
+  });
 }
 
 describe("depot history view", () => {
@@ -286,7 +231,7 @@ describe("simplified wealth navigation", () => {
     const html = render(
       createElement(Header, {
         view: "wealth",
-        members: sampleDashboard().familyMembers,
+        members: testDashboard().familyMembers,
         personFilter: null,
         pendingRefresh: false,
         onView: () => undefined,
@@ -305,7 +250,7 @@ describe("simplified wealth navigation", () => {
     const html = render(
       createElement(Header, {
         view: "wealth",
-        members: sampleDashboard().familyMembers,
+        members: testDashboard().familyMembers,
         personFilter: null,
         pendingRefresh: false,
         lastMarketRefreshAt: "2026-06-10T06:15:00Z",
@@ -322,7 +267,7 @@ describe("simplified wealth navigation", () => {
   });
 
   it("shows a depot chart inside a brokerage account drawer", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     const row = groupPillars(dashboard)[0].investments[0];
     const html = render(
       createElement(AccountDrawer, {
@@ -440,7 +385,7 @@ describe("simplified wealth navigation", () => {
   });
 
   it("shows Pillar 2 annual values in a Pillar 2 account drawer", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     dashboard.accounts.push({
       key: "pension-cash",
       kind: "cash",
@@ -487,7 +432,7 @@ describe("simplified wealth navigation", () => {
   });
 
   it("shows stored annual values for a manual Pillar 2 item", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     dashboard.manuals = [
       {
         id: 1,

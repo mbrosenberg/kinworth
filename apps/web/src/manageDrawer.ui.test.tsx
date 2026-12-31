@@ -1,17 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { ManageDrawer } from "./components/ManageDrawer";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
-import { ThemeProvider } from "./theme";
+import { render } from "./testMarkup";
 import type { FamilyMember, ManualRow } from "./types";
-
-function render(node: ReturnType<typeof createElement>): string {
-  return renderToStaticMarkup(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-}
 
 const members: FamilyMember[] = [
   { id: 1, name: "Person A", kind: "person", sortOrder: 1 },
