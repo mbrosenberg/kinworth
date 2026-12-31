@@ -21,13 +21,13 @@ test.describe("mortgage calculator", () => {
 
     const views = page.getByRole("group", { name: "Ansicht", exact: true });
     await views.getByRole("button", { name: "Hypothek" }).click();
-    await expect(page.getByRole("heading", { name: "Hypothek", exact: true })).toBeVisible();
-    await expect(page.getByText("Was ist heute möglich?").first()).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Was können Sie sich leisten?" })).toBeVisible();
+    await expect(page.getByText("Womit wollen Sie kaufen?")).toBeVisible();
     await expect(page.getByText("Max. Kaufpreis heute")).toBeVisible();
     await expect(page.getByText("Wunsch-Kaufpreis prüfen")).toBeVisible();
     await expect(page.getByText("Zielkaufpreis")).toHaveCount(0);
     await page.getByText("Annahmen anpassen").click();
-    await expect(page.getByText("Max. Kaufpreis", { exact: true })).toBeVisible();
+    await expect(page.getByText("Max. Hypothek", { exact: true })).toBeVisible();
     await expect(page.getByText("Direktvergleich: Mit vs. ohne 2. Hypothek")).toHaveCount(0);
     const bodyText = await page.locator("body").innerText();
     expect(bodyText).not.toMatch(/\bNaN\b/);
@@ -56,7 +56,7 @@ test.describe("mortgage calculator", () => {
     await page.getByRole("button", { name: "Vorbezug" }).click();
     await expect(page.getByRole("button", { name: "Vorbezug" })).toHaveAttribute("aria-pressed", "true");
 
-    const liquidityReserve = page.getByLabel("Liquiditätsreserve (CHF)");
+    const liquidityReserve = page.getByLabel("Notgroschen behalten");
     await expect(liquidityReserve).toBeVisible();
     await expect(liquidityReserve).toHaveValue("0");
     await liquidityReserve.fill("10000");

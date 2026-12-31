@@ -15,6 +15,7 @@ import {
   type PersonCashflow,
   type PersonIncome,
   type RecurringExpenseView,
+  type RecurringSavingView,
 } from "./types";
 
 /** Two people and the joint owner. */
@@ -332,6 +333,26 @@ export function sampleExpense(
     monthlyBase,
     annualBase: String(Number(monthlyBase) * 12),
     missingFx: false,
+  };
+}
+
+/** A planned saving, owned by one member or split between several. */
+export function savingEntry(
+  id: number,
+  category: string,
+  monthlyBase: string,
+  ownerId: number | null,
+  shares: Record<number, string> = {},
+): RecurringSavingView {
+  return {
+    ...sampleExpense(id, `Saving ${id}`, category, monthlyBase, ownerId),
+    splits: Object.entries(shares).map(([memberId, amount]) => ({
+      memberId: Number(memberId),
+      amount,
+      monthlyNative: amount,
+      amountBase: amount,
+      monthlyBase: amount,
+    })),
   };
 }
 

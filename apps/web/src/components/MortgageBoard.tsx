@@ -1,7 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { useI18n, type Locale, type MessageKey } from "../i18n";
-import { formatAmount } from "../i18n/format";
+import { formatAmount, formatMonth } from "../i18n/format";
+import {
+  affordabilityPath,
+  MAX_AFFORDABLE_YEARS,
+  monthsUntilAffordable,
+  wealthAfterPurchase,
+} from "../lib/affordabilityPath";
 import {
   calculateMortgage,
   DEFAULT_MORTGAGE_ASSUMPTIONS,
@@ -18,12 +24,17 @@ import {
   writeMortgageAssumptions,
 } from "../mortgageAssumptions";
 import { readDesiredPurchasePrice, writeDesiredPurchasePrice } from "../mortgageDesiredPrice";
-import { mortgageInputsForScope } from "../mortgageInputs";
+import { mortgageInputsForScope, type MortgageScopeInputs } from "../mortgageInputs";
+import { monthlySavingForScope, type MonthlySaving } from "../savingPlan";
+import { todayLocalIso } from "../timezone";
 import type { CashflowView, Dashboard } from "../types";
+import { Chart, dateAxis } from "./Chart";
 import { NumberInput } from "./NumberInput";
 
 const EQUITY_COLOR = "var(--color-pine-fill)";
 const MORTGAGE_COLOR = "var(--color-muted)";
+const PATH_MONTHS = 60;
+const PRICE_STEP = 5_000;
 
 type PillTone = "ok" | "warn" | "bad";
 
@@ -74,6 +85,14 @@ export function MortgageBoard({
     () => evaluatePurchasePrice(scopeInputs, assumptions, checkedPrice),
     [scopeInputs, assumptions, checkedPrice],
   );
+  const saving = useMemo(
+    () => monthlySavingForScope(dashboard, cashflow, personFilter),
+    [dashboard, cashflow, personFilter],
+  );
+  const possibleIn = useMemo(
+    () => (scopeInputs.missingIncome ? null : monthsUntilAffordable(scopeInputs, assumptions, saving, checkedPrice)),
+    [scopeInputs, assumptions, saving, checkedPrice],
+  );
   const modified = !assumptionsAreDefault(assumptions);
 
   function updateDesiredPrice(price: number | null) {
@@ -110,22 +129,21 @@ export function MortgageBoard({
       {personFilter !== null ? <p className="text-xs text-muted">{t("mortgage.jointHint")}</p> : null}
 
       <div className="grid gap-4 lg:grid-cols-2">
-        <section className="rounded-[22px] border border-line bg-card p-4 sm:p-6">
-          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-muted">{t("mortgage.todayTitle")}</p>
-          <p className="mt-3 text-sm text-muted">{t("mortgage.maxPriceToday")}</p>
-          <p className="mt-2 font-serif text-4xl tracking-tight sm:text-5xl">
-            {t("mortgage.currency")} {formatWhole(locale, maxPrice)}
-          </p>
-          <p className="mt-2 text-sm text-muted">
-            {t("mortgage.limitedBy", { factor: limitingLabel(t, result.maxLtv.limitingFactor) })}
-          </p>
-        </section>
-
+        <TodayCard
+          scenario={result.maxLtv}
+          left={wealthAfterPurchase(scopeInputs, assumptions, result.maxLtv)}
+        />
+        <FundsCard inputs={scopeInputs} assumptions={assumptions} onChange={updateAssumptions} />
         <DesiredPriceCard
           price={checkedPrice}
+          maxPrice={maxPrice}
           scenario={desired}
+          left={wealthAfterPurchase(scopeInputs, assumptions, desired)}
+          possibleIn={possibleIn}
+          incomeKnown={!scopeInputs.missingIncome}
           onPrice={updateDesiredPrice}
         />
+        <PathCard inputs={scopeInputs} assumptions={assumptions} saving={saving} price={checkedPrice} />
       </div>
 
       <FinancingCard
@@ -163,13 +181,225 @@ export function MortgageBoard({
   );
 }
 
+/** The highest price today, what it is made of, and what it means for the household. */
+function TodayCard({ scenario, left }: { scenario: MortgageScenario; left: number }) {
+  const { t, locale } = useI18n();
+  const price = scenario.maxPurchasePrice;
+  const equityPct = price > 0 ? (scenario.equityInProperty / price) * 100 : 0;
+  return (
+    <section className="rounded-[22px] border border-line bg-card p-4 sm:p-6">
+      <p className="text-xs font-semibold uppercase tracking-[0.16em] text-muted">{t("mortgage.todayTitle")}</p>
+      <p className="mt-3 text-sm text-muted">{t("mortgage.maxPriceToday")}</p>
+      <p className="mt-2 font-serif text-4xl tracking-tight sm:text-5xl">
+        {t("mortgage.currency")} {formatWhole(locale, Math.floor(price))}
+      </p>
+      <p className="mt-2 text-sm text-muted">
+        {t("mortgage.limitedBy", { factor: limitingLabel(t, scenario.limitingFactor) })}
+      </p>
+      <PriceBar equityPct={equityPct} />
+      <dl className="mt-3 flex justify-between gap-3 text-sm">
+        <Figure label={t("mortgage.ownMoney")} value={scenario.equityInProperty} />
+        <Figure label={t("mortgage.mortgagePart")} value={scenario.mortgageTotal} right />
+      </dl>
+      <dl className="mt-4 grid grid-cols-2 gap-3 border-t border-line/70 pt-4 text-sm">
+        <Figure
+          label={t("mortgage.monthlyCost")}
+          value={scenario.realisticMonthly}
+          hint={t("mortgage.monthlyCostHint")}
+          large
+        />
+        <Figure label={t("mortgage.leftAfter")} value={left} hint={t("mortgage.leftAfterHint")} large />
+      </dl>
+    </section>
+  );
+}
+
+function PriceBar({ equityPct }: { equityPct: number }) {
+  return (
+    <div className="mt-4 flex h-4 overflow-hidden rounded-full bg-sand">
+      {equityPct > 0 ? <span className="h-full" style={{ width: `${equityPct}%`, background: EQUITY_COLOR }} /> : null}
+      {equityPct > 0 ? (
+        <span className="h-full" style={{ width: `${Math.max(0, 100 - equityPct)}%`, background: MORTGAGE_COLOR }} />
+      ) : null}
+    </div>
+  );
+}
+
+function Figure({
+  label,
+  value,
+  hint,
+  large = false,
+  right = false,
+}: {
+  label: string;
+  value: number;
+  hint?: string;
+  large?: boolean;
+  right?: boolean;
+}) {
+  const { t, locale } = useI18n();
+  return (
+    <div className={right ? "text-right" : undefined}>
+      <dt className="text-xs text-muted">{label}</dt>
+      <dd className={large ? "font-serif text-2xl tracking-tight" : "font-semibold"}>
+        {t("mortgage.currency")} {formatWhole(locale, value)}
+      </dd>
+      {hint ? <dd className="text-xs text-muted">{hint}</dd> : null}
+    </div>
+  );
+}
+
+/** Which money goes into the purchase. Every change recalculates the whole page. */
+function FundsCard({
+  inputs,
+  assumptions,
+  onChange,
+}: {
+  inputs: MortgageScopeInputs;
+  assumptions: MortgageAssumptions;
+  onChange: (patch: Partial<MortgageAssumptions>) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <section className="rounded-[22px] border border-line bg-card p-4 sm:p-6">
+      <h2 className="font-serif text-xl tracking-tight">{t("mortgage.fundsTitle")}</h2>
+      <dl className="mt-3 divide-y divide-line/70 text-sm">
+        <FundRow label={t("mortgage.fundsFree")} hint={t("mortgage.fundsFreeHint")} value={inputs.freeWealth} />
+        <FundRow
+          label={t("mortgage.pillar3a")}
+          hint={t("mortgage.fundsPillar3aHint")}
+          value={inputs.pillar3a}
+          toggle={
+            <Toggle
+              pressed={assumptions.includePillar3a}
+              label={t("mortgage.pillar3a")}
+              onToggle={() => onChange({ includePillar3a: !assumptions.includePillar3a })}
+            />
+          }
+        />
+        <FundRow
+          label={t("mortgage.pillar2")}
+          hint={t("mortgage.fundsPillar2Hint")}
+          value={inputs.pillar2}
+          toggle={
+            <Toggle
+              pressed={assumptions.includePillar2}
+              label={t("mortgage.pillar2")}
+              onToggle={() => onChange({ includePillar2: !assumptions.includePillar2 })}
+            />
+          }
+        />
+      </dl>
+      {assumptions.includePillar2 ? (
+        <div role="group" aria-label={t("mortgage.pillar2")} className="flex rounded-full bg-sand p-1">
+          <ScopeButton
+            pressed={assumptions.pillar2Mode === "withdrawal"}
+            label={t("mortgage.withdrawal")}
+            onClick={() => onChange({ pillar2Mode: "withdrawal" })}
+          />
+          <ScopeButton
+            pressed={assumptions.pillar2Mode === "pledge"}
+            label={t("mortgage.pledge")}
+            onClick={() => onChange({ pillar2Mode: "pledge" })}
+          />
+        </div>
+      ) : null}
+      <label className="mt-4 flex items-center justify-between gap-3 text-sm">
+        <span>{t("mortgage.liquidityReserve")}</span>
+        <span className="flex items-center gap-2">
+          <span className="text-muted">{t("mortgage.currency")}</span>
+          <NumberInput
+            className="w-32 text-right"
+            value={assumptions.liquidityReserve}
+            onChange={(value) => onChange({ liquidityReserve: value })}
+          />
+        </span>
+      </label>
+      <p className="mt-4 text-xs text-muted">{t("mortgage.taxHint")}</p>
+    </section>
+  );
+}
+
+/** The maximum price of the next years, next to the desired price. */
+function PathCard({
+  inputs,
+  assumptions,
+  saving,
+  price,
+}: {
+  inputs: MortgageScopeInputs;
+  assumptions: MortgageAssumptions;
+  saving: MonthlySaving;
+  price: number;
+}) {
+  const { t, locale } = useI18n();
+  const perMonth = saving.freeWealth + saving.pillar3a + saving.pillar2;
+  const path = useMemo(() => {
+    const points = affordabilityPath(inputs, assumptions, saving, PATH_MONTHS);
+    const today = todayLocalIso();
+    const dates = points.map((point) => monthAfter(today, point.month));
+    return { points, dates, values: points.map((point) => point.maxPrice), axis: dateAxis(locale, dates) };
+  }, [inputs, assumptions, saving, locale]);
+  const lines = useMemo(
+    () => [{ key: "desired", values: path.points.map(() => price), color: "var(--color-ink)", dashed: true }],
+    [path, price],
+  );
+  const amount = (value: number) => `${t("mortgage.currency")} ${formatWhole(locale, value)}`;
+  return (
+    <section className="min-w-0 rounded-[22px] border border-line bg-card p-4 sm:p-6">
+      <h2 className="font-serif text-xl tracking-tight">{t("mortgage.pathTitle")}</h2>
+      {perMonth > 0 && !inputs.missingIncome ? (
+        <>
+          <p className="mt-1 text-sm text-muted">
+            {t("mortgage.pathSaving", { value: formatWhole(locale, perMonth) })}
+          </p>
+          <Chart
+            compact
+            label={t("mortgage.pathTitle")}
+            values={path.values}
+            lines={lines}
+            positions={path.axis.positions}
+            ticks={path.axis.ticks}
+            reading={(index) => ({
+              title: formatMonth(locale, path.dates[index]),
+              rows: [
+                { label: t("mortgage.rowPrice"), value: amount(path.points[index].maxPrice) },
+                { label: t("mortgage.pathEquity"), value: amount(path.points[index].equity) },
+              ],
+            })}
+            legend={[
+              { label: t("mortgage.rowPrice"), color: "var(--color-pine)", kind: "line" },
+              { label: t("mortgage.pathDesired"), color: "var(--color-ink)", kind: "dashed" },
+            ]}
+          />
+        </>
+      ) : (
+        <p className="mt-2 text-sm text-muted">
+          {t(inputs.missingIncome ? "mortgage.missingIncome" : "mortgage.pathNoSaving")}
+        </p>
+      )}
+      {saving.incomplete ? <p className="mt-2 text-xs text-gold">{t("mortgage.pathIncomplete")}</p> : null}
+    </section>
+  );
+}
+
 function DesiredPriceCard({
   price,
+  maxPrice,
   scenario,
+  left,
+  possibleIn,
+  incomeKnown,
   onPrice,
 }: {
   price: number;
+  maxPrice: number;
   scenario: MortgageScenario;
+  left: number;
+  /** Months until the price is possible, or `null` when saving alone does not get there. */
+  possibleIn: number | null;
+  incomeKnown: boolean;
   /** `null` follows the maximum purchase price again. */
   onPrice: (value: number | null) => void;
 }) {
@@ -177,6 +407,13 @@ function DesiredPriceCard({
   const affordabilityPct = scenario.affordabilityRatio * 100;
   const [draft, setDraft] = useState(formatWhole(locale, price));
   const [editing, setEditing] = useState(false);
+  const slider = priceRange(maxPrice, price);
+  const possible =
+    possibleIn === null
+      ? t("mortgage.possibleNever", { years: String(MAX_AFFORDABLE_YEARS) })
+      : possibleIn === 0
+        ? t("mortgage.possibleToday")
+        : formatMonth(locale, monthAfter(todayLocalIso(), possibleIn));
   useEffect(() => {
     if (!editing) {
       setDraft(formatWhole(locale, price));
@@ -215,6 +452,16 @@ function DesiredPriceCard({
         />
         <span className="shrink-0 text-sm text-muted">{t("mortgage.desiredPrice")}</span>
       </label>
+      <input
+        type="range"
+        aria-label={t("mortgage.desiredPrice")}
+        min={slider.min}
+        max={slider.max}
+        step={PRICE_STEP}
+        value={price}
+        onChange={(event) => onPrice(Number(event.target.value))}
+        className="mt-4 w-full accent-pine-fill"
+      />
       <div className="mt-3 flex flex-wrap gap-2">
         <StatusPill
           tone={AFFORDABILITY_PILLS[scenario.affordability].tone}
@@ -235,6 +482,14 @@ function DesiredPriceCard({
           equity: formatWhole(locale, scenario.equityInProperty),
         })}
       </p>
+      <dl className="mt-4 grid gap-2 border-t border-line/70 pt-4 text-sm">
+        {incomeKnown ? <DetailRow label={t("mortgage.possibleFrom")} value={possible} /> : null}
+        <DetailRow
+          label={t("mortgage.monthlyCost")}
+          value={`${t("mortgage.currency")} ${formatWhole(locale, scenario.realisticMonthly)}`}
+        />
+        <DetailRow label={t("mortgage.leftAfter")} value={`${t("mortgage.currency")} ${formatWhole(locale, left)}`} />
+      </dl>
     </section>
   );
 }
@@ -247,7 +502,7 @@ function FinancingCard({
 }: {
   price: number;
   scenario: MortgageScenario;
-  inputs: ReturnType<typeof mortgageInputsForScope>;
+  inputs: MortgageScopeInputs;
   assumptions: MortgageAssumptions;
 }) {
   const { t, locale } = useI18n();
@@ -262,12 +517,7 @@ function FinancingCard({
           {t("mortgage.currency")} {formatWhole(locale, price)}
         </p>
       </div>
-      <div className="mt-4 flex h-4 overflow-hidden rounded-full bg-sand">
-        {equityPct > 0 ? <span className="h-full" style={{ width: `${equityPct}%`, background: EQUITY_COLOR }} /> : null}
-        {mortgagePct > 0 ? (
-          <span className="h-full" style={{ width: `${Math.max(0, 100 - equityPct)}%`, background: MORTGAGE_COLOR }} />
-        ) : null}
-      </div>
+      <PriceBar equityPct={equityPct} />
       <div className="mt-3 flex flex-wrap justify-between gap-2 text-sm">
         <p className="inline-flex items-center gap-2">
           <span className="h-2.5 w-2.5 rounded-full" style={{ background: EQUITY_COLOR }} />
@@ -309,7 +559,7 @@ function AssumptionsPanel({
   onChange,
   onReset,
 }: {
-  inputs: ReturnType<typeof mortgageInputsForScope>;
+  inputs: MortgageScopeInputs;
   assumptions: MortgageAssumptions;
   scenario: MortgageScenario;
   firstOnly: MortgageScenario;
@@ -321,56 +571,12 @@ function AssumptionsPanel({
   const { t, locale } = useI18n();
   return (
     <div className="mt-4 grid gap-4">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-sm text-muted">{t("mortgage.fromWealth")}</p>
-        {modified ? (
-          <button type="button" onClick={onReset} className="text-xs font-semibold text-pine underline">
-            {t("mortgage.reset")}
-          </button>
-        ) : null}
-      </div>
-      <dl className="grid gap-3 text-sm">
-        <FundRow label={t("mortgage.freeWealth")} value={inputs.freeWealth} />
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Toggle
-              pressed={assumptions.includePillar3a}
-              label={t("mortgage.pillar3a")}
-              onToggle={() => onChange({ includePillar3a: !assumptions.includePillar3a })}
-            />
-            <dt>{t("mortgage.pillar3a")}</dt>
-          </div>
-          <dd>
-            {t("mortgage.currency")} {formatMoneySafe(locale, inputs.pillar3a)}
-          </dd>
-        </div>
-        <div className="grid gap-2">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Toggle
-                pressed={assumptions.includePillar2}
-                label={t("mortgage.pillar2")}
-                onToggle={() => onChange({ includePillar2: !assumptions.includePillar2 })}
-              />
-              <dt>{t("mortgage.pillar2")}</dt>
-            </div>
-            <dd>
-              {t("mortgage.currency")} {formatMoneySafe(locale, inputs.pillar2)}
-            </dd>
-          </div>
-          <div role="group" aria-label={t("mortgage.pillar2")} className="flex rounded-full bg-sand p-1">
-            <ScopeButton
-              pressed={assumptions.pillar2Mode === "withdrawal"}
-              label={t("mortgage.withdrawal")}
-              onClick={() => onChange({ pillar2Mode: "withdrawal" })}
-            />
-            <ScopeButton
-              pressed={assumptions.pillar2Mode === "pledge"}
-              label={t("mortgage.pledge")}
-              onClick={() => onChange({ pillar2Mode: "pledge" })}
-            />
-          </div>
-        </div>
+      {modified ? (
+        <button type="button" onClick={onReset} className="justify-self-end text-xs font-semibold text-pine underline">
+          {t("mortgage.reset")}
+        </button>
+      ) : null}
+      <dl className="text-sm">
         <FundRow label={t("mortgage.income")} value={inputs.grossAnnualIncome} />
       </dl>
       <div className="grid grid-cols-2 gap-2">
@@ -378,11 +584,6 @@ function AssumptionsPanel({
           label={t("mortgage.sideCosts")}
           value={assumptions.sideCostRate * 100}
           onChange={(value) => onChange({ sideCostRate: value / 100 })}
-        />
-        <NumberField
-          label={t("mortgage.liquidityReserve")}
-          value={assumptions.liquidityReserve}
-          onChange={(value) => onChange({ liquidityReserve: value })}
         />
         <NumberField
           label={t("mortgage.marketRate")}
@@ -410,7 +611,6 @@ function AssumptionsPanel({
           onChange={(value) => onChange({ withdrawalTaxRate: value / 100 })}
         />
       </div>
-      <p className="text-xs text-muted">{t("mortgage.taxHint")}</p>
       <dl className="grid gap-2 rounded-2xl bg-sand/40 p-3 text-sm">
         <DetailRow label={t("mortgage.kpiMortgage")} value={`${t("mortgage.currency")} ${formatMoneySafe(locale, scenario.mortgageTotal)}`} />
         <DetailRow
@@ -433,7 +633,7 @@ function AssumptionsPanel({
 
 function equitySources(
   scenario: MortgageScenario,
-  inputs: ReturnType<typeof mortgageInputsForScope>,
+  inputs: MortgageScopeInputs,
   assumptions: MortgageAssumptions,
   t: (key: MessageKey, vars?: Record<string, string>) => string,
   locale: Locale,
@@ -485,12 +685,28 @@ function StatusPill({ tone, label }: { tone: PillTone; label: string }) {
   );
 }
 
-function FundRow({ label, value }: { label: string; value: number }) {
+function FundRow({
+  label,
+  hint,
+  value,
+  toggle,
+}: {
+  label: string;
+  hint?: string;
+  value: number;
+  toggle?: ReactNode;
+}) {
   const { t, locale } = useI18n();
   return (
-    <div className="flex items-center justify-between gap-3">
-      <dt>{label}</dt>
-      <dd>
+    <div className="flex items-center justify-between gap-3 py-3">
+      <div className="flex items-center gap-3">
+        {toggle}
+        <dt>
+          {label}
+          {hint ? <span className="block text-xs text-muted">{hint}</span> : null}
+        </dt>
+      </div>
+      <dd className="whitespace-nowrap">
         {t("mortgage.currency")} {formatMoneySafe(locale, value)}
       </dd>
     </div>
@@ -522,13 +738,16 @@ function Toggle({
       aria-checked={pressed}
       aria-label={label}
       onClick={onToggle}
-      className={`relative h-6 w-10 rounded-full transition ${pressed ? "bg-pine-fill" : "bg-sand"}`}
+      className="inline-flex shrink-0 items-center justify-center"
     >
-      <span
-        className={`absolute top-0.5 h-5 w-5 rounded-full bg-card shadow-sm transition ${
-          pressed ? "left-4" : "left-0.5"
-        }`}
-      />
+      {/* Touch screens give every button a larger area, so the switch itself is drawn inside. */}
+      <span className={`relative block h-6 w-10 rounded-full transition ${pressed ? "bg-pine-fill" : "bg-line"}`}>
+        <span
+          className={`absolute top-0.5 h-5 w-5 rounded-full bg-card shadow-sm transition ${
+            pressed ? "left-[18px]" : "left-0.5"
+          }`}
+        />
+      </span>
     </button>
   );
 }
@@ -571,6 +790,22 @@ function ScopeButton({
       {label}
     </button>
   );
+}
+
+/** Slider range around the maximum price that always holds the chosen price. */
+function priceRange(maxPrice: number, price: number): { min: number; max: number } {
+  const round = 50_000;
+  const top = maxPrice > 0 ? maxPrice * 1.5 : 1_500_000;
+  return {
+    min: Math.floor(Math.min(maxPrice * 0.5, price) / round) * round,
+    max: Math.ceil(Math.max(top, price) / round) * round,
+  };
+}
+
+/** First day of the month that lies some months after a day. */
+function monthAfter(isoDate: string, months: number): string {
+  const [year, month] = isoDate.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1 + months, 1)).toISOString().slice(0, 10);
 }
 
 function limitingLabel(t: (key: MessageKey) => string, factor: LimitingFactor): string {
