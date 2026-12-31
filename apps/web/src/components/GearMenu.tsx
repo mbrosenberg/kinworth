@@ -3,7 +3,7 @@ import { useId, useState } from "react";
 import { useI18n } from "../i18n";
 import { ROLE_LABELS } from "../roles";
 import type { SessionUser } from "../runtime";
-import { formatZurichClock } from "../timezone";
+import { formatZurichClock, formatZurichDay } from "../timezone";
 import { LanguageToggle } from "./LanguageToggle";
 import { ThemeToggle } from "./ThemeToggle";
 import { useDismissableMenu } from "./useDismissableMenu";
@@ -34,11 +34,10 @@ export function GearMenu({
   user?: SessionUser | null;
   defaultOpen?: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   const rootRef = useDismissableMenu(open, () => setOpen(false));
   const menuId = useId();
-  const time = lastMarketRefreshAt ? formatZurichClock(lastMarketRefreshAt) : null;
   const shortName = shortDisplayName(user);
   const initials = initialsFor(user);
 
@@ -92,7 +91,12 @@ export function GearMenu({
           </div>
           <p className="flex items-center gap-2 text-sm font-semibold text-ink">
             <span className={`h-2 w-2 rounded-full ${quotesLive ? "bg-pine-fill" : "bg-gold"}`} />
-            {time ? t("header.quotesLive", { time }) : t("header.quotesMissing")}
+            {lastMarketRefreshAt
+              ? t("header.quotesUpdated", {
+                  day: formatZurichDay(locale, lastMarketRefreshAt),
+                  time: formatZurichClock(lastMarketRefreshAt),
+                })
+              : t("header.quotesMissing")}
           </p>
           {onRefresh ? (
             <button

@@ -1,5 +1,6 @@
 /** Persist adjustable mortgage calculator assumptions in localStorage. */
 
+import { defaultStorage } from "./browserStorage";
 import {
   DEFAULT_MORTGAGE_ASSUMPTIONS,
   mergeAssumptions,
@@ -53,12 +54,4 @@ export function assumptionsAreDefault(assumptions: MortgageAssumptions): boolean
     assumptions.amortizationYears === DEFAULT_MORTGAGE_ASSUMPTIONS.amortizationYears &&
     assumptions.firstMortgageCeiling === DEFAULT_MORTGAGE_ASSUMPTIONS.firstMortgageCeiling
   );
-}
-
-function defaultStorage(): Storage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
 }

@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::currency::normalize_currency;
 use crate::error::{Error, Result};
-use crate::http::{get_retrying, MarketHttp};
+use crate::http::{get_ok, get_retrying, MarketHttp};
 use crate::pricing::{FxQuote, FxRateProvider};
 
 /// Frankfurter latest-rates URL. `providers=ecb` keeps the source official.
@@ -102,31 +102,13 @@ fn fetch_daily_table(http: &impl MarketHttp) -> Result<DailyFxTable> {
 }
 
 fn fetch_frankfurter(http: &impl MarketHttp) -> Result<DailyFxTable> {
-    let response = get_retrying(http, FRANKFURTER_LATEST_URL)?;
-    if response.status == 429 {
-        return Err(Error::Provider {
-            provider: FRANKFURTER_SOURCE,
-            message: "rate limited".to_string(),
-        });
-    }
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider: FRANKFURTER_SOURCE,
-            message: format!("HTTP {}", response.status),
-        });
-    }
-    parse_frankfurter_json(&response.body)
+    let body =
+        get_retrying(http, FRANKFURTER_LATEST_URL)?.ok_body_or_rate_limited(FRANKFURTER_SOURCE)?;
+    parse_frankfurter_json(&body)
 }
 
 fn fetch_ecb_xml(http: &impl MarketHttp) -> Result<DailyFxTable> {
-    let response = get_retrying(http, ECB_DAILY_XML_URL)?;
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider: ECB_SOURCE,
-            message: format!("HTTP {}", response.status),
-        });
-    }
-    parse_ecb_xml(&response.body)
+    parse_ecb_xml(&get_ok(http, ECB_SOURCE, ECB_DAILY_XML_URL)?)
 }
 
 /// Parse a Frankfurter `latest` payload. Rates are quote units per 1 EUR.

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{Client, Event};
 use crate::error::{ApiError, ApiResult};
 
-use super::{current_user, with_ledger, AppState, MAX_CSV_BYTES};
+use super::{blocking, current_user, with_ledger, with_refresh_ledger, AppState, MAX_CSV_BYTES};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,27 +90,13 @@ pub(super) async fn refresh_depot_history(
     Query(query): Query<DepotHistoryParams>,
 ) -> ApiResult<Json<kinworth_app::DepotHistoryView>> {
     let request = depot_history_request(query)?;
-    let report = tokio::task::spawn_blocking(move || {
-        if !state.vault.is_unlocked() {
-            return Err(CommandError::new("locked", "the ledger is locked"));
-        }
-        let ledger = state
-            .vault
-            .refresh_ledger()
-            .map_err(|err| CommandError::new("locked", err.to_string()))?;
-        let conn = ledger
-            .lock()
-            .map_err(|_| CommandError::new("database", "refresh lock poisoned"))?;
-        refresh_depot_history_view(&conn, &kinworth_core::UreqHttp::new(), request)
+    let report = blocking("depot history refresh failed", move || {
+        with_refresh_ledger(&state, |conn| {
+            refresh_depot_history_view(conn, &kinworth_core::UreqHttp::new(), request)
+        })
+        .map_err(ApiError::from)
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("depot history refresh failed: {err}"),
-        )
-    })??;
+    .await?;
     Ok(Json(report))
 }
 

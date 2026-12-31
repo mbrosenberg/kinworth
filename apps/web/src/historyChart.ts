@@ -109,7 +109,7 @@ export function rangeDelta(points: WealthPoint[]): { amount: string; percent: st
   const from = known[0].snapshotDate;
   const first = known[0].totalNetWorth;
   const last = known[known.length - 1].totalNetWorth;
-  const amount = addDecimal(last, negate(first));
+  const amount = subtractDecimal(last, first);
   const start = Number(first);
   if (!Number.isFinite(start) || start === 0) {
     return { amount, percent: "0", from };
@@ -120,10 +120,6 @@ export function rangeDelta(points: WealthPoint[]): { amount: string; percent: st
 
 export function monthlyCheckins(points: NetWorthSnapshot[]): NetWorthSnapshot[] {
   return points.filter((point) => point.isMonthlyCheckin);
-}
-
-function negate(value: string): string {
-  return value.startsWith("-") ? value.slice(1) : value === "0" ? "0" : `-${value}`;
 }
 
 function parseDate(isoDate: string): Date {

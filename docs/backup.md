@@ -2,7 +2,7 @@
 
 A backup has two parts that belong together: the encrypted ledger `kinworth.db` and the key file `kinworth.key.json`. Without the key file, not even the right password opens the ledger. Keep a copy on another device, and store the recovery key somewhere else.
 
-With [OpenBao](openbao.md) the key is not in the backup. Back up OpenBao as well, and read [Restore with OpenBao](#restore-with-openbao).
+With [OpenBao](openbao.md) the server needs the key that is stored there. Back up OpenBao as well, and read [Restore with OpenBao](#restore-with-openbao).
 
 ## Download a backup
 
@@ -120,6 +120,23 @@ The server needs `kinworth.openbao.json` to know that the key is in OpenBao.
 
 - **The archive**, downloaded or automatic, contains this file without the credentials. Before you start the server, add the one that belongs to `"auth_mode"` to the file: `"secret_id"` for `approle`, or `"token"` for `token`.
 - **The backup script** leaves the file out because it holds credentials. Keep a copy of it in a safe place, for example in your password manager, and put it back with the other files.
+
+If the server had a household password before it used OpenBao, the last one and its recovery key still open every backup. To sign in with it, leave `kinworth.openbao.json` out of what you restore, and delete the one in the data folder before you start the server. Otherwise the server still waits for OpenBao and refuses the password. As a service:
+
+```bash
+sudo rm -f /var/lib/kinworth/kinworth.openbao.json
+```
+
+With Docker:
+
+```bash
+docker run --rm --user root \
+  --volumes-from "$(docker compose ps -aq kinworth)" \
+  debian:bookworm-slim \
+  rm -f /data/kinworth.openbao.json
+```
+
+The OpenBao variables in the environment can stay. Without this file they do not switch OpenBao on.
 
 ## Go back to an earlier version
 

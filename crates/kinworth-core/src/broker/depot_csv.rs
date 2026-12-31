@@ -1,11 +1,12 @@
 use std::io::Cursor;
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate, Utc};
 use csv::StringRecord;
 use rust_decimal::Decimal;
 
 use crate::broker::{BrokerProfile, ParsedStatement, SkippedRow, StatementParser};
 use crate::csv_text::restore_csv_text;
+use crate::db_util::has_plausible_year;
 use crate::decimal_util::parse_localized_decimal;
 use crate::error::{row_error, Error, Result};
 use crate::model::{NormalizedTransaction, TransactionKind};
@@ -152,6 +153,12 @@ fn parse_record(line: u64, record: &StringRecord) -> Result<ParsedRow> {
             ),
         )
     })?;
+    if is_in_the_future(trade_date) {
+        return Err(row_error(
+            line,
+            format!("the date '{trade_date}' is in the future"),
+        ));
+    }
     let currency = require_currency(line, "currency", field(record, 2))?;
     let price = require_positive(line, "price", field(record, 3))?;
     let shares = optional_positive(line, "shares", field(record, 4))?;
@@ -240,6 +247,16 @@ fn field(record: &StringRecord, index: usize) -> &str {
 }
 
 fn parse_date(raw: &str) -> Option<NaiveDate> {
+    parse_calendar_date(raw).filter(|date| has_plausible_year(*date))
+}
+
+/// The parser does not know the time zone of the ledger. A date is only in the
+/// future when no place on earth has reached it yet.
+fn is_in_the_future(date: NaiveDate) -> bool {
+    date > Utc::now().date_naive() + Days::new(1)
+}
+
+fn parse_calendar_date(raw: &str) -> Option<NaiveDate> {
     if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
         return Some(date);
     }
@@ -482,6 +499,21 @@ date;type;currency;price;shares;amount;taxes;fees;isin;value;value currency;secu
 
         let date_err = parse("2024/01/01,Buy,CHF,1,1,1,,,IE00SYNTH001,1,CHF,Sample\n").unwrap_err();
         assert!(date_err.to_string().contains("unsupported date"));
+
+        for year in ["24", "0024", "1899"] {
+            let row = format!("{year}-01-01,Buy,CHF,1,1,1,,,IE00SYNTH001,1,CHF,Sample\n");
+            let year_err = parse(&row).unwrap_err();
+            assert!(year_err.to_string().contains("unsupported date"));
+        }
+        let today = Utc::now().date_naive();
+        let on = |date: NaiveDate| {
+            parse(&format!(
+                "{date},Buy,CHF,1,1,1,,,IE00SYNTH001,1,CHF,Sample\n"
+            ))
+        };
+        assert!(on(today).is_ok());
+        let future_err = on(today + Days::new(2)).unwrap_err();
+        assert!(future_err.to_string().contains("in the future"));
 
         let isin_err = parse("2024-01-01,Buy,CHF,1,1,1,,,,1,CHF,Sample\n").unwrap_err();
         assert!(isin_err.to_string().contains("require an ISIN"));

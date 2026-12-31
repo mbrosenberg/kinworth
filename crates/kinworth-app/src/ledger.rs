@@ -3,15 +3,13 @@
 //! Account arguments are the stored keys (`Freies` and `3a`). Visible labels
 //! are chosen in the interface translations, not here.
 
-use std::path::Path;
-
 use chrono::NaiveDate;
 use kinworth_core::{
     account_accepts_import, canonical_decimal, create_account, create_cash_account,
     create_crypto_holding, create_family_member, create_institution, create_manual_item,
     crypto_instrument_id, delete_account, delete_cash_account, delete_crypto_holding,
     delete_family_member, delete_institution, delete_isin_alias, delete_manual_item,
-    delete_pillar2_entry, get_cash_balance, get_ledger_account, get_position_detail, import_bytes,
+    delete_pillar2_entry, get_ledger_account, get_position_detail, import_bytes,
     import_history_csv, last_household_snapshot, last_import_at, list_crypto_holdings,
     list_family_members, list_institutions, list_isin_aliases, list_ledger_accounts,
     list_manual_items, list_net_worth_history_for_scope, list_pillar2_entries,
@@ -24,7 +22,7 @@ use kinworth_core::{
     AccountInput, AccountUpdate, Connection, CryptoHolding, CryptoHoldingInput, DeleteImpact,
     DepotCsvParser, Error, FamilyMember, ImportOutcome, ImportPreview, Institution, IsinAlias,
     LedgerAccount, ManualItem, ManualItemInput, NetWorthSnapshot, Pillar2AnnualEntry,
-    PositionDetail, PositionQuery, SnapshotRecordOptions, UreqHttp, BROKER_ACCOUNT_KIND,
+    PositionDetail, PositionQuery, RefreshMode, SnapshotRecordOptions, BROKER_ACCOUNT_KIND,
     CRYPTO_ACCOUNT_KIND, SNAPSHOT_SOURCE_MANUAL,
 };
 use kinworth_core::{
@@ -136,12 +134,10 @@ impl CommandError {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CashView {
-    pub account_key: String,
-    pub amount_chf: String,
-    pub updated_at: Option<String>,
+impl From<Error> for CommandError {
+    fn from(err: Error) -> Self {
+        Self::from_ledger(err)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -324,55 +320,6 @@ pub struct CryptoHoldingView {
     pub institution: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PositionLedgerView {
-    pub trade_date: String,
-    pub kind: String,
-    pub quantity: Option<String>,
-    pub price: String,
-    pub fees: Option<String>,
-    pub amount: String,
-    pub currency: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PositionDetailView {
-    pub kind: String,
-    pub name: String,
-    pub instrument: String,
-    pub account_key: String,
-    pub account_name: String,
-    pub native_currency: String,
-    pub quantity: String,
-    pub avg_cost_native: Option<String>,
-    pub avg_cost_base: Option<String>,
-    pub cost_basis_native: Option<String>,
-    pub cost_basis_base: Option<String>,
-    pub price: Option<String>,
-    pub price_date: Option<String>,
-    pub price_source: Option<String>,
-    pub fx_rate: Option<String>,
-    pub fx_pair: Option<String>,
-    pub market_value_native: Option<String>,
-    pub market_value_base: Option<String>,
-    pub unrealized_pnl: Option<String>,
-    pub unrealized_pnl_pct: Option<String>,
-    pub realized_pnl: Option<String>,
-    pub dividends: Option<String>,
-    pub portfolio_weight_pct: Option<String>,
-    pub missing_price: bool,
-    pub missing_fx: bool,
-    pub figures_incomplete: bool,
-    pub editable: bool,
-    pub ticker: Option<String>,
-    pub listing_exchange: Option<String>,
-    pub listing_currency: Option<String>,
-    pub listing_source: Option<String>,
-    pub transactions: Vec<PositionLedgerView>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualPriceView {
@@ -488,36 +435,13 @@ pub fn load_dashboard(
     build_dashboard(conn, scope.as_deref()).map_err(snapshot_error)
 }
 
-pub fn read_cash(conn: &Connection, account_key: &str) -> Result<CashView, CommandError> {
-    let key = require_account(account_key)?;
-    let balance = get_cash_balance(conn, key).map_err(CommandError::from_ledger)?;
-    Ok(CashView {
-        account_key: balance.account_label,
-        amount_chf: canonical_decimal(balance.amount_chf),
-        updated_at: balance.updated_at,
-    })
-}
-
-pub fn apply_cash(
-    conn: &Connection,
-    account_key: &str,
-    amount: &str,
-) -> Result<CashView, CommandError> {
-    let saved = apply_account_cash(conn, account_key, "CHF", amount)?;
-    Ok(CashView {
-        account_key: saved.account_key,
-        amount_chf: saved.amount,
-        updated_at: Some(saved.updated_at),
-    })
-}
-
 pub fn apply_account_cash(
     conn: &Connection,
     account_key: &str,
     currency: &str,
     amount: &str,
 ) -> Result<CashLineView, CommandError> {
-    let today = snapshot_today(conn).map_err(CommandError::from_ledger)?;
+    let today = snapshot_today(conn)?;
     write_cash_on(conn, account_key, currency, amount, today)
 }
 
@@ -529,7 +453,7 @@ pub fn upsert_cash_entry_view(
     valid_from: &str,
     amount: &str,
 ) -> Result<CashLineView, CommandError> {
-    let day = parse_iso_date(valid_from).map_err(CommandError::from_ledger)?;
+    let day = parse_iso_date(valid_from)?;
     write_cash_on(conn, account_key, currency, amount, day)
 }
 
@@ -540,8 +464,8 @@ pub fn delete_cash_entry_view(
     valid_from: &str,
 ) -> Result<(), CommandError> {
     let key = require_account(account_key)?;
-    let day = parse_iso_date(valid_from).map_err(CommandError::from_ledger)?;
-    delete_account_cash_entry(conn, key, currency, day).map_err(CommandError::from_ledger)
+    let day = parse_iso_date(valid_from)?;
+    delete_account_cash_entry(conn, key, currency, day).map_err(Into::into)
 }
 
 fn write_cash_on(
@@ -553,15 +477,14 @@ fn write_cash_on(
 ) -> Result<CashLineView, CommandError> {
     let key = require_account(account_key)?;
     let parsed = parse_amount(amount)?;
-    let account = get_ledger_account(conn, key).map_err(CommandError::from_ledger)?;
+    let account = get_ledger_account(conn, key)?;
     if account.kind == CRYPTO_ACCOUNT_KIND {
         return Err(CommandError::new(
             "invalid_account",
             "crypto wallets hold coins, not cash balances",
         ));
     }
-    let balance =
-        set_account_cash_on(conn, key, currency, parsed, day).map_err(CommandError::from_ledger)?;
+    let balance = set_account_cash_on(conn, key, currency, parsed, day)?;
     Ok(CashLineView {
         account_key: balance.account_label,
         currency: balance.currency,
@@ -574,10 +497,9 @@ pub fn list_history_view(
     conn: &Connection,
     owner_id: Option<i64>,
 ) -> Result<Vec<NetWorthSnapshotView>, CommandError> {
-    let snapshots =
-        list_net_worth_history_for_scope(conn, owner_id).map_err(CommandError::from_ledger)?;
+    let snapshots = list_net_worth_history_for_scope(conn, owner_id)?;
     merge_pillar2_annual_history(conn, owner_id, snapshots)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
         .map(|rows| rows.into_iter().map(snapshot_view).collect())
 }
 
@@ -601,7 +523,7 @@ pub fn list_pillar2_entry_views(
     account_key: &str,
 ) -> Result<Vec<Pillar2EntryView>, CommandError> {
     list_pillar2_entries(conn, account_key)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
         .map(|rows| rows.into_iter().map(pillar2_entry_view).collect())
 }
 
@@ -612,7 +534,7 @@ pub fn upsert_pillar2_entry_view(
     value_chf: &str,
 ) -> Result<Pillar2EntryView, CommandError> {
     upsert_pillar2_entry(conn, account_key, year, value_chf)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
         .map(pillar2_entry_view)
 }
 
@@ -621,7 +543,7 @@ pub fn delete_pillar2_entry_view(
     account_key: &str,
     year: i32,
 ) -> Result<(), CommandError> {
-    delete_pillar2_entry(conn, account_key, year).map_err(CommandError::from_ledger)
+    delete_pillar2_entry(conn, account_key, year).map_err(Into::into)
 }
 
 fn pillar2_entry_view(entry: Pillar2AnnualEntry) -> Pillar2EntryView {
@@ -645,10 +567,6 @@ pub fn parse_history_owner(raw: Option<&str>) -> Result<Option<i64>, CommandErro
     })
 }
 
-pub fn record_snapshot_view(conn: &Connection) -> Result<NetWorthSnapshotView, CommandError> {
-    record_snapshot_view_with(conn, SnapshotRequest::default())
-}
-
 pub fn record_snapshot_view_with(
     conn: &Connection,
     request: SnapshotRequest,
@@ -662,14 +580,14 @@ pub fn record_snapshot_view_with(
         },
     )
     .map(snapshot_view)
-    .map_err(CommandError::from_ledger)
+    .map_err(Into::into)
 }
 
 pub fn import_history_csv_view(
     conn: &Connection,
     csv: &str,
 ) -> Result<HistoryImportView, CommandError> {
-    let outcome = import_history_csv(conn, csv).map_err(CommandError::from_ledger)?;
+    let outcome = import_history_csv(conn, csv)?;
     Ok(HistoryImportView {
         imported: outcome.imported,
         skipped: outcome.skipped,
@@ -677,11 +595,11 @@ pub fn import_history_csv_view(
 }
 
 pub fn last_history_stamp_view(conn: &Connection) -> Result<LastSnapshotView, CommandError> {
-    let stamp = last_household_snapshot(conn).map_err(CommandError::from_ledger)?;
+    let stamp = last_household_snapshot(conn)?;
     Ok(LastSnapshotView {
         last_snapshot_date: stamp.as_ref().map(|item| item.snapshot_date.to_string()),
         last_snapshot_at: stamp.map(|item| item.recorded_at),
-        last_import_at: last_import_at(conn).map_err(CommandError::from_ledger)?,
+        last_import_at: last_import_at(conn)?,
     })
 }
 
@@ -695,8 +613,7 @@ pub fn set_instrument_ticker_view(
         &input.symbol,
         input.exchange.as_deref(),
         input.currency.as_deref(),
-    )
-    .map_err(CommandError::from_ledger)?;
+    )?;
     Ok(ListingView {
         isin: listing.isin,
         exchange: listing.exchange,
@@ -710,16 +627,12 @@ pub fn set_instrument_ticker_view(
 /// Refresh listings, prices, and FX rates over the network.
 ///
 /// The fetches are slow. Pass a connection that no request handler waits on.
-pub fn refresh_prices_view(conn: &Connection) -> Result<RefreshView, CommandError> {
-    refresh_prices_view_with(conn, &UreqHttp::new())
-}
-
-/// [`refresh_prices_view`] with a caller-supplied HTTP client.
 pub fn refresh_prices_view_with(
     conn: &Connection,
     http: &impl MarketHttp,
+    mode: RefreshMode,
 ) -> Result<RefreshView, CommandError> {
-    let report = refresh_market_data(conn, http).map_err(CommandError::from_ledger)?;
+    let report = refresh_market_data(conn, http, mode)?;
     // Depot history uses the same refresh. A provider miss keeps the previous cache.
     let _ = kinworth_core::refresh_historical_market(conn, http);
     Ok(RefreshView {
@@ -759,7 +672,7 @@ pub fn create_cash_account_view(
     conn: &Connection,
     name: &str,
 ) -> Result<CashAccountView, CommandError> {
-    let account = create_cash_account(conn, name).map_err(CommandError::from_ledger)?;
+    let account = create_cash_account(conn, name)?;
     Ok(cash_account_view(account))
 }
 
@@ -776,8 +689,7 @@ pub fn create_account_view(
             owner_id: input.owner_id,
             institution: input.institution,
         },
-    )
-    .map_err(CommandError::from_ledger)?;
+    )?;
     Ok(ledger_account_view(account))
 }
 
@@ -795,14 +707,13 @@ pub fn update_account_view(
             owner_id: input.owner_id,
             institution: input.institution,
         },
-    )
-    .map_err(CommandError::from_ledger)?;
+    )?;
     Ok(ledger_account_view(account))
 }
 
 pub fn list_account_views(conn: &Connection) -> Result<Vec<LedgerAccountView>, CommandError> {
     list_ledger_accounts(conn)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
         .map(|rows| rows.into_iter().map(ledger_account_view).collect())
 }
 
@@ -811,13 +722,12 @@ pub fn rename_cash_account_view(
     account_key: &str,
     name: &str,
 ) -> Result<CashAccountView, CommandError> {
-    let account =
-        rename_cash_account(conn, account_key, name).map_err(CommandError::from_ledger)?;
+    let account = rename_cash_account(conn, account_key, name)?;
     Ok(cash_account_view(account))
 }
 
 pub fn delete_cash_account_view(conn: &Connection, account_key: &str) -> Result<(), CommandError> {
-    delete_cash_account(conn, account_key).map_err(CommandError::from_ledger)
+    delete_cash_account(conn, account_key).map_err(Into::into)
 }
 
 pub fn delete_account_view(
@@ -826,7 +736,7 @@ pub fn delete_account_view(
 ) -> Result<DeleteImpactView, CommandError> {
     delete_account(conn, account_key)
         .map(delete_impact_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn preview_account_delete_view(
@@ -835,12 +745,12 @@ pub fn preview_account_delete_view(
 ) -> Result<DeleteImpactView, CommandError> {
     preview_account_delete(conn, account_key)
         .map(delete_impact_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn list_institution_views(conn: &Connection) -> Result<Vec<InstitutionView>, CommandError> {
     list_institutions(conn)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
         .map(|rows| rows.into_iter().map(institution_view).collect())
 }
 
@@ -850,7 +760,7 @@ pub fn create_institution_view(
 ) -> Result<InstitutionView, CommandError> {
     create_institution(conn, name)
         .map(institution_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn rename_institution_view(
@@ -860,7 +770,7 @@ pub fn rename_institution_view(
 ) -> Result<InstitutionView, CommandError> {
     rename_institution(conn, id, name)
         .map(institution_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn preview_institution_delete_view(
@@ -869,7 +779,7 @@ pub fn preview_institution_delete_view(
 ) -> Result<DeleteImpactView, CommandError> {
     preview_institution_delete(conn, id)
         .map(delete_impact_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn delete_institution_view(
@@ -878,12 +788,12 @@ pub fn delete_institution_view(
 ) -> Result<DeleteImpactView, CommandError> {
     delete_institution(conn, id)
         .map(delete_impact_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn list_crypto_views(conn: &Connection) -> Result<Vec<CryptoHoldingView>, CommandError> {
     list_crypto_holdings(conn)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
         .map(|rows| rows.into_iter().map(crypto_view).collect())
 }
 
@@ -891,8 +801,7 @@ pub fn create_crypto_view(
     conn: &Connection,
     input: CryptoInputView,
 ) -> Result<CryptoHoldingView, CommandError> {
-    let holding = create_crypto_holding(conn, parse_crypto_input(input)?)
-        .map_err(CommandError::from_ledger)?;
+    let holding = create_crypto_holding(conn, parse_crypto_input(input)?)?;
     Ok(crypto_view(holding))
 }
 
@@ -901,13 +810,12 @@ pub fn update_crypto_view(
     id: i64,
     input: CryptoInputView,
 ) -> Result<CryptoHoldingView, CommandError> {
-    let holding = update_crypto_holding(conn, id, parse_crypto_input(input)?)
-        .map_err(CommandError::from_ledger)?;
+    let holding = update_crypto_holding(conn, id, parse_crypto_input(input)?)?;
     Ok(crypto_view(holding))
 }
 
 pub fn delete_crypto_view(conn: &Connection, id: i64) -> Result<(), CommandError> {
-    delete_crypto_holding(conn, id).map_err(CommandError::from_ledger)
+    delete_crypto_holding(conn, id).map_err(Into::into)
 }
 
 pub fn set_crypto_price_view(
@@ -918,9 +826,8 @@ pub fn set_crypto_price_view(
     date: &str,
 ) -> Result<(), CommandError> {
     let parsed = parse_amount(price)?;
-    let instrument = crypto_instrument_id(symbol).map_err(CommandError::from_ledger)?;
-    set_manual_price(conn, &instrument, date, parsed, currency, None)
-        .map_err(CommandError::from_ledger)?;
+    let instrument = crypto_instrument_id(symbol)?;
+    set_manual_price(conn, &instrument, date, parsed, currency, None)?;
     Ok(())
 }
 
@@ -943,8 +850,7 @@ pub fn set_manual_price_view(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| CommandError::new("invalid_isin", "missing instrument"))?;
     let parsed = parse_amount(&input.price)?;
-    set_manual_price(conn, isin, &input.date, parsed, &input.currency, None)
-        .map_err(CommandError::from_ledger)?;
+    set_manual_price(conn, isin, &input.date, parsed, &input.currency, None)?;
     Ok(())
 }
 
@@ -967,17 +873,17 @@ pub fn clear_manual_price_view(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let instrument = match (symbol, isin) {
-        (Some(symbol), _) => crypto_instrument_id(symbol).map_err(CommandError::from_ledger)?,
+        (Some(symbol), _) => crypto_instrument_id(symbol)?,
         (None, Some(isin)) => isin.to_string(),
         (None, None) => return Err(CommandError::new("invalid_isin", "missing instrument")),
     };
-    clear_manual_price(conn, &instrument).map_err(CommandError::from_ledger)?;
+    clear_manual_price(conn, &instrument)?;
     Ok(())
 }
 
 pub fn list_isin_alias_views(conn: &Connection) -> Result<Vec<IsinAliasView>, CommandError> {
     list_isin_aliases(conn)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
         .map(|rows| rows.into_iter().map(alias_view).collect())
 }
 
@@ -992,11 +898,11 @@ pub fn upsert_isin_alias_view(
         input.note.as_deref(),
     )
     .map(alias_view)
-    .map_err(CommandError::from_ledger)
+    .map_err(Into::into)
 }
 
 pub fn delete_isin_alias_view(conn: &Connection, from_isin: &str) -> Result<(), CommandError> {
-    delete_isin_alias(conn, from_isin).map_err(CommandError::from_ledger)
+    delete_isin_alias(conn, from_isin).map_err(Into::into)
 }
 
 fn alias_view(alias: IsinAlias) -> IsinAliasView {
@@ -1013,8 +919,8 @@ pub fn position_detail_view(
     kind: String,
     account_key: String,
     instrument: String,
-) -> Result<PositionDetailView, CommandError> {
-    let detail = get_position_detail(
+) -> Result<PositionDetail, CommandError> {
+    get_position_detail(
         conn,
         &PositionQuery {
             kind,
@@ -1022,27 +928,7 @@ pub fn position_detail_view(
             instrument,
         },
     )
-    .map_err(CommandError::from_ledger)?;
-    Ok(position_view(detail))
-}
-
-pub fn import_csv_file(
-    conn: &mut Connection,
-    account_key: &str,
-    path: &str,
-) -> Result<ImportReport, CommandError> {
-    let key = require_broker_account(conn, account_key)?;
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(CommandError::new("empty_path", "empty path"));
-    }
-    let bytes = std::fs::read(trimmed)
-        .map_err(|err| CommandError::new("unreadable_file", err.to_string()))?;
-    let source_name = Path::new(trimmed)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_string);
-    import_csv_bytes(conn, &key, source_name.as_deref(), &bytes)
+    .map_err(Into::into)
 }
 
 pub fn import_csv_bytes(
@@ -1056,8 +942,7 @@ pub fn import_csv_bytes(
         return Err(CommandError::new("empty_path", "empty csv"));
     }
     let parser = DepotCsvParser;
-    let outcome =
-        import_bytes(conn, &parser, &key, source_name, bytes).map_err(CommandError::from_ledger)?;
+    let outcome = import_bytes(conn, &parser, &key, source_name, bytes)?;
     if outcome.inserted > 0 || outcome.parsed > 0 {
         let _ = record_snapshot_if_complete(conn);
         let _ = mark_today_monthly_checkin(conn, None);
@@ -1074,8 +959,7 @@ pub fn preview_csv_bytes(
     if bytes.is_empty() {
         return Err(CommandError::new("empty_path", "empty csv"));
     }
-    let preview = preview_import_bytes(conn, &DepotCsvParser, &key, bytes)
-        .map_err(CommandError::from_ledger)?;
+    let preview = preview_import_bytes(conn, &DepotCsvParser, &key, bytes)?;
     Ok(preview_view(preview))
 }
 
@@ -1181,7 +1065,7 @@ fn require_broker_account(conn: &Connection, account_key: &str) -> Result<String
             "only depots can receive a statement import",
         )),
         Err(_) => {
-            if account_accepts_import(conn, trimmed).map_err(CommandError::from_ledger)? {
+            if account_accepts_import(conn, trimmed)? {
                 Ok(trimmed.to_string())
             } else {
                 Err(CommandError::new("invalid_account", "unknown account key"))
@@ -1226,55 +1110,6 @@ fn crypto_view(holding: CryptoHolding) -> CryptoHoldingView {
     }
 }
 
-fn position_view(detail: PositionDetail) -> PositionDetailView {
-    PositionDetailView {
-        kind: detail.kind,
-        name: detail.name,
-        instrument: detail.instrument,
-        account_key: detail.account_key,
-        account_name: detail.account_name,
-        native_currency: detail.native_currency,
-        quantity: detail.quantity,
-        avg_cost_native: detail.avg_cost_native,
-        avg_cost_base: detail.avg_cost_base,
-        cost_basis_native: detail.cost_basis_native,
-        cost_basis_base: detail.cost_basis_base,
-        price: detail.price,
-        price_date: detail.price_date,
-        price_source: detail.price_source,
-        fx_rate: detail.fx_rate,
-        fx_pair: detail.fx_pair,
-        market_value_native: detail.market_value_native,
-        market_value_base: detail.market_value_base,
-        unrealized_pnl: detail.unrealized_pnl,
-        unrealized_pnl_pct: detail.unrealized_pnl_pct,
-        realized_pnl: detail.realized_pnl,
-        dividends: detail.dividends,
-        portfolio_weight_pct: detail.portfolio_weight_pct,
-        missing_price: detail.missing_price,
-        missing_fx: detail.missing_fx,
-        figures_incomplete: detail.figures_incomplete,
-        editable: detail.editable,
-        ticker: detail.ticker,
-        listing_exchange: detail.listing_exchange,
-        listing_currency: detail.listing_currency,
-        listing_source: detail.listing_source,
-        transactions: detail
-            .transactions
-            .into_iter()
-            .map(|row| PositionLedgerView {
-                trade_date: row.trade_date,
-                kind: row.kind,
-                quantity: row.quantity,
-                price: row.price,
-                fees: row.fees,
-                amount: row.amount,
-                currency: row.currency,
-            })
-            .collect(),
-    }
-}
-
 pub(crate) fn parse_amount(raw: &str) -> Result<Decimal, CommandError> {
     if raw.trim().is_empty() {
         return Err(CommandError::new("invalid_amount", "empty amount"));
@@ -1312,6 +1147,17 @@ pub struct FamilyMemberView {
     pub name: String,
     pub kind: String,
     pub sort_order: i64,
+}
+
+impl From<FamilyMember> for FamilyMemberView {
+    fn from(member: FamilyMember) -> Self {
+        Self {
+            id: member.id,
+            name: member.name,
+            kind: member.kind,
+            sort_order: member.sort_order,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1366,8 +1212,8 @@ pub struct CryptoOwnerInput {
 
 pub fn list_family_member_views(conn: &Connection) -> Result<Vec<FamilyMemberView>, CommandError> {
     list_family_members(conn)
-        .map_err(CommandError::from_ledger)
-        .map(|rows| rows.into_iter().map(member_view).collect())
+        .map_err(Into::into)
+        .map(|rows| rows.into_iter().map(Into::into).collect())
 }
 
 pub fn create_family_member_view(
@@ -1375,8 +1221,8 @@ pub fn create_family_member_view(
     name: &str,
 ) -> Result<FamilyMemberView, CommandError> {
     create_family_member(conn, name)
-        .map(member_view)
-        .map_err(CommandError::from_ledger)
+        .map(Into::into)
+        .map_err(Into::into)
 }
 
 pub fn rename_family_member_view(
@@ -1385,12 +1231,12 @@ pub fn rename_family_member_view(
     name: &str,
 ) -> Result<FamilyMemberView, CommandError> {
     rename_family_member(conn, id, name)
-        .map(member_view)
-        .map_err(CommandError::from_ledger)
+        .map(Into::into)
+        .map_err(Into::into)
 }
 
 pub fn delete_family_member_view(conn: &Connection, id: i64) -> Result<(), CommandError> {
-    delete_family_member(conn, id).map_err(CommandError::from_ledger)
+    delete_family_member(conn, id).map_err(Into::into)
 }
 
 pub fn set_account_owner_view(
@@ -1398,7 +1244,7 @@ pub fn set_account_owner_view(
     account_key: &str,
     owner_id: i64,
 ) -> Result<(), CommandError> {
-    set_account_owner(conn, account_key, owner_id).map_err(CommandError::from_ledger)
+    set_account_owner(conn, account_key, owner_id).map_err(Into::into)
 }
 
 pub fn set_crypto_owner_view(
@@ -1406,12 +1252,12 @@ pub fn set_crypto_owner_view(
     id: i64,
     owner_id: i64,
 ) -> Result<(), CommandError> {
-    set_crypto_owner(conn, id, owner_id).map_err(CommandError::from_ledger)
+    set_crypto_owner(conn, id, owner_id).map_err(Into::into)
 }
 
 pub fn list_manual_item_views(conn: &Connection) -> Result<Vec<ManualItemView>, CommandError> {
     list_manual_items(conn)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
         .map(|rows| rows.into_iter().map(manual_view).collect())
 }
 
@@ -1421,7 +1267,7 @@ pub fn create_manual_item_view(
 ) -> Result<ManualItemView, CommandError> {
     create_manual_item(conn, parse_manual_input(input)?)
         .map(manual_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn update_manual_item_view(
@@ -1431,11 +1277,11 @@ pub fn update_manual_item_view(
 ) -> Result<ManualItemView, CommandError> {
     update_manual_item(conn, id, parse_manual_input(input)?)
         .map(manual_view)
-        .map_err(CommandError::from_ledger)
+        .map_err(Into::into)
 }
 
 pub fn delete_manual_item_view(conn: &Connection, id: i64) -> Result<(), CommandError> {
-    delete_manual_item(conn, id).map_err(CommandError::from_ledger)
+    delete_manual_item(conn, id).map_err(Into::into)
 }
 
 fn parse_manual_input(input: ManualItemInputView) -> Result<ManualItemInput, CommandError> {
@@ -1449,15 +1295,6 @@ fn parse_manual_input(input: ManualItemInputView) -> Result<ManualItemInput, Com
         notes: input.notes,
         institution: input.institution,
     })
-}
-
-fn member_view(member: FamilyMember) -> FamilyMemberView {
-    FamilyMemberView {
-        id: member.id,
-        name: member.name,
-        kind: member.kind,
-        sort_order: member.sort_order,
-    }
 }
 
 fn manual_view(item: ManualItem) -> ManualItemView {
@@ -1569,11 +1406,12 @@ fn snapshot_error(err: SnapshotError) -> CommandError {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::str::FromStr;
 
     use super::*;
     use crate::{FREE_ASSETS_ACCOUNT, PILLAR_3A_ACCOUNT};
-    use kinworth_core::open_in_memory;
+    use kinworth_core::{get_cash_balance, open_in_memory};
 
     fn ready() -> Connection {
         let conn = open_in_memory().unwrap();
@@ -1605,17 +1443,20 @@ mod tests {
     #[test]
     fn cash_round_trip_accepts_a_comma_decimal() {
         let conn = ready();
-        let saved = apply_cash(&conn, FREE_ASSETS_ACCOUNT, " 1 500,50 ").unwrap();
-        assert_eq!(saved.amount_chf, "1500.5");
-        assert!(saved.updated_at.is_some());
-        let read = read_cash(&conn, FREE_ASSETS_ACCOUNT).unwrap();
-        assert_eq!(read, saved);
+        let saved = apply_account_cash(&conn, FREE_ASSETS_ACCOUNT, "CHF", " 1 500,50 ").unwrap();
+        assert_eq!(saved.amount, "1500.5");
+        let read = get_cash_balance(&conn, FREE_ASSETS_ACCOUNT).unwrap();
+        assert_eq!(read.account_label, saved.account_key);
+        assert_eq!(canonical_decimal(read.amount_chf), saved.amount);
+        assert_eq!(read.updated_at, Some(saved.updated_at));
         assert_eq!(
-            apply_cash(&conn, "other", "1").unwrap_err().code,
+            apply_account_cash(&conn, "other", "CHF", "1")
+                .unwrap_err()
+                .code,
             "unknown_account"
         );
         assert_eq!(
-            apply_cash(&conn, PILLAR_3A_ACCOUNT, "abc")
+            apply_account_cash(&conn, PILLAR_3A_ACCOUNT, "CHF", "abc")
                 .unwrap_err()
                 .code,
             "invalid_amount"
@@ -1625,20 +1466,19 @@ mod tests {
     #[test]
     fn import_is_tagged_and_repeat_imports_do_not_change_cash() {
         let mut conn = ready();
-        apply_cash(&conn, PILLAR_3A_ACCOUNT, "25").unwrap();
+        apply_account_cash(&conn, PILLAR_3A_ACCOUNT, "CHF", "25").unwrap();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../kinworth-core/tests/fixtures/synthetic_depot.csv");
-        let path = path.to_str().unwrap();
-        let first = import_csv_file(&mut conn, PILLAR_3A_ACCOUNT, path).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let first = import_csv_bytes(&mut conn, PILLAR_3A_ACCOUNT, None, &bytes).unwrap();
         assert!(first.inserted > 0);
         assert_eq!(first.inserted + first.duplicates_skipped, first.parsed);
         assert_eq!(first.account_key, PILLAR_3A_ACCOUNT);
-        let second = import_csv_file(&mut conn, PILLAR_3A_ACCOUNT, path).unwrap();
+        let second = import_csv_bytes(&mut conn, PILLAR_3A_ACCOUNT, None, &bytes).unwrap();
         assert_eq!(second.inserted, 0);
         assert_eq!(second.duplicates_skipped, first.parsed);
-        let preview_bytes = std::fs::read(path).unwrap();
         let before_preview = kinworth_core::list_transactions(&conn).unwrap().len();
-        let preview = preview_csv_bytes(&conn, PILLAR_3A_ACCOUNT, &preview_bytes).unwrap();
+        let preview = preview_csv_bytes(&conn, PILLAR_3A_ACCOUNT, &bytes).unwrap();
         assert_eq!(
             kinworth_core::list_transactions(&conn).unwrap().len(),
             before_preview
@@ -1647,8 +1487,10 @@ mod tests {
         assert_eq!(preview.duplicate_rows, first.parsed);
         assert_eq!(preview.broker_profile, "Kinworth CSV");
         assert_eq!(
-            read_cash(&conn, PILLAR_3A_ACCOUNT).unwrap().amount_chf,
-            "25"
+            get_cash_balance(&conn, PILLAR_3A_ACCOUNT)
+                .unwrap()
+                .amount_chf,
+            Decimal::from(25)
         );
         let dashboard = build_dashboard(&conn, Some(PILLAR_3A_ACCOUNT)).unwrap();
         assert!(dashboard
@@ -1696,7 +1538,7 @@ mod tests {
         assert_eq!(usd.currency, "USD");
         assert_eq!(usd.amount, "40");
         apply_account_cash(&conn, FREE_ASSETS_ACCOUNT, "EUR", "10").unwrap();
-        apply_cash(&conn, FREE_ASSETS_ACCOUNT, "100").unwrap();
+        apply_account_cash(&conn, FREE_ASSETS_ACCOUNT, "CHF", "100").unwrap();
         let dashboard = build_dashboard(&conn, Some(FREE_ASSETS_ACCOUNT)).unwrap();
         assert_eq!(dashboard.headline.base_currency, "CHF");
         assert_eq!(dashboard.headline.cash_balance_chf, "100");
@@ -1721,20 +1563,17 @@ mod tests {
     }
 
     #[test]
-    fn import_rejects_an_empty_path_and_a_bad_file() {
+    fn import_rejects_an_empty_and_a_bad_file() {
         let mut conn = ready();
         assert_eq!(
-            import_csv_file(&mut conn, FREE_ASSETS_ACCOUNT, "  ")
+            import_csv_bytes(&mut conn, FREE_ASSETS_ACCOUNT, None, b"")
                 .unwrap_err()
                 .code,
             "empty_path"
         );
-        let path = std::env::temp_dir().join("kinworth-not-a-statement.csv");
-        std::fs::write(&path, b"not,a,statement\n").unwrap();
-        let err =
-            import_csv_file(&mut conn, FREE_ASSETS_ACCOUNT, path.to_str().unwrap()).unwrap_err();
+        let err = import_csv_bytes(&mut conn, FREE_ASSETS_ACCOUNT, None, b"not,a,statement\n")
+            .unwrap_err();
         assert_eq!(err.code, "invalid_csv");
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1917,8 +1756,8 @@ date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,secu
     #[test]
     fn snapshot_and_ticker_round_trip() {
         let conn = ready();
-        apply_cash(&conn, FREE_ASSETS_ACCOUNT, "1000").unwrap();
-        let recorded = record_snapshot_view(&conn).unwrap();
+        apply_account_cash(&conn, FREE_ASSETS_ACCOUNT, "CHF", "1000").unwrap();
+        let recorded = record_snapshot_view_with(&conn, SnapshotRequest::default()).unwrap();
         assert_eq!(recorded.total_net_worth, "1000");
         assert_eq!(recorded.cash_total, "1000");
         assert_eq!(list_history_view(&conn, None).unwrap().len(), 1);

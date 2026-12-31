@@ -14,6 +14,7 @@ import {
 } from "../pillars";
 import type { Dashboard, DepotHistory, DepotHistoryQuery, FamilyMember } from "../types";
 import { DepotHistoryPanel } from "./DepotHistoryPanel";
+import { IconButton } from "./HubParts";
 import { HubPillar2Years, showsPillar2Years } from "./HubPillar2Years";
 import { Money } from "./Money";
 import { OverlaySheet } from "./OverlaySheet";
@@ -77,7 +78,10 @@ export function AccountDrawer({
   const positions = accountPositions(dashboard, row);
   const account = dashboard.accounts.find((item) => item.key === row.accountKey && item.kind !== "crypto") ?? null;
   const showDepotChart = row.kind === "broker" && row.bucket === "investments";
-  const showPillar2 = row.pillar === "pillar2";
+  const pillar2Entries = account?.pillar2Entries ?? [];
+  // The positions make up the value of a depot. An older yearly value there counts on top, so it can only be deleted.
+  const pillar2Depot = account?.kind === "broker";
+  const showPillar2 = row.pillar === "pillar2" && (!pillar2Depot || pillar2Entries.length > 0);
   const manualPillar2 =
     row.kind === "manual" && row.manualId !== undefined
       ? (dashboard.manuals ?? []).find((item) => item.id === row.manualId) ?? null
@@ -202,7 +206,7 @@ export function AccountDrawer({
             ) : null}
             {showPillar2 ? (
               <div className="mt-4 rounded-2xl border border-line bg-sand/40 p-4">
-                {account && onSavePillar2Entry && onDeletePillar2Entry && (showsPillar2Years(account) || account.category === "pillar2") ? (
+                {account && onSavePillar2Entry && onDeletePillar2Entry && showsPillar2Years(account) ? (
                   <HubPillar2Years
                     account={account}
                     pending={pendingPillar2}
@@ -212,16 +216,31 @@ export function AccountDrawer({
                 ) : (
                   <>
                     <p className="text-sm font-semibold">{t("accountDrawer.pillar2Years")}</p>
-                    {account && (account.pillar2Entries ?? []).length > 0 ? (
+                    {pillar2Depot ? (
+                      <p className="mt-1 text-sm text-clay">
+                        {t("accountDrawer.pillar2DepotHint")}
+                        {onDeletePillar2Entry ? ` ${t("accountDrawer.pillar2DepotDelete")}` : null}
+                      </p>
+                    ) : null}
+                    {account && pillar2Entries.length > 0 ? (
                       <ol className="mt-2 space-y-1">
-                        {[...(account.pillar2Entries ?? [])]
+                        {[...pillar2Entries]
                           .sort((left, right) => left.year - right.year)
                           .map((entry) => (
-                            <li key={entry.year} className="flex justify-between text-sm">
+                            <li key={entry.year} className="flex items-center justify-between gap-2 text-sm">
                               <span>{entry.year}</span>
-                              <span>
+                              <span className="ml-auto">
                                 {formatMoney(locale, entry.valueChf)} {dashboard.headline.baseCurrency}
                               </span>
+                              {pillar2Depot && onDeletePillar2Entry ? (
+                                <IconButton
+                                  label={t("hub.pillar2Delete", { year: String(entry.year) })}
+                                  danger
+                                  onClick={() => onDeletePillar2Entry(account.key, entry.year)}
+                                >
+                                  ×
+                                </IconButton>
+                              ) : null}
                             </li>
                           ))}
                       </ol>

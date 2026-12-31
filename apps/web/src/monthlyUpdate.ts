@@ -21,9 +21,15 @@ export type MonthlyEntry =
 /** Saves all entries. Resolves to false when something could not be saved. */
 export type SaveMonthlyUpdate = (entries: MonthlyEntry[]) => Promise<boolean>;
 
-/** The fields to fill in, with one field per currency an account holds. */
+/**
+ * The fields to fill in, with one field per currency an account holds. A depot
+ * has none, because its positions make up its value.
+ */
 export function monthlyRows(accounts: AccountSnapshot[]): MonthlyRow[] {
   return accounts.flatMap((account): MonthlyRow[] => {
+    if (account.kind === "broker") {
+      return [];
+    }
     if (account.category === "pillar2") {
       const year = account.latestPillar2Year ?? undefined;
       const entry = account.pillar2Entries?.find((item) => item.year === year);
@@ -38,7 +44,7 @@ export function monthlyRows(accounts: AccountSnapshot[]): MonthlyRow[] {
         },
       ];
     }
-    if (account.kind !== "cash" && (account.cashLines.length === 0 || account.kind === "broker")) {
+    if (account.kind !== "cash" && account.cashLines.length === 0) {
       return [];
     }
     const lines = account.cashLines.length > 0 ? account.cashLines : [{ currency: "CHF", amount: "0" }];

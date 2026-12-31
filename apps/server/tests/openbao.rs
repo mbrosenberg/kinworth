@@ -2,183 +2,13 @@
 
 mod common;
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-
-use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use common::openbao::*;
 use common::*;
 use kinworth_server::{try_auto_unlock, Vault, VaultState};
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
 
 const MEMBER_PASSWORD: &str = "member-secret-1";
-const ROLE_ID: &str = "role-kinworth";
-const SECRET_ID: &str = "approle-secret-id";
-const ROOT_TOKEN: &str = "s.kinworth-token";
-const CLIENT_TOKEN: &str = "s.ephemeral-client";
-
-#[derive(Clone)]
-struct MockBao {
-    inner: Arc<Mutex<MockState>>,
-}
-
-struct MockState {
-    sealed: bool,
-    initialized: bool,
-    refuse_delete: bool,
-    secrets: HashMap<String, StoredSecret>,
-}
-
-/// Fields and version of a KV v2 secret.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct StoredSecret {
-    fields: serde_json::Map<String, Value>,
-    version: u64,
-}
-
-async fn start_mock(sealed: bool) -> (String, MockBao) {
-    let mock = MockBao {
-        inner: Arc::new(Mutex::new(MockState {
-            sealed,
-            initialized: true,
-            refuse_delete: false,
-            secrets: HashMap::new(),
-        })),
-    };
-    let router = Router::new()
-        .route("/v1/sys/health", get(mock_health))
-        .route("/v1/auth/approle/login", post(mock_approle))
-        .route("/v1/auth/token/lookup-self", get(mock_lookup))
-        .route(
-            "/v1/secret/data/kinworth/vault-key",
-            get(mock_read).post(mock_write),
-        )
-        .route(
-            "/v1/secret/metadata/kinworth/vault-key",
-            axum::routing::delete(mock_delete),
-        )
-        .with_state(mock.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    (format!("http://{addr}"), mock)
-}
-
-async fn mock_health(State(mock): State<MockBao>) -> (StatusCode, Json<Value>) {
-    let state = mock.inner.lock().unwrap();
-    if !state.initialized {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({ "initialized": false, "sealed": true })),
-        );
-    }
-    if state.sealed {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "initialized": true, "sealed": true })),
-        );
-    }
-    (
-        StatusCode::OK,
-        Json(json!({ "initialized": true, "sealed": false, "standby": false })),
-    )
-}
-
-async fn mock_approle(
-    State(_mock): State<MockBao>,
-    Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    if body["role_id"] == ROLE_ID && body["secret_id"] == SECRET_ID {
-        (
-            StatusCode::OK,
-            Json(json!({ "auth": { "client_token": CLIENT_TOKEN } })),
-        )
-    } else {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "errors": ["invalid role or secret"] })),
-        )
-    }
-}
-
-fn token_ok(headers: &axum::http::HeaderMap) -> bool {
-    headers
-        .get("X-Vault-Token")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|token| token == CLIENT_TOKEN || token == ROOT_TOKEN)
-}
-
-async fn mock_lookup(headers: axum::http::HeaderMap) -> StatusCode {
-    if token_ok(&headers) {
-        StatusCode::OK
-    } else {
-        StatusCode::FORBIDDEN
-    }
-}
-
-async fn mock_read(
-    State(mock): State<MockBao>,
-    headers: axum::http::HeaderMap,
-) -> (StatusCode, Json<Value>) {
-    if !token_ok(&headers) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "errors": ["denied"] })));
-    }
-    let state = mock.inner.lock().unwrap();
-    match state.secrets.get("kinworth/vault-key") {
-        Some(value) => (
-            StatusCode::OK,
-            Json(json!({ "data": {
-                "data": value.fields,
-                "metadata": { "version": value.version }
-            } })),
-        ),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "errors": [] }))),
-    }
-}
-
-async fn mock_write(
-    State(mock): State<MockBao>,
-    headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    if !token_ok(&headers) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "errors": ["denied"] })));
-    }
-    let Some(fields) = body["data"].as_object().cloned() else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "errors": [] })));
-    };
-    let mut state = mock.inner.lock().unwrap();
-    let secret = state
-        .secrets
-        .entry("kinworth/vault-key".to_string())
-        .or_default();
-    if body.pointer("/options/cas") != Some(&json!(secret.version)) {
-        let reason = "check-and-set parameter did not match the current version";
-        return (StatusCode::BAD_REQUEST, Json(json!({ "errors": [reason] })));
-    }
-    secret.fields = fields;
-    secret.version += 1;
-    (StatusCode::OK, Json(json!({ "data": {} })))
-}
-
-async fn mock_delete(State(mock): State<MockBao>, headers: axum::http::HeaderMap) -> StatusCode {
-    if !token_ok(&headers) {
-        return StatusCode::FORBIDDEN;
-    }
-    let mut state = mock.inner.lock().unwrap();
-    if state.refuse_delete {
-        return StatusCode::FORBIDDEN;
-    }
-    state.secrets.remove("kinworth/vault-key");
-    StatusCode::NO_CONTENT
-}
-
 fn disable_body() -> Value {
     json!({
         "force": true,
@@ -313,6 +143,61 @@ async fn other_secrets_at_the_same_path_stay() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(stored().fields, platform);
     assert_eq!(stored().version, 5);
+}
+
+#[tokio::test]
+async fn the_key_of_another_server_stays_unless_the_user_confirms() {
+    let (address, mock) = start_mock(false).await;
+    let stored = || {
+        let state = mock.inner.lock().unwrap();
+        state.secrets["kinworth/vault-key"].fields["vault_key"].clone()
+    };
+    let switch = |state: &kinworth_server::AppState, cookie: &str, overwrite: bool| {
+        let (state, cookie) = (state.clone(), cookie.to_string());
+        let mut body = enable_body(&address, "approle");
+        body["overwriteKey"] = json!(overwrite);
+        async move {
+            let uri = "/api/admin/openbao/enable";
+            json_request(state, "POST", uri, Some(body), Some(&cookie)).await
+        }
+    };
+    let first_dir = tempfile::tempdir().unwrap();
+    let first = started_in(first_dir.path());
+    let first_cookie = setup_admin(&first).await;
+    let (status, body, _) = switch(&first, &first_cookie, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first_key = stored();
+
+    let second_dir = tempfile::tempdir().unwrap();
+    let second = started_in(second_dir.path());
+    let second_cookie = setup_admin(&second).await;
+    let (status, body, _) = switch(&second, &second_cookie, false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "openbao_key_exists");
+    assert_eq!(stored(), first_key);
+    assert!(!kinworth_server::kms_mode_active(second.vault.db_path()));
+
+    // The own key is no reason to ask.
+    let (status, body, _) = switch(&first, &first_cookie, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored(), first_key);
+
+    let (status, body, _) = switch(&second, &second_cookie, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second_key = stored();
+    assert_ne!(second_key, first_key);
+
+    // Going back to a password takes no key away from the other server.
+    let (status, body, _) = json_request(
+        first,
+        "POST",
+        "/api/admin/openbao/disable",
+        Some(disable_body()),
+        Some(&first_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored(), second_key);
 }
 
 #[tokio::test]
@@ -596,6 +481,40 @@ async fn openbao_kms_mode_rejects_household_password_actions() {
 }
 
 #[tokio::test]
+async fn the_last_household_password_opens_a_backup_from_after_the_switch() {
+    let (address, _) = start_mock(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = started_in(dir.path());
+    let cookie = setup_admin(&state).await;
+    let (status, body, _) = json_request(
+        state.clone(),
+        "POST",
+        "/api/admin/openbao/enable",
+        Some(enable_body(&address, "approle")),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, backup, _) = raw_request(state, "GET", "/api/admin/backup", None, Some(&cookie)).await;
+    let new_server = tempfile::tempdir().unwrap();
+    tar::Archive::new(backup.as_slice())
+        .unpack(new_server.path())
+        .unwrap();
+    // As RESTORE.txt says.
+    let notes = std::fs::read_to_string(new_server.path().join("RESTORE.txt")).unwrap();
+    assert!(notes.contains("leave kinworth.openbao.json out"), "{notes}");
+    assert!(
+        notes.contains("delete the one in the data directory"),
+        "{notes}"
+    );
+    std::fs::remove_file(new_server.path().join("kinworth.openbao.json")).unwrap();
+    started_in(new_server.path())
+        .vault
+        .unlock_with_password(TEST_PASSWORD, "Europe/Zurich")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn single_sign_on_stays_while_no_administrator_has_a_password() {
     let (address, _) = start_mock(false).await;
     let dir = tempfile::tempdir().unwrap();
@@ -655,6 +574,65 @@ async fn single_sign_on_stays_while_no_administrator_has_a_password() {
     let (status, body) = send("PATCH", admin, Some(local)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = send("DELETE", "/api/admin/sso".to_string(), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn the_switch_waits_until_an_administrator_can_still_sign_in() {
+    let (address, mock) = start_mock(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = started_in(dir.path());
+    setup_admin(&state).await;
+    execute(
+        &state.vault,
+        "UPDATE users SET auth_mode = 'oidc', oidc_email = 'person@example.com',
+             password_hash = NULL",
+    );
+    // The household password still opens a session of the administrator.
+    let (status, body, cookie) = json_request(
+        state.clone(),
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": TEST_PASSWORD })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cookie = cookie_header(&cookie.unwrap());
+    let enable = || {
+        json_request(
+            state.clone(),
+            "POST",
+            "/api/admin/openbao/enable",
+            Some(enable_body(&address, "approle")),
+            Some(&cookie),
+        )
+    };
+    let (status, body, _) = enable().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "admin_lockout");
+    assert!(mock.inner.lock().unwrap().secrets.is_empty());
+    assert!(!kinworth_server::kms_mode_active(state.vault.db_path()));
+
+    // With single sign-on there is a way in.
+    let sso = json!({
+        "enabled": true,
+        "providerName": "Example IdP",
+        "issuerUrl": "https://idp.example.com",
+        "clientId": "kinworth",
+        "clientSecret": "client-secret",
+        "allowedEmails": ["person@example.com"]
+    });
+    let (status, body, _) = json_request(
+        state.clone(),
+        "PUT",
+        "/api/admin/sso",
+        Some(sso),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body, _) = enable().await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -770,6 +748,55 @@ async fn failed_switch_to_a_password_keeps_the_openbao_setup() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert!(answer["recoveryKey"].is_string());
     assert!(!dir.path().join("kinworth.openbao.json").exists());
+}
+
+#[tokio::test]
+async fn the_switch_to_a_password_ends_the_other_sessions() {
+    let (address, mock) = start_mock(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = started_in(dir.path());
+    let own = setup_admin(&state).await;
+    let (status, body, cookie) = json_request(
+        state.clone(),
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "username": "admin", "password": TEST_PASSWORD })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other = cookie_header(&cookie.unwrap());
+    let send = |uri: &'static str, body: Value| {
+        json_request(state.clone(), "POST", uri, Some(body), Some(&own))
+    };
+    let signed_in = |cookie: String| {
+        let state = state.clone();
+        async move {
+            let (status, _, _) =
+                json_request(state, "GET", "/api/admin/users", None, Some(&cookie)).await;
+            status
+        }
+    };
+    let (status, body, _) = send(
+        "/api/admin/openbao/enable",
+        enable_body(&address, "approle"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A switch that fails signs nobody out.
+    let mut switch = disable_body();
+    switch["force"] = json!(false);
+    mock.inner.lock().unwrap().refuse_delete = true;
+    let (status, body, _) = send("/api/admin/openbao/disable", switch.clone()).await;
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(signed_in(other.clone()).await, StatusCode::OK);
+
+    mock.inner.lock().unwrap().refuse_delete = false;
+    let (status, body, _) = send("/api/admin/openbao/disable", switch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(signed_in(other).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(signed_in(own.clone()).await, StatusCode::OK);
 }
 
 #[test]

@@ -75,20 +75,9 @@ fn map_isins(http: &impl MarketHttp, isins: &[String]) -> Result<Vec<Option<List
         provider: "openfigi",
         message: err.to_string(),
     })?;
-    let response = post_json_retrying(http, OPENFIGI_MAPPING_URL, &body)?;
-    if response.status == 429 {
-        return Err(Error::Provider {
-            provider: "openfigi",
-            message: "rate limited".to_string(),
-        });
-    }
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider: "openfigi",
-            message: format!("HTTP {}", response.status),
-        });
-    }
-    parse_mapping_response(&response.body, isins.len())
+    let body = post_json_retrying(http, OPENFIGI_MAPPING_URL, &body)?
+        .ok_body_or_rate_limited("openfigi")?;
+    parse_mapping_response(&body, isins.len())
 }
 
 /// Parse an OpenFIGI mapping payload into one choice per job.

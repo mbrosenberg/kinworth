@@ -1,6 +1,7 @@
 /** Synthetic cash-flow math for standalone preview mode. */
 
-import { addDecimal, subtractDecimal } from "./decimal";
+import { addOptional, peoplePeriod, periodTotals, personFigures, shareOf } from "./cashflowMath";
+import { addDecimal, divideDecimal, multiplyDecimal, subtractDecimal } from "./decimal";
 import {
   DEFAULT_EXPENSE_CATEGORIES,
   DEFAULT_SAVING_CATEGORIES,
@@ -12,15 +13,10 @@ import type {
   CategoryBreakdown,
   FamilyMember,
   HouseholdTotals,
-  JointSplit,
   MemberIncomeView,
-  PeriodTotals,
-  PersonCashflow,
-  PersonPeriodTotals,
+  PersonIncome,
   RecurringExpenseView,
   RecurringSavingView,
-  RecurringTaxView,
-  SplitShare,
 } from "./types";
 
 const TO_CHF: Record<string, string> = {
@@ -80,7 +76,7 @@ export function computePreviewCashflow(
   taxCategories: CashflowCategory[] = DEFAULT_TAX_CATEGORIES,
 ): CashflowView {
   const peopleMembers = members.filter((member) => member.kind === "person");
-  const people = peopleMembers.map((member) => personMetrics(member, incomes, baseCurrency));
+  const earners = peopleMembers.map((member) => personMetrics(member, incomes, baseCurrency));
   const expenseRows = expenses.map((expense) => expenseMetrics(expense, baseCurrency));
   const savingRows = savings.map((saving) => savingMetrics(saving, baseCurrency));
   const taxRows = taxes.map((tax) => savingMetrics(tax, baseCurrency));
@@ -88,9 +84,9 @@ export function computePreviewCashflow(
   const annualExpenses = monthlyExpenses === null ? null : multiplyDecimal(monthlyExpenses, "12");
   const monthlySavings = sumOptional(savingRows.map((row) => row.monthlyBase));
   const monthlyTaxes = sumOptional(taxRows.map((row) => row.monthlyBase));
-  const householdBase = householdTotals(people, monthlyExpenses, annualExpenses, false);
-  const householdIncl = householdTotals(people, monthlyExpenses, annualExpenses, true);
-  const categories = categoryBreakdown(
+  const householdBase = householdTotals(earners, monthlyExpenses, annualExpenses, false);
+  const householdIncl = householdTotals(earners, monthlyExpenses, annualExpenses, true);
+  const expenseBreakdown = categoryBreakdown(
     expenseRows.map((row) => ({ category: row.category, monthlyBase: row.monthlyBase })),
     monthlyExpenses,
     expenseCategories,
@@ -106,15 +102,9 @@ export function computePreviewCashflow(
     taxCategories,
   );
   const incomeMonthly = householdBase.monthlyNetIncome;
-  fillPersonBreakdown(people, expenseRows, savingRows, taxRows, incomeMonthly);
-  const joint = members.find((member) => member.kind === "joint");
-  const jointMonthly =
-    joint === undefined
-      ? "0"
-      : sumOptional(expenseRows.filter((row) => row.ownerId === joint.id).map((row) => row.monthlyBase));
-  const allowanceMonthly = sumOptional(people.map((person) => person.allowanceMonthly ?? "0"));
-  const thirteenthSalaryBase = sumOptional(people.map((person) => person.thirteenthSalaryBase ?? "0"));
-  const annualBonusBase = sumOptional(people.map((person) => person.annualBonusNetBase ?? "0"));
+  const allowanceMonthly = sumOptional(earners.map((person) => person.allowanceMonthly ?? "0"));
+  const thirteenthSalaryBase = sumOptional(earners.map((person) => person.thirteenthSalaryBase ?? "0"));
+  const annualBonusBase = sumOptional(earners.map((person) => person.annualBonusNetBase ?? "0"));
   const yearEndExtraBase = addOptional(thirteenthSalaryBase, annualBonusBase);
   const incomeAnnual = addOptional(
     incomeMonthly === null ? null : multiplyDecimal(incomeMonthly, "12"),
@@ -123,7 +113,16 @@ export function computePreviewCashflow(
   const expensesAnnual = monthlyExpenses === null ? null : multiplyDecimal(monthlyExpenses, "12");
   const savingsAnnual = monthlySavings === null ? null : multiplyDecimal(monthlySavings, "12");
   const taxesAnnual = monthlyTaxes === null ? null : multiplyDecimal(monthlyTaxes, "12");
-  fillPersonAnnualShares(people, incomeAnnual);
+  const people = earners.map((person) =>
+    personFigures(
+      person,
+      sumOptional(expenseRows.filter((row) => row.ownerId === person.memberId).map((row) => row.monthlyBase)),
+      personAllocation(person.memberId, savingRows),
+      personAllocation(person.memberId, taxRows),
+      incomeMonthly,
+      incomeAnnual,
+    ),
+  );
   const householdMonthly = periodTotals(
     incomeMonthly,
     monthlyExpenses,
@@ -156,37 +155,13 @@ export function computePreviewCashflow(
     householdAnnual,
     peopleMonthly: peoplePeriod(people, false),
     peopleAnnual: peoplePeriod(people, true),
-    categories,
     expenseCategories,
     savingCategories,
     taxCategories,
-    expenseCategoryBreakdown: categories,
+    expenseCategoryBreakdown: expenseBreakdown,
     savingCategoryBreakdown: savingBreakdown,
     taxCategoryBreakdown: taxBreakdown,
-    jointSplitBase: jointSplit(people, jointMonthly, false),
-    jointSplitIncl: jointSplit(people, jointMonthly, true),
-    incomeMonthly,
     allowanceMonthly,
-    expensesMonthly: monthlyExpenses,
-    taxesMonthly: monthlyTaxes,
-    savingsMonthly: monthlySavings,
-    freeMonthly: householdMonthly.free,
-    incomeAfterTaxMonthly: householdMonthly.incomeAfterTax ?? null,
-    taxesSharePct: householdMonthly.taxesSharePct ?? null,
-    expenseSharePct: householdMonthly.expenseSharePct,
-    savingsSharePct: householdMonthly.savingsSharePct,
-    freeSharePct: householdMonthly.freeSharePct,
-    expenseAfterTaxPct: householdMonthly.expenseAfterTaxPct ?? null,
-    savingsAfterTaxPct: householdMonthly.savingsAfterTaxPct ?? null,
-    thirteenthSalaryBase,
-    annualBonusBase,
-    yearEndExtraBase,
-    incomeAnnual,
-    expensesAnnual,
-    taxesAnnual,
-    savingsAnnual,
-    freeAnnual: householdAnnual.free,
-    incomeAfterTaxAnnual: householdAnnual.incomeAfterTax ?? null,
     missingFx:
       people.some((person) => person.missingFx) ||
       expenseRows.some((row) => row.missingFx) ||
@@ -199,7 +174,7 @@ function personMetrics(
   member: FamilyMember,
   incomes: StoredIncome[],
   baseCurrency: string,
-): PersonCashflow {
+): PersonIncome {
   const stored = incomes.find((income) => income.memberId === member.id);
   const income = stored ?? {
     memberId: member.id,
@@ -239,7 +214,7 @@ function personMetrics(
   const deductionRatePct =
     annualGrossBase === null || annualNetBase === null || annualGrossBase === "0"
       ? null
-      : multiplyDecimal(divideDecimal(subtract(annualGrossBase, annualNetBase), annualGrossBase), "100");
+      : multiplyDecimal(divideDecimal(subtractDecimal(annualGrossBase, annualNetBase), annualGrossBase), "100");
   return {
     memberId: member.id,
     name: member.name,
@@ -302,7 +277,7 @@ function expenseMetrics(expense: StoredExpense, baseCurrency: string): Recurring
 }
 
 function householdTotals(
-  people: PersonCashflow[],
+  people: PersonIncome[],
   monthlyExpenses: string | null,
   annualExpenses: string | null,
   includeExtra: boolean,
@@ -343,13 +318,13 @@ function householdTotals(
   const monthlySurplus =
     monthlyNetIncome === null || monthlyExpenses === null
       ? null
-      : subtract(monthlyNetIncome, monthlyExpenses);
+      : subtractDecimal(monthlyNetIncome, monthlyExpenses);
   const savingsRatePct =
     monthlySurplus === null || monthlyNetIncome === null || monthlyNetIncome === "0"
       ? null
       : multiplyDecimal(divideDecimal(monthlySurplus, monthlyNetIncome), "100");
   const annualSavings =
-    annualNetIncome === null || annualExpenses === null ? null : subtract(annualNetIncome, annualExpenses);
+    annualNetIncome === null || annualExpenses === null ? null : subtractDecimal(annualNetIncome, annualExpenses);
   return {
     monthlyNetIncome,
     monthlyExpenses,
@@ -434,136 +409,6 @@ function savingMetrics(saving: StoredSaving, baseCurrency: string): RecurringSav
   };
 }
 
-function fillPersonBreakdown(
-  people: PersonCashflow[],
-  expenses: RecurringExpenseView[],
-  savings: RecurringSavingView[],
-  taxes: RecurringTaxView[],
-  householdIncome: string | null,
-): void {
-  for (const person of people) {
-    const expensesMonthly = sumOptional(
-      expenses.filter((expense) => expense.ownerId === person.memberId).map((expense) => expense.monthlyBase),
-    );
-    const savingsMonthly = personAllocation(person.memberId, savings);
-    const taxesMonthly = personAllocation(person.memberId, taxes);
-    const income = person.totalIncomeMonthly ?? null;
-    const incomeAfterTaxMonthly =
-      income === null || taxesMonthly === null ? null : subtractDecimal(income, taxesMonthly);
-    const freeMonthly =
-      income === null || taxesMonthly === null || expensesMonthly === null || savingsMonthly === null
-        ? null
-        : subtractDecimal(subtractDecimal(subtractDecimal(income, taxesMonthly), expensesMonthly), savingsMonthly);
-    person.incomeSharePct = shareOf(income, householdIncome);
-    person.expensesMonthly = expensesMonthly;
-    person.taxesMonthly = taxesMonthly;
-    person.taxesRatePct = shareOf(taxesMonthly, income);
-    person.expenseRatePct = shareOf(expensesMonthly, income);
-    person.expenseAfterTaxPct = shareOfAfterTax(expensesMonthly, incomeAfterTaxMonthly);
-    person.savingsMonthly = savingsMonthly;
-    person.savingsRatePct = shareOf(savingsMonthly, income);
-    person.savingsAfterTaxPct = shareOfAfterTax(savingsMonthly, incomeAfterTaxMonthly);
-    person.freeMonthly = freeMonthly;
-    person.freeRatePct = shareOf(freeMonthly, income);
-    person.incomeAfterTaxMonthly = incomeAfterTaxMonthly;
-    person.incomeAnnual = addOptional(
-      income === null ? null : multiplyDecimal(income, "12"),
-      person.yearEndExtraBase ?? null,
-    );
-    person.expensesAnnual = expensesMonthly === null ? null : multiplyDecimal(expensesMonthly, "12");
-    person.taxesAnnual = taxesMonthly === null ? null : multiplyDecimal(taxesMonthly, "12");
-    person.savingsAnnual = savingsMonthly === null ? null : multiplyDecimal(savingsMonthly, "12");
-    person.incomeAfterTaxAnnual =
-      person.incomeAnnual === null || person.taxesAnnual === null
-        ? null
-        : subtractDecimal(person.incomeAnnual, person.taxesAnnual);
-    person.freeAnnual =
-      person.incomeAnnual === null ||
-      person.taxesAnnual === null ||
-      person.expensesAnnual === null ||
-      person.savingsAnnual === null
-        ? null
-        : subtractDecimal(
-            subtractDecimal(subtractDecimal(person.incomeAnnual, person.taxesAnnual), person.expensesAnnual),
-            person.savingsAnnual,
-          );
-  }
-}
-
-function fillPersonAnnualShares(people: PersonCashflow[], householdIncome: string | null): void {
-  for (const person of people) {
-    person.incomeShareAnnualPct = shareOf(person.incomeAnnual ?? null, householdIncome);
-    person.taxesRateAnnualPct = shareOf(person.taxesAnnual ?? null, person.incomeAnnual ?? null);
-    person.expenseRateAnnualPct = shareOf(person.expensesAnnual ?? null, person.incomeAnnual ?? null);
-    person.expenseAfterTaxAnnualPct = shareOfAfterTax(
-      person.expensesAnnual ?? null,
-      person.incomeAfterTaxAnnual ?? null,
-    );
-    person.savingsRateAnnualPct = shareOf(person.savingsAnnual ?? null, person.incomeAnnual ?? null);
-    person.savingsAfterTaxAnnualPct = shareOfAfterTax(
-      person.savingsAnnual ?? null,
-      person.incomeAfterTaxAnnual ?? null,
-    );
-    person.freeRateAnnualPct = shareOf(person.freeAnnual ?? null, person.incomeAnnual ?? null);
-  }
-}
-
-function periodTotals(
-  income: string | null,
-  expenses: string | null,
-  savings: string | null,
-  taxes: string | null,
-  thirteenthSalaryBase: string | null,
-  annualBonusBase: string | null,
-  yearEndExtraBase: string | null,
-): PeriodTotals {
-  const incomeAfterTax = income === null || taxes === null ? null : subtractDecimal(income, taxes);
-  const free =
-    income === null || taxes === null || expenses === null || savings === null
-      ? null
-      : subtractDecimal(subtractDecimal(subtractDecimal(income, taxes), expenses), savings);
-  return {
-    income,
-    taxes,
-    expenses,
-    savings,
-    free,
-    incomeAfterTax,
-    taxesSharePct: shareOf(taxes, income),
-    expenseSharePct: shareOf(expenses, income),
-    savingsSharePct: shareOf(savings, income),
-    freeSharePct: shareOf(free, income),
-    expenseAfterTaxPct: shareOfAfterTax(expenses, incomeAfterTax),
-    savingsAfterTaxPct: shareOfAfterTax(savings, incomeAfterTax),
-    thirteenthSalaryBase,
-    annualBonusBase,
-    yearEndExtraBase,
-  };
-}
-
-function peoplePeriod(people: PersonCashflow[], annual: boolean): PersonPeriodTotals[] {
-  return people.map((person) => ({
-    memberId: person.memberId,
-    name: person.name,
-    income: annual ? (person.incomeAnnual ?? null) : (person.totalIncomeMonthly ?? null),
-    taxes: annual ? (person.taxesAnnual ?? null) : (person.taxesMonthly ?? null),
-    expenses: annual ? (person.expensesAnnual ?? null) : (person.expensesMonthly ?? null),
-    savings: annual ? (person.savingsAnnual ?? null) : (person.savingsMonthly ?? null),
-    free: annual ? (person.freeAnnual ?? null) : (person.freeMonthly ?? null),
-    incomeAfterTax: annual ? (person.incomeAfterTaxAnnual ?? null) : (person.incomeAfterTaxMonthly ?? null),
-    incomeSharePct: annual ? (person.incomeShareAnnualPct ?? null) : (person.incomeSharePct ?? null),
-    taxesRatePct: annual ? (person.taxesRateAnnualPct ?? null) : (person.taxesRatePct ?? null),
-    expenseRatePct: annual ? (person.expenseRateAnnualPct ?? null) : (person.expenseRatePct ?? null),
-    savingsRatePct: annual ? (person.savingsRateAnnualPct ?? null) : (person.savingsRatePct ?? null),
-    freeRatePct: annual ? (person.freeRateAnnualPct ?? null) : (person.freeRatePct ?? null),
-    expenseAfterTaxPct: annual ? (person.expenseAfterTaxAnnualPct ?? null) : (person.expenseAfterTaxPct ?? null),
-    savingsAfterTaxPct: annual ? (person.savingsAfterTaxAnnualPct ?? null) : (person.savingsAfterTaxPct ?? null),
-    thirteenthSalaryBase: person.thirteenthSalaryBase ?? null,
-    annualBonusBase: person.annualBonusNetBase,
-    yearEndExtraBase: person.yearEndExtraBase ?? null,
-  }));
-}
-
 function personAllocation(memberId: number, rows: RecurringSavingView[]): string | null {
   const amounts: Array<string | null> = [];
   for (const row of rows) {
@@ -579,56 +424,6 @@ function personAllocation(memberId: number, rows: RecurringSavingView[]): string
     }
   }
   return amounts.length === 0 ? "0" : sumOptional(amounts);
-}
-
-function shareOf(part: string | null, whole: string | null): string | null {
-  if (part === null || whole === null || whole === "0") {
-    return null;
-  }
-  return multiplyDecimal(divideDecimal(part, whole), "100");
-}
-
-function shareOfAfterTax(part: string | null, afterTax: string | null): string | null {
-  if (part === null || afterTax === null || afterTax === "0" || afterTax.startsWith("-")) {
-    return null;
-  }
-  return multiplyDecimal(divideDecimal(part, afterTax), "100");
-}
-
-function jointSplit(
-  people: PersonCashflow[],
-  monthlyJointExpenses: string | null,
-  includeExtra: boolean,
-): JointSplit {
-  const count = String(people.length);
-  const equalAmount =
-    people.length === 0 || monthlyJointExpenses === null ? null : divideDecimal(monthlyJointExpenses, count);
-  const equalPct = people.length === 0 ? null : divideDecimal("100", count);
-  const equal: SplitShare[] = people.map((person) => ({
-    memberId: person.memberId,
-    name: person.name,
-    amount: equalAmount,
-    sharePct: equalPct,
-  }));
-  const weights = people.map((person) =>
-    includeExtra ? (person.incomeAnnual ?? person.annualNetBase) : addOptional(person.monthlyNetBase, person.allowanceMonthly ?? "0"),
-  );
-  const totalWeight = sumOptional(weights);
-  const proportional: SplitShare[] = people.map((person, index) => {
-    const weight = weights[index] ?? null;
-    const sharePct =
-      weight === null || totalWeight === null
-        ? null
-        : totalWeight === "0"
-          ? equalPct
-          : multiplyDecimal(divideDecimal(weight, totalWeight), "100");
-    const amount =
-      monthlyJointExpenses === null || sharePct === null
-        ? null
-        : multiplyDecimal(monthlyJointExpenses, divideDecimal(sharePct, "100"));
-    return { memberId: person.memberId, name: person.name, amount, sharePct };
-  });
-  return { monthlyJointExpenses, equal, proportional };
 }
 
 function monthlyEquivalent(amount: string, frequency: string): string {
@@ -685,51 +480,3 @@ function sumOptional(values: Array<string | null>): string | null {
   return total;
 }
 
-function addOptional(left: string | null, right: string | null): string | null {
-  if (left === null || right === null) {
-    return null;
-  }
-  return addDecimal(left, right);
-}
-
-function subtract(left: string, right: string): string {
-  return addDecimal(left, negate(right));
-}
-
-function negate(value: string): string {
-  return value.startsWith("-") ? value.slice(1) : value === "0" ? "0" : `-${value}`;
-}
-
-function multiplyDecimal(left: string, right: string): string {
-  return fromScaled(toScaled(left, 8) * toScaled(right, 8), 16);
-}
-
-function divideDecimal(left: string, right: string): string {
-  const scale = 8;
-  const numerator = toScaled(left, scale) * 10n ** BigInt(scale);
-  const denominator = toScaled(right, scale);
-  return fromScaled(numerator / denominator, scale);
-}
-
-function toScaled(value: string, scale: number): bigint {
-  const negative = value.startsWith("-");
-  const unsigned = negative ? value.slice(1) : value;
-  const [whole, fraction = ""] = unsigned.split(".");
-  const digits = `${whole}${fraction.padEnd(scale, "0").slice(0, scale)}`.replace(/^0+(?=\d)/, "") || "0";
-  const scaled = BigInt(digits);
-  return negative ? -scaled : scaled;
-}
-
-function fromScaled(value: bigint, scale: number): string {
-  const negative = value < 0n;
-  let digits = (negative ? -value : value).toString();
-  if (scale > 0) {
-    digits = digits.padStart(scale + 1, "0");
-    const whole = digits.slice(0, -scale).replace(/^0+(?=\d)/, "") || "0";
-    const fraction = digits.slice(-scale).replace(/0+$/, "");
-    const body = fraction.length > 0 ? `${whole}.${fraction}` : whole;
-    return negative && body !== "0" ? `-${body}` : body;
-  }
-  const body = digits.replace(/^0+(?=\d)/, "") || "0";
-  return negative && body !== "0" ? `-${body}` : body;
-}

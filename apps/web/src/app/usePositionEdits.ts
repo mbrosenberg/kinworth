@@ -1,10 +1,12 @@
 import { useState } from "react";
 
+import type { LedgerClient } from "../api";
 import { cryptoRowForQuery } from "../portfolio";
 import type { Dashboard, PositionDetail } from "../types";
 import type { LedgerEdits } from "./ledgerEdits";
 import type { Details } from "./useDetails";
-import type { Ledger } from "./useLedger";
+import type { Ledger, LedgerChange } from "./useLedger";
+import type { Notice } from "./useNotice";
 
 export type PositionEdits = ReturnType<typeof usePositionEdits>;
 
@@ -13,61 +15,80 @@ function instrumentRef(detail: PositionDetail) {
   return detail.kind === "crypto" ? { symbol: detail.instrument } : { isin: detail.instrument };
 }
 
-/** Changes to the open position. They load it again, so its detail shows the result. */
+/** Changes to the open position. The book and the detail load again afterwards. */
 export function usePositionEdits(ledger: Ledger, details: Details, edits: LedgerEdits) {
-  const { mutate, notices } = ledger;
+  const { clientRef, mutate, reload } = ledger;
   const [pendingTicker, setPendingTicker] = useState(false);
   const [pendingPrice, setPendingPrice] = useState(false);
   const [pendingAlias, setPendingAlias] = useState(false);
 
+  /** The book comes first, so it is right even when the open position cannot be shown any more. */
+  function edit(change: LedgerChange, notice: Notice, follow: (client: LedgerClient) => Promise<void>) {
+    return mutate(
+      change,
+      async () => {
+        await reload();
+        const client = clientRef.current;
+        if (client) {
+          await follow(client);
+        }
+      },
+      notice,
+    );
+  }
+
   function saveTicker(detail: PositionDetail, symbol: string, exchange: string, currency: string) {
     setPendingTicker(true);
-    void mutate(async (client) => {
-      await client.setInstrumentTicker({ isin: detail.instrument, symbol, exchange, currency });
-      await details.reloadPosition(client);
-      notices.setNotice({ kind: "ticker" });
-    }).finally(() => setPendingTicker(false));
+    void edit(
+      (client) => client.setInstrumentTicker({ isin: detail.instrument, symbol, exchange, currency }),
+      { kind: "ticker" },
+      details.reloadPosition,
+    ).finally(() => setPendingTicker(false));
   }
 
   function savePrice(detail: PositionDetail, price: string, currency: string, date: string) {
     setPendingPrice(true);
-    void mutate(async (client) => {
-      await client.setManualPrice({ ...instrumentRef(detail), price, currency, date });
-      await details.reloadPosition(client);
-      notices.setNotice({ kind: "price" });
-    }).finally(() => setPendingPrice(false));
+    void edit(
+      (client) => client.setManualPrice({ ...instrumentRef(detail), price, currency, date }),
+      { kind: "price" },
+      details.reloadPosition,
+    ).finally(() => setPendingPrice(false));
   }
 
   function clearPrice(detail: PositionDetail) {
     setPendingPrice(true);
-    void mutate(async (client) => {
-      await client.clearManualPrice(instrumentRef(detail));
-      await details.reloadPosition(client);
-      notices.setNotice({ kind: "priceCleared" });
-    }).finally(() => setPendingPrice(false));
+    void edit(
+      (client) => client.clearManualPrice(instrumentRef(detail)),
+      { kind: "priceCleared" },
+      details.reloadPosition,
+    ).finally(() => setPendingPrice(false));
   }
 
   function saveAlias(detail: PositionDetail, toIsin: string, note: string) {
     setPendingAlias(true);
-    void mutate(async (client) => {
-      await client.upsertIsinAlias({ fromIsin: detail.instrument, toIsin, note: note || null });
-      await details.loadAliases(client);
-      await details.moveToSuccessor(client, toIsin);
-      notices.setNotice({ kind: "alias" });
-    }).finally(() => setPendingAlias(false));
+    void edit(
+      (client) => client.upsertIsinAlias({ fromIsin: detail.instrument, toIsin, note: note || null }),
+      { kind: "alias" },
+      async (client) => {
+        await details.loadAliases(client);
+        await details.moveToSuccessor(client, toIsin);
+      },
+    ).finally(() => setPendingAlias(false));
   }
 
   function deleteAlias(fromIsin: string) {
     setPendingAlias(true);
-    void mutate(async (client) => {
-      await client.deleteIsinAlias(fromIsin);
-      await details.loadAliases(client);
-      await details.reloadPosition(client);
-      notices.setNotice({ kind: "alias" });
-    }).finally(() => setPendingAlias(false));
+    void edit(
+      (client) => client.deleteIsinAlias(fromIsin),
+      { kind: "changed" },
+      async (client) => {
+        await details.loadAliases(client);
+        await details.reloadPosition(client);
+      },
+    ).finally(() => setPendingAlias(false));
   }
 
-  /** Delete the coin or the asset behind the position.. */
+  /** Delete the coin or the asset behind the position. */
   function deletePosition(detail: PositionDetail, dashboard: Dashboard) {
     if (detail.kind === "crypto") {
       const holding = cryptoRowForQuery(dashboard.crypto, details.query);
@@ -78,7 +99,7 @@ export function usePositionEdits(ledger: Ledger, details: Details, edits: Ledger
     if (detail.kind === "manual") {
       void edits.deleteManual(Number(detail.instrument));
     }
-    details.hidePosition();
+    details.clearPosition();
   }
 
   return {

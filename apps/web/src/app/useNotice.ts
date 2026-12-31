@@ -17,6 +17,8 @@ export type Notice =
   | { kind: "alias" }
   | { kind: "imported"; report: ImportReport }
   | { kind: "undone" }
+  /** The change is stored, but the page could not load the book again. */
+  | { kind: "outdated" }
   | { kind: "error"; failure: CommandFailure };
 
 export type Notices = ReturnType<typeof useNotice>;
@@ -29,5 +31,10 @@ export function useNotice() {
     setNotice({ kind: "error", failure: readFailure(err) });
   }
 
-  return { notice, setNotice, showFailure };
+  /** Something went through, which retires the error left by an earlier attempt. */
+  function clearFailure() {
+    setNotice((current) => (current?.kind === "error" || current?.kind === "outdated" ? null : current));
+  }
+
+  return { notice, setNotice, showFailure, clearFailure };
 }

@@ -13,14 +13,13 @@ export function ImportDrawer({ csvImport, dashboard }: { csvImport: CsvImport; d
         accounts={dashboard?.accounts ?? []}
         members={dashboard?.familyMembers ?? []}
         pending={csvImport.pending}
+        awaitingAccount={csvImport.awaitingAccount}
         previewing={csvImport.previewing}
         preview={csvImport.preview}
         fileName={csvImport.file?.name ?? null}
         onAccount={csvImport.chooseAccount}
         onCreateAccount={csvImport.createAccount}
-        onFile={(file) => {
-          void csvImport.previewFile(file);
-        }}
+        onFile={csvImport.chooseFile}
         onConfirm={() => {
           void csvImport.confirm();
         }}

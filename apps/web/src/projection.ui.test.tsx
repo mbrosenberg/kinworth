@@ -1,25 +1,20 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { ProjectionBoard } from "./components/ProjectionBoard";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
-import { ThemeProvider } from "./theme";
+import { cashAccount, cashHeadline, salariedPerson, sampleCashflow, sampleDashboard } from "./testData";
+import { render } from "./testMarkup";
 import { pillar3aMaximum } from "./lib/pillar3a";
 import { DEFAULT_PROJECTION_ASSUMPTIONS } from "./lib/projection";
 import { projectionAssumptionsKey } from "./projectionAssumptions";
 import { FREE_ASSETS_ACCOUNT, PILLAR_3A_ACCOUNT, type CashflowView, type Dashboard } from "./types";
 
-function render(node: ReturnType<typeof createElement>): string {
-  return renderToStaticMarkup(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-}
-
 describe("projection board", () => {
   it("renders the planning layout with free numeric return inputs and no preset buttons", () => {
     const html = render(
-      createElement(ProjectionBoard, { dashboard: sampleDashboard(), cashflow: sampleCashflow() }),
+      createElement(ProjectionBoard, { dashboard: testDashboard(), cashflow: testCashflow() }),
     );
     assert.equal(html.includes(de.projection.title), true);
     assert.equal(html.includes(de.projection.subtitle), true);
@@ -64,7 +59,7 @@ describe("projection board", () => {
   it("shows the annual Pillar 3a presets and monthly equivalent", () => {
     withStoredAssumptions({ pillar3aAnnual: 14_516 }, () => {
       const html = render(
-        createElement(ProjectionBoard, { dashboard: sampleDashboard(), cashflow: sampleCashflow() }),
+        createElement(ProjectionBoard, { dashboard: testDashboard(), cashflow: testCashflow() }),
       );
       assert.equal(html.includes(de.projection.perYear), true);
       assert.match(html, /id="projection-pillar3a-annual"/);
@@ -84,14 +79,14 @@ describe("projection board", () => {
   });
 
   it("says that the amounts are nominal and leave out property", () => {
-    const html = render(createElement(ProjectionBoard, { dashboard: sampleDashboard(), cashflow: null }));
+    const html = render(createElement(ProjectionBoard, { dashboard: testDashboard(), cashflow: null }));
     assert.equal(html.includes(de.projection.basis), true);
     assert.equal(html.includes(escapeHtml(maximumLabel(2))), true);
   });
 
   it("keeps mortgage jump links and duplicate lever inputs off the planning board", () => {
     const html = render(
-      createElement(ProjectionBoard, { dashboard: sampleDashboard(), cashflow: sampleCashflow() }),
+      createElement(ProjectionBoard, { dashboard: testDashboard(), cashflow: testCashflow() }),
     );
     assert.equal((html.match(/value="5"/g) ?? []).length, 2);
   });
@@ -99,7 +94,7 @@ describe("projection board", () => {
   it("renders a twenty-year horizon with spaced chart labels", () => {
     withStoredAssumptions({ horizonYears: 20 }, () => {
       const html = render(
-        createElement(ProjectionBoard, { dashboard: sampleDashboard(), cashflow: sampleCashflow() }),
+        createElement(ProjectionBoard, { dashboard: testDashboard(), cashflow: testCashflow() }),
       );
       assert.equal(html.includes(de.projection.horizonQuick.replace("{years}", "20")), true);
       assert.equal(html.includes(translateYears(20)), true);
@@ -175,126 +170,38 @@ function ensureLocalStorage(): Storage {
   return storage;
 }
 
-function sampleDashboard(): Dashboard {
-  return {
-    scope: null,
-    headline: {
-      cashBalanceChf: "180000",
-      investedCost: "0",
-      cashPlusCost: "180000",
-      marketValue: "0",
-      unrealizedPnl: "0",
-      portfolioValue: "180000",
-      realizedPnl: "0",
-      dividends: "0",
-      interest: "0",
-      buys: "0",
-      sells: "0",
-      transactionCount: 0,
-      fxCount: 0,
-      pricesComplete: true,
-      figuresIncomplete: false,
-      baseCurrency: "CHF",
-      cashLines: [],
-      cashTotalBase: "180000",
-      pricesAsOf: null,
-      fxAsOf: null,
-      missingFx: false,
-      manualAssetsTotal: "0",
-      liabilitiesTotal: "0",
-    },
+function testDashboard(): Dashboard {
+  return sampleDashboard({
+    headline: cashHeadline("180000"),
     accounts: [
       cashAccount(FREE_ASSETS_ACCOUNT, 1, "180000", "free_assets"),
       cashAccount(PILLAR_3A_ACCOUNT, 1, "40000", "pillar3a"),
     ],
-    holdings: [],
-    crypto: [],
-    manuals: [],
-    familyMembers: [
-      { id: 1, name: "Person A", kind: "person", sortOrder: 1 },
-      { id: 2, name: "Person B", kind: "person", sortOrder: 2 },
-      { id: 3, name: "Joint", kind: "joint", sortOrder: 3 },
-    ],
-    owners: [],
-    unpricedOpenCount: 0,
-    hasTransactions: false,
-  };
+  });
 }
 
-function cashAccount(key: string, ownerId: number, cash: string, category: string) {
-  return {
-    key,
-    kind: "cash" as const,
-    name: key,
-    cashBalanceChf: cash,
-    cashUpdatedAt: null,
-    investedCost: "0",
-    marketValue: null,
-    unrealizedPnl: "0",
-    realizedPnl: "0",
-    dividends: "0",
-    interest: "0",
-    transactionCount: 0,
-    pricesComplete: true,
-    cashLines: [],
-    cashTotalBase: cash,
-    ownerId,
-    category,
+function testCashflow(): CashflowView {
+  const base = {
+    monthlyNetIncome: "8000",
+    monthlyExpenses: "2500",
+    monthlySurplus: "5500",
+    savingsRatePct: "68.75",
+    annualGrossIncome: "130000",
+    annualNetIncome: "104000",
+    annualExpenses: "30000",
+    annualSavings: "74000",
   };
-}
-
-function sampleCashflow(): CashflowView {
-  return {
-    baseCurrency: "CHF",
-    members: sampleDashboard().familyMembers,
-    incomes: [],
-    expenses: [],
+  return sampleCashflow({
     people: [
-      {
-        memberId: 1,
-        name: "Person A",
-        kind: "person",
-        currency: "CHF",
-        monthlyGross: "10000",
-        monthlyNet: "8000",
+      salariedPerson(1, "Person A", "8000", "10000", {
         salaryMonths: 13,
-        annualBonusGross: "0",
-        annualBonusNet: "0",
-        monthlyGrossBase: "10000",
-        monthlyNetBase: "8000",
-        annualBonusGrossBase: "0",
-        annualBonusNetBase: "0",
         annualGrossBase: "130000",
         annualNetBase: "104000",
         avgMonthlyNetBase: "8666.67",
         deductionRatePct: "20",
-        missingFx: false,
-        hasIncome: true,
-      },
+      }),
     ],
-    householdBase: {
-      monthlyNetIncome: "8000",
-      monthlyExpenses: "2500",
-      monthlySurplus: "5500",
-      savingsRatePct: "68.75",
-      annualGrossIncome: "130000",
-      annualNetIncome: "104000",
-      annualExpenses: "30000",
-      annualSavings: "74000",
-    },
-    householdIncl: {
-      monthlyNetIncome: "8666.67",
-      monthlyExpenses: "2500",
-      monthlySurplus: "6166.67",
-      savingsRatePct: "71.15",
-      annualGrossIncome: "130000",
-      annualNetIncome: "104000",
-      annualExpenses: "30000",
-      annualSavings: "74000",
-    },
-    categories: [],
-    jointSplitBase: { monthlyJointExpenses: "0", equal: [], proportional: [] },
-    jointSplitIncl: { monthlyJointExpenses: "0", equal: [], proportional: [] },
-    missingFx: false,
-  };
+    householdBase: base,
+    householdIncl: { ...base, monthlyNetIncome: "8666.67", monthlySurplus: "6166.67", savingsRatePct: "71.15" },
+  });
 }

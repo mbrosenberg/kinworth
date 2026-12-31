@@ -1,135 +1,54 @@
-import { installTestDom } from "./installTestDom";
+import { closeApp, demoAnswer, failure, fill, health, openApp, press, settle, TEST_USER } from "./testApp";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { act, createElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { act } from "react";
 
-import { App } from "./App";
-import type { LedgerClient } from "./api";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
-import { createPreviewClient } from "./preview";
 import type { Role } from "./roles";
-import { ThemeProvider } from "./theme";
-import type { PositionQuery } from "./types";
-
-const originalFetch = globalThis.fetch;
-
-function installDom() {
-  const { window } = installTestDom();
-  Object.defineProperty(globalThis, "localStorage", { value: window.localStorage, configurable: true });
-}
-
-/** What the server answers to a `GET`, with the data of the demo. */
-async function answer(demo: LedgerClient, url: URL): Promise<unknown> {
-  switch (url.pathname) {
-    case "/api/portfolio":
-      return demo.loadDashboard(null);
-    case "/api/cashflow":
-      return demo.loadCashflow();
-    case "/api/history":
-      return demo.listHistory(null);
-    case "/api/history/wealth":
-      return demo.listWealthHistory(null);
-    case "/api/history/status":
-      return demo.historyStatus();
-    case "/api/history/depots": {
-      const depots = await demo.listDepotHistory({ range: "1Y", category: "all", accountKey: null });
-      // Prices of earlier days are missing, so someone who may edit loads them at once.
-      return { ...depots, coverage: { ...depots.coverage, historicalFetched: false } };
-    }
-    case "/api/positions/detail":
-      return demo.getPositionDetail(Object.fromEntries(url.searchParams) as unknown as PositionQuery);
-    case "/api/isin-aliases":
-      return [];
-    case "/api/projection/horizon":
-      return { horizonYears: 6, persisted: true };
-    default:
-      throw new Error(`unexpected request ${url.pathname}`);
-  }
-}
 
 describe("the read-only role", () => {
-  let root: Root | null = null;
-
-  afterEach(async () => {
-    await act(async () => root?.unmount());
-    root = null;
-    globalThis.fetch = originalFetch;
-  });
+  afterEach(closeApp);
 
   /**
-   * Open the app and return the page and every request that is not a `GET`.
+   * Open the app and return every request that is not a `GET`.
    * The username of a later sign-in is the role. `adjust` changes the data of the demo.
    */
   async function open(role: Role, adjust: (path: string, data: any) => unknown = (_, data) => data) {
-    installDom();
-    const demo = createPreviewClient();
     const changes: string[] = [];
     let signedIn: string | null = role;
-    const health = () => ({
-      ok: true,
-      state: "unlocked",
-      authenticated: signedIn !== null,
-      authRequired: true,
-      vaultKeyMode: "local_password",
-      user: signedIn && {
-        id: signedIn,
-        username: signedIn,
-        displayName: "Person A",
-        role: signedIn,
-        authMode: "local",
-        email: null,
-      },
-    });
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input), "http://localhost");
-      if (url.pathname === "/api/auth/logout" || url.pathname === "/api/auth/login") {
-        signedIn = url.pathname.endsWith("login") ? JSON.parse(String(init?.body)).username : null;
-        return Response.json(health());
-      }
-      if (init?.method && init.method !== "GET") {
-        changes.push(`${init.method} ${url.pathname}`);
-        return Response.json({ code: "read_only", detail: "" }, { status: 403 });
-      }
-      if (url.pathname === "/api/health") {
-        return Response.json(health());
-      }
-      return Response.json(adjust(url.pathname, await answer(demo, url)));
-    }) as typeof fetch;
-    await render();
-    return { changes };
-  }
-
-  async function render() {
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    root = createRoot(host);
-    await act(async () => {
-      root?.render(
-        createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, createElement(App))),
-      );
-    });
-    await settle();
-  }
-
-  async function settle() {
-    for (let round = 0; round < 5; round += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+    const currentHealth = () =>
+      health({
+        authenticated: signedIn !== null,
+        user: signedIn && { ...TEST_USER, id: signedIn, username: signedIn, role: signedIn },
       });
-    }
+    await openApp(async (request, demo) => {
+      const { method, path, body } = request;
+      if (path === "/api/auth/logout" || path === "/api/auth/login") {
+        signedIn = path.endsWith("login") ? body.username : null;
+        return currentHealth();
+      }
+      if (method !== "GET") {
+        changes.push(`${method} ${path}`);
+        return failure("read_only", 403);
+      }
+      if (path === "/api/health") {
+        return currentHealth();
+      }
+      if (path === "/api/projection/horizon") {
+        return { horizonYears: 6, persisted: true };
+      }
+      const data: any = await demoAnswer(demo, request);
+      if (path === "/api/history/depots") {
+        // Prices of earlier days are missing, so someone who may edit loads them at once.
+        return adjust(path, { ...data, coverage: { ...data.coverage, historicalFetched: false } });
+      }
+      return adjust(path, data);
+    });
+    return { changes };
   }
 
   function buttons(): HTMLButtonElement[] {
     return [...document.querySelectorAll("button")];
-  }
-
-  async function press(label: string) {
-    const button = buttons().find((item) => item.textContent?.includes(label) || item.getAttribute("aria-label") === label);
-    assert.ok(button, `no button "${label}"`);
-    await act(async () => button.click());
-    await settle();
   }
 
   /** Sign out from the profile menu, then in again as somebody else. */
@@ -140,11 +59,7 @@ describe("the read-only role", () => {
       ["home-username", role],
       ["home-password", "person-a-secret"],
     ]) {
-      const input = document.getElementById(id) as HTMLInputElement;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set?.call(input, text);
-        input.dispatchEvent(new window.Event("input", { bubbles: true }));
-      });
+      await fill(document.getElementById(id), text);
     }
     await press(de.auth.login);
   }
@@ -255,9 +170,7 @@ describe("the read-only role", () => {
   });
 
   it("offers no change before the server has said who is signed in", async () => {
-    installDom();
-    globalThis.fetch = (() => new Promise(() => undefined)) as typeof fetch;
-    await render();
+    await openApp(() => new Promise(() => undefined));
     await press(de.header.profile);
     const labels = buttons().map((button) => button.textContent ?? "");
     assert.ok(!labels.some((label) => label.includes(de.header.refresh) || label.includes(de.header.manage)));

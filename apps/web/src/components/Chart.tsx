@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
 
 import { bandPath, chartScale, linePath, scrubIndex, timePositions, timeTicks } from "../chart";
 import { useI18n, type Locale } from "../i18n";
@@ -12,6 +12,8 @@ const RIGHT = 28;
 const DIGIT = 7;
 /** Size until the element has been measured. */
 const UNMEASURED = { width: 760, height: 280 };
+/** One array for every render, so a default does not look like new data. */
+const NONE: never[] = [];
 
 export interface ChartLine {
   key: string;
@@ -56,13 +58,13 @@ export interface ChartLegendItem {
 export function Chart({
   label,
   values,
-  lines = [],
-  bands = [],
-  marks = [],
+  lines = NONE,
+  bands = NONE,
+  marks = NONE,
   positions,
   ticks,
   reading,
-  legend = [],
+  legend = NONE,
   compact = false,
 }: {
   label: string;
@@ -114,20 +116,93 @@ export function Chart({
     return () => observer.disconnect();
   }, []);
 
-  const scale = chartScale(
-    [...values, ...lines.flatMap((line) => line.values), ...bands.flatMap((band) => [...band.lower, ...band.upper])],
-    bands.length > 0,
-  );
-  const grid = [scale.max, scale.min + scale.span / 2, scale.min].map((value) => ({
-    value,
-    text: formatAmount(locale, String(Math.round(value)), 0),
-  }));
-  const left = Math.max(...grid.map((line) => line.text.length)) * DIGIT + 12;
-  const xAt = (index: number) => left + (positions[index] ?? 0) * (width - left - RIGHT);
-  const yAt = (value: number) => TOP + ((scale.max - value) / scale.span) * (height - TOP - BOTTOM);
+  const { scale, left, xAt, yAt, grid } = useMemo(() => {
+    const scale = chartScale(
+      [...values, ...lines.flatMap((line) => line.values), ...bands.flatMap((band) => [...band.lower, ...band.upper])],
+      bands.length > 0,
+    );
+    const grid = [scale.max, scale.min + scale.span / 2, scale.min].map((value) => ({
+      value,
+      text: formatAmount(locale, String(Math.round(value)), 0),
+    }));
+    const left = Math.max(...grid.map((line) => line.text.length)) * DIGIT + 12;
+    const xAt = (index: number) => left + (positions[index] ?? 0) * (width - left - RIGHT);
+    const yAt = (value: number) => TOP + ((scale.max - value) / scale.span) * (height - TOP - BOTTOM);
+    return { scale, left, xAt, yAt, grid };
+  }, [values, lines, bands, positions, width, height, locale]);
   const active = hover !== null && hover < values.length ? hover : null;
-  const line = linePath(values, xAt, yAt);
   const current = reading(active ?? values.length - 1);
+
+  // Everything but the selected point, so moving the pointer does not draw it again.
+  const drawing = useMemo(
+    () => (
+      <>
+        <defs>
+          <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={MAIN_COLOR} stopOpacity="0.28" />
+            <stop offset="100%" stopColor={MAIN_COLOR} stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        {grid.map(({ value, text }) => (
+          <g key={value}>
+            <line x1={left} x2={width - RIGHT} y1={yAt(value)} y2={yAt(value)} stroke="var(--color-line)" strokeWidth="1" />
+            <text x={0} y={yAt(value) + 4} fill="var(--color-muted)" fontSize="12">
+              {text}
+            </text>
+          </g>
+        ))}
+        {bands.map((band) => (
+          <path key={band.key} d={bandPath(band.lower, band.upper, xAt, yAt)} fill={band.color} opacity="0.35" />
+        ))}
+        {bands.length === 0 ? (
+          <path d={bandPath(values.map(() => scale.min), values, xAt, yAt)} fill={`url(#${gradient})`} />
+        ) : null}
+        {lines.map((item) => (
+          <path
+            key={item.key}
+            d={linePath(item.values, xAt, yAt)}
+            fill="none"
+            stroke={item.color}
+            strokeWidth="1.6"
+            strokeDasharray={item.dashed ? "6 4" : undefined}
+            strokeLinejoin="round"
+          />
+        ))}
+        <path
+          d={linePath(values, xAt, yAt)}
+          fill="none"
+          stroke={MAIN_COLOR}
+          strokeWidth="2.2"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
+        {marks.map((index) => (
+          <circle
+            key={index}
+            cx={xAt(index)}
+            cy={yAt(values[index])}
+            r="3.5"
+            fill="var(--color-card)"
+            stroke={MAIN_COLOR}
+            strokeWidth="1.8"
+          />
+        ))}
+        {ticks.map((tick) => (
+          <text
+            key={tick.position}
+            x={left + tick.position * (width - left - RIGHT)}
+            y={height - 6}
+            fill="var(--color-muted)"
+            fontSize="12"
+            textAnchor="middle"
+          >
+            {tick.label}
+          </text>
+        ))}
+      </>
+    ),
+    [values, lines, bands, marks, ticks, gradient, scale, left, xAt, yAt, grid, width, height],
+  );
 
   function select(event: PointerEvent<SVGSVGElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
@@ -154,61 +229,7 @@ export function Chart({
             }
           }}
         >
-          <defs>
-            <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={MAIN_COLOR} stopOpacity="0.28" />
-              <stop offset="100%" stopColor={MAIN_COLOR} stopOpacity="0.02" />
-            </linearGradient>
-          </defs>
-          {grid.map(({ value, text }) => (
-            <g key={value}>
-              <line x1={left} x2={width - RIGHT} y1={yAt(value)} y2={yAt(value)} stroke="var(--color-line)" strokeWidth="1" />
-              <text x={0} y={yAt(value) + 4} fill="var(--color-muted)" fontSize="12">
-                {text}
-              </text>
-            </g>
-          ))}
-          {bands.map((band) => (
-            <path key={band.key} d={bandPath(band.lower, band.upper, xAt, yAt)} fill={band.color} opacity="0.35" />
-          ))}
-          {bands.length === 0 ? (
-            <path d={bandPath(values.map(() => scale.min), values, xAt, yAt)} fill={`url(#${gradient})`} />
-          ) : null}
-          {lines.map((item) => (
-            <path
-              key={item.key}
-              d={linePath(item.values, xAt, yAt)}
-              fill="none"
-              stroke={item.color}
-              strokeWidth="1.6"
-              strokeDasharray={item.dashed ? "6 4" : undefined}
-              strokeLinejoin="round"
-            />
-          ))}
-          <path d={line} fill="none" stroke={MAIN_COLOR} strokeWidth="2.2" strokeLinejoin="round" strokeLinecap="round" />
-          {marks.map((index) => (
-            <circle
-              key={index}
-              cx={xAt(index)}
-              cy={yAt(values[index])}
-              r="3.5"
-              fill="var(--color-card)"
-              stroke={MAIN_COLOR}
-              strokeWidth="1.8"
-            />
-          ))}
-          {ticks.map((tick) => (
-            <text
-              key={tick.position}
-              x={left + tick.position * (width - left - RIGHT)}
-              y={height - 6}
-              fill="var(--color-muted)"
-              fontSize="12"
-              textAnchor="middle"
-            >
-              {tick.label}
-            </text>
-          ))}
+          {drawing}
           {active !== null ? (
             <circle
               cx={xAt(active)}

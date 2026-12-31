@@ -3,8 +3,11 @@
 //! A version 23 ledger upgrades in place. SQLite cannot change a `CHECK`, so
 //! the `users` table is rebuilt, and every stored value has to survive that.
 
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::path::Path;
+
+use common::{schema_version, temp_dir};
 use kinworth_core::{
     authenticate_local, create_envelope, find_oidc_account, hash_password, open_path_with_key,
     pre_upgrade_path, update_user, MasterKey, UserUpdate, ROLE_VIEWER,
@@ -34,14 +37,14 @@ PRAGMA user_version = 23;";
 
 #[test]
 fn migrates_the_users_of_schema_v23_unchanged() {
-    let path = temp_dir().join("ledger-v23.db");
+    let path = temp_dir("schema-v24").join("ledger-v23.db");
     let key = create_envelope("household-secret").unwrap().master_key;
     let before = write_v23(&path, &key);
 
     // The second round opens the upgraded ledger again.
     for _ in 0..2 {
         let conn = open_path_with_key(&path, &key).unwrap();
-        assert_eq!(schema_version(&conn), 24);
+        assert_eq!(schema_version(&conn), 25);
         assert_eq!(users(&conn), before);
     }
 
@@ -69,7 +72,7 @@ fn migrates_the_users_of_schema_v23_unchanged() {
 
 #[test]
 fn the_rebuilt_table_takes_a_viewer_and_keeps_its_rules() {
-    let path = temp_dir().join("ledger-v23.db");
+    let path = temp_dir("schema-v24").join("ledger-v23.db");
     let key = create_envelope("household-secret").unwrap().master_key;
     write_v23(&path, &key);
     let conn = open_path_with_key(&path, &key).unwrap();
@@ -121,22 +124,4 @@ fn users(conn: &Connection) -> Vec<Vec<Value>> {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
-}
-
-fn schema_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap()
-}
-
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v24-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

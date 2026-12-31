@@ -1,28 +1,19 @@
+mod common;
+
 use std::path::PathBuf;
 
+use common::{count, fixture_bytes};
 use kinworth_core::{
     import_bytes, list_transactions, open_in_memory, preview_import_bytes, Connection,
     DepotCsvParser,
 };
 
-fn fixture_bytes() -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic_depot.csv");
-    std::fs::read(path).unwrap()
-}
-
-fn table_count(conn: &Connection, table: &str) -> i64 {
-    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
-    })
-    .unwrap()
-}
-
 fn ledger_counts(conn: &Connection) -> (i64, i64, i64, i64) {
     (
-        table_count(conn, "accounts"),
-        table_count(conn, "transactions"),
-        table_count(conn, "securities"),
-        table_count(conn, "positions"),
+        count(conn, "accounts"),
+        count(conn, "transactions"),
+        count(conn, "securities"),
+        count(conn, "positions"),
     )
 }
 

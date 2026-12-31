@@ -6,9 +6,11 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
+use kinworth_app::CommandError;
 use kinworth_core::{
-    create_user, delete_user, list_users, save_app_settings, set_user_password, update_user,
-    validate_app_settings, AppSettings, AuditAction, UserCreate, UserUpdate,
+    create_user_with_hash, delete_user, list_users, save_app_settings, set_user_password_hash,
+    update_user, validate_app_settings, AppSettings, AuditAction, HashedPassword, UserCreate,
+    UserUpdate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,11 +20,13 @@ use crate::config::RuntimeSettings;
 use crate::error::{ApiError, ApiResult};
 use crate::oidc::callback_redirect_uri;
 use crate::openbao::{
-    load_config, remove_config, save_config, store_vault_key, AuthMode, OpenBaoClient,
-    OpenBaoConfig, OpenBaoError,
+    connect, env_pinned_mismatch, load_config, remove_config, save_config, store_key_and_enable,
+    AuthMode, OpenBaoClient, OpenBaoConfig, OpenBaoError,
 };
-use crate::routes::{no_store, oidc_login_enabled, require_admin, with_ledger, AppState};
-use crate::sso::require_password_admin;
+use crate::routes::{
+    blocking, no_store, oidc_login_enabled, require_admin, state_name, with_ledger, AppState,
+};
+use crate::sso::{require_admin_after_switch, require_password_admin};
 use crate::vault::VaultState;
 
 #[derive(Debug, Serialize)]
@@ -103,7 +107,7 @@ pub(crate) async fn list_admin_users(
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
     let users = with_ledger(&state, |conn| {
-        list_users(conn).map_err(|err| kinworth_app::CommandError::new("database", err.to_string()))
+        list_users(conn).map_err(|err| CommandError::new("database", err.to_string()))
     })?;
     Ok(admin_json(UsersView { users }))
 }
@@ -115,28 +119,31 @@ pub(crate) async fn create_admin_user(
     Json(body): Json<CreateUserBody>,
 ) -> ApiResult<Response> {
     let actor = require_admin(&state, &headers)?;
-    let user = with_ledger(&state, |conn| {
-        create_user(
-            conn,
-            UserCreate {
-                username: body.username,
-                display_name: body.display_name,
-                role: body.role,
-                auth_mode: body.auth_mode,
-                password: body.password,
-                oidc_subject: body.oidc_subject,
-                oidc_email: body.oidc_email,
-                is_break_glass: body.is_break_glass.unwrap_or(false),
-            },
-        )
-        .map_err(map_user_error)
-    })?;
-    Event::new(AuditAction::UserCreated)
-        .via(client)
-        .by(&actor)
-        .on(&user.username)
-        .detail(user_summary(&user))
-        .record(&state);
+    let input = UserCreate {
+        username: body.username,
+        display_name: body.display_name,
+        role: body.role,
+        auth_mode: body.auth_mode,
+        password: body.password,
+        oidc_subject: body.oidc_subject,
+        oidc_email: body.oidc_email,
+        is_break_glass: body.is_break_glass.unwrap_or(false),
+    };
+    let user = blocking("background task failed", move || {
+        // Hashing is slow on purpose, so it does not hold the ledger.
+        let hash = input.hash_password().map_err(CommandError::from_ledger)?;
+        let user = with_ledger(&state, |conn| {
+            create_user_with_hash(conn, input, hash.as_ref()).map_err(CommandError::from_ledger)
+        })?;
+        Event::new(AuditAction::UserCreated)
+            .via(client)
+            .by(&actor)
+            .on(&user.username)
+            .detail(user_summary(&user))
+            .record(&state);
+        Ok(user)
+    })
+    .await?;
     Ok(admin_json_status(StatusCode::CREATED, user))
 }
 
@@ -149,7 +156,7 @@ pub(crate) async fn patch_admin_user(
 ) -> ApiResult<Response> {
     let actor = require_admin(&state, &headers)?;
     let (user, access_changed, changes) = change_users(&state, |conn| {
-        let before = kinworth_core::get_user(conn, &id).map_err(map_user_error)?;
+        let before = kinworth_core::get_user(conn, &id).map_err(CommandError::from_ledger)?;
         let user = update_user(
             conn,
             &id,
@@ -163,7 +170,7 @@ pub(crate) async fn patch_admin_user(
                 is_break_glass: body.is_break_glass,
             },
         )
-        .map_err(map_user_error)?;
+        .map_err(CommandError::from_ledger)?;
         let access_changed = !user.is_active
             || user.auth_mode != before.auth_mode
             || user.oidc_subject != before.oidc_subject
@@ -188,18 +195,20 @@ pub(crate) async fn patch_admin_user(
 /// Change users, unless that takes the last way to sign in as an administrator.
 fn change_users<T>(
     state: &AppState,
-    change: impl FnOnce(&kinworth_core::Connection) -> Result<T, kinworth_app::CommandError>,
+    change: impl FnOnce(&kinworth_core::Connection) -> Result<T, CommandError>,
 ) -> ApiResult<T> {
     with_ledger(state, |conn| {
         let tx = conn
             .unchecked_transaction()
-            .map_err(|err| map_user_error(err.into()))?;
-        let had_way_in = kinworth_core::has_password_admin(&tx).map_err(map_user_error)?;
+            .map_err(|err| CommandError::from_ledger(err.into()))?;
+        let had_way_in =
+            kinworth_core::has_password_admin(&tx).map_err(CommandError::from_ledger)?;
         let changed = change(&tx)?;
         if had_way_in && !oidc_login_enabled(state) {
             require_password_admin(state, &tx)?;
         }
-        tx.commit().map_err(|err| map_user_error(err.into()))?;
+        tx.commit()
+            .map_err(|err| CommandError::from_ledger(err.into()))?;
         Ok(changed)
     })
 }
@@ -219,15 +228,21 @@ pub(crate) async fn set_admin_user_password(
     Json(body): Json<PasswordBody>,
 ) -> ApiResult<Response> {
     let actor = require_admin(&state, &headers)?;
-    let user = with_ledger(&state, |conn| {
-        set_user_password(conn, &id, &body.password).map_err(map_user_error)
-    })?;
-    revoke_sessions(&state, &headers, &id);
-    Event::new(AuditAction::PasswordReset)
-        .via(client)
-        .by(&actor)
-        .on(&user.username)
-        .record(&state);
+    let user = blocking("background task failed", move || {
+        // Hashing is slow on purpose, so it does not hold the ledger.
+        let hash = HashedPassword::new(&body.password).map_err(CommandError::from_ledger)?;
+        let user = with_ledger(&state, |conn| {
+            set_user_password_hash(conn, &id, &hash).map_err(CommandError::from_ledger)
+        })?;
+        revoke_sessions(&state, &headers, &id);
+        Event::new(AuditAction::PasswordReset)
+            .via(client)
+            .by(&actor)
+            .on(&user.username)
+            .record(&state);
+        Ok(user)
+    })
+    .await?;
     Ok(admin_json(user))
 }
 
@@ -246,8 +261,8 @@ pub(crate) async fn delete_admin_user(
         ));
     }
     let deleted = change_users(&state, |conn| {
-        let user = kinworth_core::get_user(conn, &id).map_err(map_user_error)?;
-        delete_user(conn, &id).map_err(map_user_error)?;
+        let user = kinworth_core::get_user(conn, &id).map_err(CommandError::from_ledger)?;
+        delete_user(conn, &id).map_err(CommandError::from_ledger)?;
         Ok(user)
     })?;
     revoke_sessions(&state, &headers, &id);
@@ -289,7 +304,7 @@ pub(crate) async fn put_admin_settings(
         snapshot_time: body.snapshot_time,
         snapshot_tz: body.snapshot_tz,
     };
-    let validated = validate_app_settings(&incoming).map_err(map_user_error)?;
+    let validated = validate_app_settings(&incoming).map_err(CommandError::from_ledger)?;
     if body.oidc_enabled == Some(true) && state.oidc_config().is_none() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -302,15 +317,10 @@ pub(crate) async fn put_admin_settings(
             require_password_admin(&state, conn)?;
         }
         save_app_settings(conn, &validated)
-            .map_err(|err| kinworth_app::CommandError::new("invalid_settings", err.to_string()))
+            .map_err(|err| CommandError::new("invalid_settings", err.to_string()))
     })?;
     if let Ok(mut runtime) = state.runtime.lock() {
         runtime.apply_stored(&validated);
-    }
-    if let Ok(ledger) = state.vault.ledger() {
-        if let Ok(conn) = ledger.lock() {
-            let _ = kinworth_core::set_snapshot_timezone(&conn, &validated.snapshot_tz);
-        }
     }
     let changes = settings_changes(&before, &state.runtime_settings());
     if !changes.is_empty() {
@@ -351,7 +361,7 @@ pub(crate) async fn download_admin_backup(
     let actor = require_admin(&state, &headers)?;
     let stamp = backup_stamp(&state);
     let filename = format!("kinworth-backup-{stamp}.tar");
-    let bytes = tokio::task::spawn_blocking({
+    let bytes = blocking("backup task failed", {
         let state = state.clone();
         move || {
             write_backup(&state).inspect(|_| {
@@ -362,14 +372,7 @@ pub(crate) async fn download_admin_backup(
             })
         }
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("backup task failed: {err}"),
-        )
-    })??;
+    .await?;
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
@@ -485,6 +488,9 @@ pub(crate) struct OpenBaoBody {
     role_id: Option<String>,
     secret_id: Option<String>,
     token: Option<String>,
+    /// Only for the switch: replace the key of another ledger at this path.
+    #[serde(default)]
+    overwrite_key: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -510,18 +516,11 @@ pub(crate) async fn get_admin_openbao(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
-    let view = tokio::task::spawn_blocking({
+    let view = blocking("OpenBao status task failed", {
         let state = state.clone();
-        move || openbao_view(&state)
+        move || Ok(openbao_view(&state))
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("OpenBao status task failed: {err}"),
-        )
-    })?;
+    .await?;
     Ok(admin_json(view))
 }
 
@@ -531,18 +530,11 @@ pub(crate) async fn test_admin_openbao(
     Json(body): Json<OpenBaoBody>,
 ) -> ApiResult<Response> {
     require_admin(&state, &headers)?;
-    let result = tokio::task::spawn_blocking({
+    let result = blocking("OpenBao test task failed", {
         let state = state.clone();
-        move || test_openbao(&state, body)
+        move || Ok(test_openbao(&state, body))
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("OpenBao test task failed: {err}"),
-        )
-    })?;
+    .await?;
     Ok(admin_json(result))
 }
 
@@ -553,10 +545,11 @@ pub(crate) async fn enable_admin_openbao(
     Json(body): Json<OpenBaoBody>,
 ) -> ApiResult<Response> {
     let actor = require_admin(&state, &headers)?;
-    if state.vault.status().state != VaultState::Unlocked {
-        return Err(ApiError::locked(state_name_locked(&state)));
+    let vault_state = state.vault.status().state;
+    if vault_state != VaultState::Unlocked {
+        return Err(ApiError::locked(state_name(vault_state)));
     }
-    let view = tokio::task::spawn_blocking({
+    let view = blocking("OpenBao enable task failed", {
         let state = state.clone();
         move || {
             enable_openbao(&state, body).inspect(|_| {
@@ -567,14 +560,7 @@ pub(crate) async fn enable_admin_openbao(
             })
         }
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("OpenBao enable task failed: {err}"),
-        )
-    })??;
+    .await?;
     Ok(admin_json(view))
 }
 
@@ -586,10 +572,11 @@ pub(crate) async fn disable_admin_openbao(
 ) -> ApiResult<Response> {
     let actor = require_admin(&state, &headers)?;
     let body = body.map(|Json(value)| value).unwrap_or_default();
-    let view = tokio::task::spawn_blocking({
+    let view = blocking("OpenBao disable task failed", {
         let state = state.clone();
+        let own_session = session_token(&headers);
         move || {
-            disable_openbao(&state, body).inspect(|_| {
+            disable_openbao(&state, body, own_session.as_deref()).inspect(|_| {
                 Event::new(AuditAction::OpenBaoDisabled)
                     .via(client)
                     .by(&actor)
@@ -597,14 +584,7 @@ pub(crate) async fn disable_admin_openbao(
             })
         }
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("OpenBao disable task failed: {err}"),
-        )
-    })??;
+    .await?;
     Ok(admin_json(view))
 }
 
@@ -735,21 +715,34 @@ fn enable_openbao(state: &AppState, body: OpenBaoBody) -> ApiResult<OpenBaoView>
     if state.vault.status().state != VaultState::Unlocked {
         return Err(ApiError::locked("locked"));
     }
-    let mut config = merge_config(state, body).map_err(map_openbao_error)?;
-    let client = OpenBaoClient::from_config(&config).map_err(map_openbao_error)?;
-    client.health().map_err(map_openbao_error)?;
-    client.authenticate().map_err(map_openbao_error)?;
+    with_ledger(state, |conn| require_admin_after_switch(state, conn))?;
+    let overwrite = body.overwrite_key;
+    let config = merge_config(state, body).map_err(map_openbao_error)?;
+    if let Some(name) = env_pinned_mismatch(&config) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!(
+                "{name} fixes this value in the environment of the server. \
+                 Change or remove the variable and restart the server."
+            ),
+        ));
+    }
+    let client = connect(&config).map_err(map_openbao_error)?;
     let dek = state
         .vault
         .export_active_dek()
         .map_err(|err| ApiError::new(StatusCode::CONFLICT, "locked", err.to_string()))?;
-    store_vault_key(&client, &dek).map_err(map_openbao_error)?;
-    config.enabled = true;
-    save_config(state.vault.db_path(), &config).map_err(map_openbao_error)?;
+    store_key_and_enable(&client, state.vault.db_path(), &config, &dek, overwrite)
+        .map_err(map_openbao_error)?;
     Ok(openbao_view(state))
 }
 
-fn disable_openbao(state: &AppState, body: OpenBaoDisableBody) -> ApiResult<OpenBaoView> {
+fn disable_openbao(
+    state: &AppState,
+    body: OpenBaoDisableBody,
+    own_session: Option<&str>,
+) -> ApiResult<OpenBaoView> {
     let _guard = state.openbao.lock_writes();
     if body.confirm != Some(true) {
         return Err(ApiError::new(
@@ -778,12 +771,13 @@ fn disable_openbao(state: &AppState, body: OpenBaoDisableBody) -> ApiResult<Open
     let force = body.force.unwrap_or(false);
     let db_path = state.vault.db_path();
     let config = load_config(db_path);
+    let dek = state.vault.export_active_dek()?;
     let recovery = state.vault.replace_password_wrap(&password, || {
         remove_config(db_path).map_err(map_openbao_error)?;
         if !config.is_ready() && (config.address.trim().is_empty() || !config.has_secret()) {
             return Ok(());
         }
-        match OpenBaoClient::from_config(&config).and_then(|client| client.delete_vault_key()) {
+        match OpenBaoClient::from_config(&config).and_then(|client| client.delete_vault_key(&dek)) {
             Ok(()) | Err(OpenBaoError::NotFound) => Ok(()),
             Err(_) if force => Ok(()),
             Err(OpenBaoError::Unreachable | OpenBaoError::Sealed) => Ok(()),
@@ -794,6 +788,9 @@ fn disable_openbao(state: &AppState, body: OpenBaoDisableBody) -> ApiResult<Open
             }
         }
     })?;
+    // `admin` has the new password now. Do this before the view, which waits
+    // for OpenBao.
+    state.sessions.revoke_others(own_session);
     let mut view = openbao_view(state);
     view.recovery_key = Some(recovery);
     Ok(view)
@@ -846,6 +843,7 @@ fn map_openbao_error(err: OpenBaoError) -> ApiError {
             StatusCode::BAD_GATEWAY
         }
         OpenBaoError::NotFound => StatusCode::NOT_FOUND,
+        OpenBaoError::KeyExists => StatusCode::CONFLICT,
         OpenBaoError::Unexpected(_) => StatusCode::BAD_GATEWAY,
     };
     ApiError::new(status, err.outcome(), err.message())
@@ -855,44 +853,4 @@ fn nonempty_opt(value: Option<String>) -> Option<String> {
     value
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
-}
-
-fn state_name_locked(state: &AppState) -> &'static str {
-    match state.vault.status().state {
-        VaultState::NeedsSetup => "needs_setup",
-        VaultState::Locked => "locked",
-        VaultState::Unlocked => "unlocked",
-    }
-}
-
-pub(crate) fn map_user_error(err: kinworth_core::Error) -> kinworth_app::CommandError {
-    match err {
-        kinworth_core::Error::UnknownUser(id) => {
-            kinworth_app::CommandError::new("unknown_user", format!("user '{id}' was not found"))
-        }
-        kinworth_core::Error::DuplicateUsername(name) => kinworth_app::CommandError::new(
-            "duplicate_username",
-            format!("username '{name}' already exists"),
-        ),
-        kinworth_core::Error::DuplicateOidcSubject(subject) => kinworth_app::CommandError::new(
-            "duplicate_oidc_subject",
-            format!("OIDC subject '{subject}' already exists"),
-        ),
-        kinworth_core::Error::LastAdmin => kinworth_app::CommandError::new(
-            "last_admin",
-            "the last active admin cannot be removed or demoted",
-        ),
-        kinworth_core::Error::PasswordTooShort => kinworth_app::CommandError::new(
-            "password_too_short",
-            "password must be at least 10 characters",
-        ),
-        kinworth_core::Error::InvalidUser(detail)
-        | kinworth_core::Error::InvalidSettings(detail) => {
-            kinworth_app::CommandError::new("invalid_request", detail)
-        }
-        kinworth_core::Error::InvalidTimezone(tz) => {
-            kinworth_app::CommandError::new("invalid_timezone", format!("invalid time zone '{tz}'"))
-        }
-        other => kinworth_app::CommandError::new("database", other.to_string()),
-    }
 }

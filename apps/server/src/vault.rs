@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use kinworth_core::{
     abort_encrypted_copy, commit_encrypted_copy, copy_ledger, create_envelope, create_kms_envelope,
     finish_interrupted_encryption, is_plaintext_sqlite, key_file_exists, load_key_file, open_path,
-    open_path_with_key, prepare_encrypted_copy, remove_key_file, replace_household_password,
-    rewrap_password, rotate_recovery, save_key_file, set_snapshot_timezone, unwrap_with_password,
-    unwrap_with_recovery, validate_password, Connection, CreatedEnvelope, Error, KeyFile,
-    MasterKey, RecoveryKey, Result,
+    open_path_to_copy, open_path_with_key, prepare_encrypted_copy, remove_key_file,
+    replace_household_password, rewrap_password, rotate_recovery, save_key_file,
+    set_snapshot_timezone, unwrap_with_password, unwrap_with_recovery, validate_password,
+    Connection, CreatedEnvelope, Error, KeyFile, MasterKey, RecoveryKey, Result,
 };
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -396,7 +396,7 @@ impl Vault {
             }
         };
         self.swap_key_file(&key_file, &rotated, || {
-            replace_household_password(&*lock_ledger(&ledger)?, None, new_password)
+            replace_household_password(&lock_ledger(&ledger), None, new_password)
         })?;
         if let Some(opened) = opened {
             let mut inner = self.lock_inner()?;
@@ -422,11 +422,7 @@ impl Vault {
         }
         let next = rewrap_password(&key_file, &master, new_password)?;
         self.swap_key_file(&key_file, &next, || {
-            replace_household_password(
-                &*lock_ledger(&ledger)?,
-                Some(current_password),
-                new_password,
-            )
+            replace_household_password(&lock_ledger(&ledger), Some(current_password), new_password)
         })
     }
 
@@ -449,9 +445,7 @@ impl Vault {
         self.swap_key_file(&key_file, &rotated, then)?;
         // The new password is in force now, so a failure here must not hide the
         // recovery key.
-        if let Err(err) = lock_ledger(&ledger)
-            .and_then(|conn| replace_household_password(&conn, None, new_password))
-        {
+        if let Err(err) = replace_household_password(&lock_ledger(&ledger), None, new_password) {
             tracing::error!("the administrator kept the previous password: {err}");
         }
         Ok(recovery.display())
@@ -484,12 +478,16 @@ impl Vault {
 
     /// Write a consistent copy of the ledger to the new file `dest`.
     ///
-    /// The copy keeps SQLCipher encryption when the live file is encrypted.
+    /// The copy keeps SQLCipher encryption when the live file is encrypted. It
+    /// can take seconds, so it has a connection of its own, and requests go on.
     pub fn backup_to(&self, dest: &Path) -> Result<()> {
-        let ledger = self.ledger()?;
-        let conn = ledger
-            .lock()
-            .map_err(|_| Error::Encryption("ledger lock poisoned".to_string()))?;
+        let master_key = match &*self.lock_inner()? {
+            VaultInner::Unlocked(unlocked) => unlocked.master_key.clone(),
+            VaultInner::NeedsSetup { .. } | VaultInner::Locked { .. } => {
+                return Err(Error::Encryption("the ledger is locked".to_string()));
+            }
+        };
+        let conn = open_path_to_copy(&self.db_path, master_key.as_ref())?;
         copy_ledger(&conn, dest)
     }
 
@@ -510,10 +508,21 @@ impl Vault {
     }
 }
 
-fn lock_ledger(ledger: &Mutex<Connection>) -> Result<MutexGuard<'_, Connection>> {
-    ledger
-        .lock()
-        .map_err(|_| Error::Encryption("ledger lock poisoned".to_string()))
+/// Lock a connection to the ledger, also when an earlier request panicked with it.
+///
+/// Such a panic can leave a savepoint open. Everything written after it would only
+/// be stored when somebody releases it, so it is rolled back.
+pub(crate) fn lock_ledger(ledger: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    ledger.lock().unwrap_or_else(|poisoned| {
+        let conn = poisoned.into_inner();
+        if !conn.is_autocommit() {
+            if let Err(err) = conn.execute_batch("ROLLBACK") {
+                tracing::error!("could not roll back an unfinished change: {err}");
+            }
+        }
+        ledger.clear_poison();
+        conn
+    })
 }
 
 fn plaintext_ledger_present(path: &Path) -> Result<bool> {
@@ -547,4 +556,36 @@ fn open_insecure(path: &Path) -> Result<UnlockedLedger> {
         ledger: Arc::new(Mutex::new(ledger)),
         refresh_ledger: Arc::new(Mutex::new(refresh)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_neither_blocks_the_ledger_nor_leaves_a_change_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path().join("ledger.db"), true).unwrap();
+        let ledger = vault.ledger().unwrap();
+        lock_ledger(&ledger)
+            .execute_batch("CREATE TABLE notes (text TEXT)")
+            .unwrap();
+        let panicked = std::panic::catch_unwind(|| {
+            let conn = lock_ledger(&ledger);
+            conn.execute_batch("SAVEPOINT change; INSERT INTO notes VALUES ('half');")
+                .unwrap();
+            panic!("a request fails");
+        });
+        assert!(panicked.is_err());
+
+        lock_ledger(&ledger)
+            .execute_batch("INSERT INTO notes VALUES ('next')")
+            .unwrap();
+        assert!(!ledger.is_poisoned());
+        let other = vault.refresh_ledger().unwrap();
+        let stored: String = lock_ledger(&other)
+            .query_row("SELECT group_concat(text) FROM notes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, "next");
+    }
 }

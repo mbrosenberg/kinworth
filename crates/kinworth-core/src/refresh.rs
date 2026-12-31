@@ -7,6 +7,9 @@
 //! lookup, no quote fetch, and no failure report. It counts as skipped until
 //! the override is cleared.
 //!
+//! A [`RefreshMode::Scheduled`] run also skips every instrument that already
+//! has an automatic price from today. A run the user asks for fetches it again.
+//!
 //! The network calls are slow. The server runs a refresh on a connection of
 //! its own, so the connection that serves requests is never held across them.
 
@@ -18,7 +21,9 @@ use rusqlite::Connection;
 use crate::cash::list_account_cash;
 use crate::cashflow::{list_member_incomes, list_recurring_expenses};
 use crate::crypto::list_crypto_holdings;
-use crate::crypto_price::{fetch_and_store_crypto_price, held_crypto_symbols};
+use crate::crypto_price::{
+    fetch_and_store_crypto_price, held_crypto_symbols, AUTOMATIC_CRYPTO_SOURCES,
+};
 use crate::currency::crypto_instrument_id;
 use crate::db_util::parse_date;
 use crate::error::Result;
@@ -27,7 +32,7 @@ use crate::fund_price::{
     SWISS_FUND_DATA_SOURCE,
 };
 use crate::fx_provider::EcbFxProvider;
-use crate::historical_market::isins_with_history;
+use crate::historical_market::has_history;
 use crate::http::MarketHttp;
 use crate::listings::{get_listing, list_listings};
 use crate::manual::list_manual_items;
@@ -39,6 +44,15 @@ use crate::pricing::{
 use crate::settings::get_base_currency;
 use crate::storage::{list_positions, list_transactions};
 use crate::yahoo::resolve_listing_from_yahoo_search;
+
+/// Who asked for a refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshMode {
+    /// The user. Every price is fetched again.
+    Explicit,
+    /// The scheduler. Prices of today are kept, to spare the providers.
+    Scheduled,
+}
 
 /// One instrument that could not be priced during refresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +91,11 @@ pub struct RefreshReport {
 }
 
 /// Resolve missing listings, fetch daily closes, then fetch needed FX pairs.
-pub fn refresh_market_data(conn: &Connection, http: &impl MarketHttp) -> Result<RefreshReport> {
+pub fn refresh_market_data(
+    conn: &Connection,
+    http: &impl MarketHttp,
+    mode: RefreshMode,
+) -> Result<RefreshReport> {
     let today = crate::settings::snapshot_today(conn)?;
     let aliases = crate::isin_alias::alias_map(conn)?;
     let retired = crate::isin_alias::aliased_from_isins(conn)?;
@@ -116,15 +134,9 @@ pub fn refresh_market_data(conn: &Connection, http: &impl MarketHttp) -> Result<
     let mut prices_failed = 0u64;
     let mut failed_prices = Vec::new();
     for (index, isin) in isin_list.iter().enumerate() {
-        let already_today = crate::pricing::list_market_prices(conn, Some(isin))?
-            .iter()
-            .any(|quote| {
-                quote.as_of_date == today
-                    && AUTOMATIC_PRICE_SOURCES
-                        .iter()
-                        .any(|source| quote.source == *source)
-            });
-        if already_today {
+        if mode == RefreshMode::Scheduled
+            && priced_today(conn, isin, today, AUTOMATIC_PRICE_SOURCES)?
+        {
             prices_skipped += 1;
             continue;
         }
@@ -151,19 +163,9 @@ pub fn refresh_market_data(conn: &Connection, http: &impl MarketHttp) -> Result<
             crypto_skipped += 1;
             continue;
         }
-        let already_today = list_market_prices(conn, Some(&instrument))?
-            .iter()
-            .any(|quote| {
-                quote.as_of_date == today
-                    && matches!(
-                        quote.source.as_str(),
-                        crate::crypto_price::COINGECKO_SOURCE
-                            | crate::crypto_price::KRAKEN_SOURCE
-                            | crate::crypto_price::BINANCE_SOURCE
-                            | crate::yahoo::YAHOO_SOURCE
-                    )
-            });
-        if already_today {
+        if mode == RefreshMode::Scheduled
+            && priced_today(conn, &instrument, today, AUTOMATIC_CRYPTO_SOURCES)?
+        {
             crypto_skipped += 1;
             continue;
         }
@@ -253,6 +255,18 @@ pub fn refresh_market_data(conn: &Connection, http: &impl MarketHttp) -> Result<
     })
 }
 
+/// True when one of `sources` already has a price of `today`.
+fn priced_today(
+    conn: &Connection,
+    instrument: &str,
+    today: NaiveDate,
+    sources: &[&str],
+) -> Result<bool> {
+    Ok(list_market_prices(conn, Some(instrument))?
+        .iter()
+        .any(|quote| quote.as_of_date == today && sources.contains(&quote.source.as_str())))
+}
+
 fn needed_currencies(conn: &Connection) -> Result<BTreeSet<String>> {
     let mut codes = BTreeSet::new();
     codes.insert(get_base_currency(conn)?);
@@ -311,10 +325,13 @@ pub fn market_freshness(conn: &Connection) -> Result<MarketFreshness> {
     let mut cached_quote_count = 0u64;
     let mut fallback_quote_count = 0u64;
     // SQLite takes the other columns of a MAX() query from the row that holds
-    // the maximum, so this is the newest quote of each instrument.
+    // the maximum, so this is the newest quote of each instrument. The newest
+    // day comes from an index, and only the rows of that day are read.
     let mut newest = conn.prepare(
-        "SELECT as_of_date, source, MAX(as_of_date || fetched_at)
-         FROM market_prices GROUP BY isin",
+        "SELECT m.as_of_date, m.source, MAX(m.fetched_at)
+         FROM (SELECT isin, MAX(as_of_date) AS newest FROM market_prices GROUP BY isin) n
+         JOIN market_prices m ON m.isin = n.isin AND m.as_of_date = n.newest
+         GROUP BY m.isin",
     )?;
     let rows = newest.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -328,14 +345,13 @@ pub fn market_freshness(conn: &Connection) -> Result<MarketFreshness> {
             fallback_quote_count += 1;
         }
     }
-    let historical = isins_with_history(conn)?;
     let mut missing_historical_count = 0u64;
     let mut seen = BTreeSet::new();
     for position in list_positions(conn)? {
         if position.shares.is_zero() || !seen.insert(position.isin.clone()) {
             continue;
         }
-        if !historical.contains(&position.isin) {
+        if !has_history(conn, &position.isin)? {
             missing_historical_count += 1;
         }
     }
@@ -434,7 +450,7 @@ mod tests {
     #[test]
     fn offline_refresh_leaves_an_empty_cache_empty() {
         let conn = open_in_memory().unwrap();
-        let report = refresh_market_data(&conn, &OfflineHttp).unwrap();
+        let report = refresh_market_data(&conn, &OfflineHttp, RefreshMode::Scheduled).unwrap();
         assert_eq!(report.prices_updated, 0);
         assert_eq!(report.fx_updated, 0);
         assert!(report.prices_as_of.is_none());
@@ -498,7 +514,7 @@ mod tests {
             gets: HashMap::new(),
             seen: RefCell::new(Vec::new()),
         };
-        let report = refresh_market_data(&conn, &http).unwrap();
+        let report = refresh_market_data(&conn, &http, RefreshMode::Scheduled).unwrap();
         assert_eq!(report.prices_skipped, 1);
         assert_eq!(report.prices_updated, 0);
         assert_eq!(report.prices_failed, 0);
@@ -521,7 +537,7 @@ mod tests {
         assert_eq!(prices[0].source, crate::pricing::MANUAL_SOURCE);
 
         crate::pricing::clear_manual_price(&conn, "CH00SYNTH001").unwrap();
-        let after_clear = refresh_market_data(&conn, &http).unwrap();
+        let after_clear = refresh_market_data(&conn, &http, RefreshMode::Scheduled).unwrap();
         assert_eq!(after_clear.prices_skipped, 0);
         assert_eq!(after_clear.prices_failed, 1);
         assert!(http
@@ -603,7 +619,7 @@ mod tests {
             seen: RefCell::new(Vec::new()),
         };
         assert!(list_market_prices(&conn, None).unwrap().is_empty());
-        let report = refresh_market_data(&conn, &http).unwrap();
+        let report = refresh_market_data(&conn, &http, RefreshMode::Scheduled).unwrap();
         assert!(report.prices_failed >= 1);
         assert!(report
             .failed_prices
@@ -695,7 +711,7 @@ mod tests {
             gets: HashMap::new(),
             seen: RefCell::new(Vec::new()),
         };
-        let report = refresh_market_data(&conn, &http).unwrap();
+        let report = refresh_market_data(&conn, &http, RefreshMode::Scheduled).unwrap();
         assert_eq!(report.prices_skipped, 1);
         assert_eq!(report.prices_failed, 0);
         assert!(http
@@ -703,6 +719,66 @@ mod tests {
             .borrow()
             .iter()
             .all(|url| !url.contains("SAMP") && !url.contains("CH00SYNTH001")));
+    }
+
+    #[test]
+    fn only_a_scheduled_refresh_keeps_the_prices_of_today() {
+        let mut conn = open_in_memory().unwrap();
+        import_bytes(
+            &mut conn,
+            &DepotCsvParser,
+            "Sample",
+            Some("synthetic.csv"),
+            b"date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,security name\n2024-01-15,Buy,CHF,9,4,36,,,CH00SYNTH001,36,CHF,Sample CHF Fund\n",
+        )
+        .unwrap();
+        crate::crypto::create_crypto_holding(
+            &conn,
+            crate::crypto::CryptoHoldingInput {
+                symbol: "BTC".to_string(),
+                name: None,
+                quantity: Decimal::ONE,
+                avg_buy_price: None,
+                cost_currency: None,
+                account_key: None,
+                wallet_label: None,
+                coingecko_id: None,
+                owner_id: None,
+                institution: None,
+            },
+        )
+        .unwrap();
+        crate::listings::set_manual_ticker(&conn, "CH00SYNTH001", "SAMP", None, None).unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        for (instrument, source) in [
+            ("CH00SYNTH001", crate::yahoo::YAHOO_SOURCE),
+            ("CRYPTO:BTC", crate::crypto_price::COINGECKO_SOURCE),
+        ] {
+            crate::pricing::set_manual_price(
+                &conn,
+                instrument,
+                &today.to_string(),
+                Decimal::from_str("11").unwrap(),
+                "CHF",
+                Some(source),
+            )
+            .unwrap();
+        }
+        let http = RecordingHttp {
+            gets: HashMap::new(),
+            seen: RefCell::new(Vec::new()),
+        };
+        let asked = |needle: &str| http.seen.borrow().iter().any(|url| url.contains(needle));
+
+        let scheduled = refresh_market_data(&conn, &http, RefreshMode::Scheduled).unwrap();
+        assert_eq!((scheduled.prices_skipped, scheduled.crypto_skipped), (1, 1));
+        assert!(!asked("SAMP") && !asked("bitcoin"));
+
+        let explicit = refresh_market_data(&conn, &http, RefreshMode::Explicit).unwrap();
+        assert_eq!((explicit.prices_skipped, explicit.crypto_skipped), (0, 0));
+        assert!(asked("SAMP") && asked("bitcoin"));
+        let kept = list_market_prices(&conn, Some("CH00SYNTH001")).unwrap();
+        assert_eq!(kept.len(), 1, "a failed fetch keeps the cached price");
     }
 
     #[test]
@@ -759,5 +835,133 @@ mod tests {
         );
         assert_eq!(freshness.cached_quote_count, 1);
         assert_eq!(freshness.fallback_quote_count, 1);
+    }
+
+    /// The freshness numbers with one query per question.
+    fn freshness_by_query(conn: &Connection) -> MarketFreshness {
+        let today = crate::settings::snapshot_today(conn).unwrap();
+        let last_market_refresh_at = conn
+            .query_row(
+                "SELECT MAX(fetched_at) FROM (
+                     SELECT MAX(fetched_at) AS fetched_at FROM market_prices
+                     UNION ALL
+                     SELECT MAX(fetched_at) FROM fx_rates
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // SQLite takes the other columns of a MAX() query from the row that
+        // holds the maximum.
+        let newest: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT as_of_date, source, MAX(as_of_date || fetched_at)
+                 FROM market_prices GROUP BY isin",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let missing_historical_count = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT isin) FROM positions
+                 WHERE shares != '0'
+                   AND isin NOT IN (SELECT DISTINCT isin FROM historical_security_prices)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        let count = |keep: &dyn Fn(&(String, String)) -> bool| {
+            newest.iter().filter(|quote| keep(quote)).count() as u64
+        };
+        MarketFreshness {
+            last_market_refresh_at,
+            cached_quote_count: count(&|(as_of, _)| parse_date(as_of).unwrap() < today),
+            fallback_quote_count: count(&|(_, source)| is_fallback_source(source)),
+            missing_historical_count: missing_historical_count as u64,
+        }
+    }
+
+    #[test]
+    fn market_freshness_equals_one_query_per_question() {
+        let mut conn = open_in_memory().unwrap();
+        assert_eq!(market_freshness(&conn).unwrap(), freshness_by_query(&conn));
+        let csv = b"date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,security name
+2024-01-15,Buy,CHF,9,4,36,,,IE00SYNTH001,36,CHF,Fund One
+2024-01-15,Buy,CHF,9,4,36,,,IE00SYNTH002,36,CHF,Fund Two
+2024-01-15,Buy,CHF,9,4,36,,,IE00SYNTH003,36,CHF,Fund Three
+2024-01-15,Buy,CHF,9,4,36,,,IE00SYNTH004,36,CHF,Fund Four
+2024-01-16,Sell,CHF,9,4,36,,,IE00SYNTH004,-36,CHF,Fund Four
+";
+        import_bytes(&mut conn, &DepotCsvParser, "Sample", None, csv).unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap().to_string();
+        // Newest day before newest fetch, a tie that each of the two sources
+        // wins once, and the last fetch on a row that is not the newest quote.
+        for (isin, as_of, currency, source, fetched) in [
+            (
+                "IE00SYNTH001",
+                "2024-06-01",
+                "CHF",
+                FUW_SOURCE,
+                "2024-06-30",
+            ),
+            ("IE00SYNTH001", "2024-06-02", "CHF", "yahoo", "2024-06-03"),
+            ("IE00SYNTH002", "2024-06-02", "USD", "yahoo", "2024-06-03"),
+            (
+                "IE00SYNTH002",
+                "2024-06-02",
+                "CHF",
+                FUW_SOURCE,
+                "2024-06-03",
+            ),
+            (
+                "IE00SYNTH003",
+                "2024-06-02",
+                "USD",
+                ONVISTA_SOURCE,
+                "2024-06-03",
+            ),
+            ("IE00SYNTH003", "2024-06-02", "CHF", "yahoo", "2024-06-03"),
+            ("IE00SYNTH004", &today, "CHF", ONVISTA_SOURCE, "2024-06-04"),
+        ] {
+            conn.execute(
+                "INSERT INTO market_prices (isin, as_of_date, price, currency, source, fetched_at)
+                 VALUES (?1, ?2, '9', ?3, ?4, ?5 || 'T06:15:00Z')",
+                rusqlite::params![isin, as_of, currency, source, fetched],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO historical_security_prices
+                (isin, price_date, price, currency, source, fetched_at)
+             VALUES ('IE00SYNTH002', '2024-06-02', '9', 'CHF', 'yahoo', '2024-06-03T06:15:00Z')",
+            [],
+        )
+        .unwrap();
+        let freshness = market_freshness(&conn).unwrap();
+        assert_eq!(freshness, freshness_by_query(&conn));
+        assert_eq!(
+            freshness,
+            MarketFreshness {
+                last_market_refresh_at: Some("2024-06-30T06:15:00Z".to_string()),
+                cached_quote_count: 3,
+                fallback_quote_count: 2,
+                missing_historical_count: 2,
+            }
+        );
+        conn.execute(
+            "INSERT INTO fx_rates
+                (base_currency, quote_currency, as_of_date, rate, source, fetched_at)
+             VALUES ('USD', 'CHF', '2024-07-01', '0.9', 'ecb', '2024-07-01T06:15:00Z')",
+            [],
+        )
+        .unwrap();
+        let freshness = market_freshness(&conn).unwrap();
+        assert_eq!(freshness, freshness_by_query(&conn));
+        assert_eq!(
+            freshness.last_market_refresh_at.as_deref(),
+            Some("2024-07-01T06:15:00Z")
+        );
     }
 }

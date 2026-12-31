@@ -20,6 +20,7 @@ import {
 import { readDesiredPurchasePrice, writeDesiredPurchasePrice } from "../mortgageDesiredPrice";
 import { mortgageInputsForScope } from "../mortgageInputs";
 import type { CashflowView, Dashboard } from "../types";
+import { NumberInput } from "./NumberInput";
 
 const EQUITY_COLOR = "var(--color-pine-fill)";
 const MORTGAGE_COLOR = "var(--color-muted)";
@@ -541,28 +542,10 @@ function NumberField({
   value: number;
   onChange: (value: number) => void;
 }) {
-  const [draft, setDraft] = useState(String(roundInput(value)));
-  useEffect(() => {
-    setDraft(String(roundInput(value)));
-  }, [value]);
   return (
     <label className="grid gap-1 text-xs text-muted">
       {label}
-      <input
-        type="number"
-        inputMode="decimal"
-        step="any"
-        value={draft}
-        onChange={(event) => {
-          const next = event.target.value;
-          setDraft(next);
-          const parsed = Number(next);
-          if (Number.isFinite(parsed)) {
-            onChange(parsed);
-          }
-        }}
-        className="min-h-10 rounded-xl border border-line bg-card px-2 py-1 text-sm text-ink"
-      />
+      <NumberInput value={value} onChange={onChange} />
     </label>
   );
 }
@@ -606,8 +589,4 @@ function formatWhole(locale: Locale, value: number): string {
 
 function formatMoneySafe(locale: Locale, value: number): string {
   return formatAmount(locale, Number.isFinite(value) ? value.toFixed(2) : "0.00", 2);
-}
-
-function roundInput(value: number): number {
-  return Math.round(value * 1000) / 1000;
 }

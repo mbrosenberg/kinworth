@@ -29,7 +29,7 @@ use crate::history::{
 };
 use crate::manual::list_manual_items;
 use crate::pillar2::list_all_pillar2_entries;
-use crate::settings::snapshot_today;
+use crate::settings::{get_snapshot_timezone, snapshot_today};
 
 /// Older days are thinned to one point per week plus every month end.
 const DAILY_POINTS: i64 = 400;
@@ -94,9 +94,10 @@ pub fn list_wealth_history_on(
         .into_iter()
         .filter(|row| row.snapshot_date <= today)
         .collect();
-    let depots = depot_layers(conn, owner_id, today)?;
-    let lines = balance_lines(conn, owner_id, today)?;
+    let accounts = list_ledger_accounts(conn)?;
     let fx = FxToChf::load(conn, today)?;
+    let depots = depot_layers(conn, owner_id, today, &accounts, &fx)?;
+    let lines = balance_lines(conn, owner_id, today, &accounts)?;
     let live = if ledger_has_snapshot_data(conn)? {
         live_wealth(conn, owner_id)?
     } else {
@@ -223,8 +224,10 @@ fn depot_layers(
     conn: &Connection,
     owner_id: Option<i64>,
     today: NaiveDate,
+    accounts: &[LedgerAccount],
+    fx: &FxToChf,
 ) -> Result<Vec<DepotLayersDay>> {
-    let pillars = pillars_by_id(conn)?;
+    let pillars = pillars_by_id(conn, accounts)?;
     let sum = |amounts: &BTreeMap<i64, Decimal>| {
         let mut layers = Layers::default();
         for (account_id, amount) in amounts {
@@ -233,7 +236,7 @@ fn depot_layers(
         }
         layers
     };
-    Ok(daily_depot_values(conn, owner_id, today)?
+    Ok(daily_depot_values(conn, owner_id, today, fx)?
         .iter()
         .map(|day: &DepotDay| DepotLayersDay {
             date: day.date,
@@ -254,12 +257,15 @@ fn depot_on(days: &[DepotLayersDay], date: NaiveDate) -> DepotLayers {
         .unwrap_or_default()
 }
 
-fn pillars_by_id(conn: &Connection) -> Result<HashMap<i64, PillarKind>> {
-    let mut by_label: HashMap<String, PillarKind> = list_ledger_accounts(conn)?
-        .into_iter()
+fn pillars_by_id(
+    conn: &Connection,
+    accounts: &[LedgerAccount],
+) -> Result<HashMap<i64, PillarKind>> {
+    let mut by_label: HashMap<&str, PillarKind> = accounts
+        .iter()
         .map(|account| {
             let pillar = account_pillar(&account.category, &account.label);
-            (account.label, pillar)
+            (account.label.as_str(), pillar)
         })
         .collect();
     let mut stmt = conn.prepare("SELECT id, label FROM accounts")?;
@@ -269,7 +275,7 @@ fn pillars_by_id(conn: &Connection) -> Result<HashMap<i64, PillarKind>> {
     let mut by_id = HashMap::new();
     for row in rows {
         let (id, label) = row?;
-        if let Some(pillar) = by_label.remove(&label) {
+        if let Some(pillar) = by_label.remove(label.as_str()) {
             by_id.insert(id, pillar);
         }
     }
@@ -304,11 +310,12 @@ fn balance_lines(
     conn: &Connection,
     owner_id: Option<i64>,
     today: NaiveDate,
+    accounts: &[LedgerAccount],
 ) -> Result<Vec<BalanceLine>> {
-    let accounts: HashMap<String, LedgerAccount> = list_ledger_accounts(conn)?
-        .into_iter()
+    let accounts: HashMap<&str, &LedgerAccount> = accounts
+        .iter()
         .filter(|account| owner_id.is_none() || account.owner_id == owner_id)
-        .map(|account| (account.label.clone(), account))
+        .map(|account| (account.label.as_str(), account))
         .collect();
     let mut lines: BTreeMap<(String, String), BalanceLine> = BTreeMap::new();
     let mut add = |label: &str,
@@ -332,6 +339,7 @@ fn balance_lines(
         line.entries.push((valid_from, amount));
         line.tracked_since = line.tracked_since.min(recorded);
     };
+    let tz = get_snapshot_timezone(conn)?;
     // Annual certificates replace the cash of a Pillar 2 account, as they do
     // in the current valuation.
     let mut certified = HashSet::new();
@@ -339,7 +347,11 @@ fn balance_lines(
         if entry.year > today.year() {
             continue;
         }
-        let recorded = stamp_date(conn, &entry.updated_at)?.min(today);
+        // A value entered ahead of its year counts from the first of January.
+        let year_start = NaiveDate::from_ymd_opt(entry.year, 1, 1).unwrap_or(today);
+        let recorded = stamp_date(tz, &entry.created_at)?
+            .max(year_start)
+            .min(today);
         let year_end = NaiveDate::from_ymd_opt(entry.year, 12, 31).unwrap_or(today);
         let valid_from = if year_end > today { recorded } else { year_end };
         add(
@@ -355,7 +367,7 @@ fn balance_lines(
         if certified.contains(&entry.account_label) || entry.valid_from > today {
             continue;
         }
-        let recorded = stamp_date(conn, &entry.recorded_at)?;
+        let recorded = stamp_date(tz, &entry.recorded_at)?;
         add(
             &entry.account_label,
             &entry.currency,

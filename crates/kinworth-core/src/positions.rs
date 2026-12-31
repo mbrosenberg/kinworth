@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::isin_alias::resolve_isin;
 use crate::model::TransactionKind;
 
@@ -56,10 +56,108 @@ pub(crate) fn known_cost_basis(
     (!figures_incomplete).then_some(cost_basis_chf)
 }
 
+/// Open shares of one security at average cost.
+///
+/// The position list and the depot history both use it, so the same trades
+/// give the same cost and the same gains.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CostLot {
+    /// Negative for an open short.
+    pub(crate) shares: Decimal,
+    /// CHF cost of the open long, or CHF proceeds of the open short.
+    pub(crate) cost_chf: Decimal,
+}
+
+impl CostLot {
+    /// Buy cost is added in full. Covering a short closes it at average proceeds first.
+    /// Returns the realized gain from covering a short.
+    pub(crate) fn buy(&mut self, shares: Decimal, cost: Decimal) -> Result<Decimal> {
+        if self.shares.is_sign_negative() {
+            let short = self.shares.abs();
+            let cover = shares.min(short);
+            let proceeds_closed = if cover == short {
+                self.cost_chf
+            } else {
+                portion(self.cost_chf, cover, short)?
+            };
+            let cost_closed = if cover == shares {
+                cost
+            } else {
+                portion(cost, cover, shares)?
+            };
+            self.cost_chf -= proceeds_closed;
+            self.shares += cover;
+            let leftover = shares - cover;
+            if leftover.is_zero() && self.shares.is_zero() {
+                self.cost_chf = Decimal::ZERO;
+            } else if !leftover.is_zero() {
+                self.shares += leftover;
+                self.cost_chf = cost - cost_closed;
+            }
+            Ok(proceeds_closed - cost_closed)
+        } else {
+            self.shares += shares;
+            self.cost_chf += cost;
+            Ok(Decimal::ZERO)
+        }
+    }
+
+    /// A partial sell removes average cost. Proceeds do not change the remaining basis.
+    /// Returns the realized gain on the closed long.
+    pub(crate) fn sell(&mut self, shares: Decimal, proceeds: Decimal) -> Result<Decimal> {
+        if self.shares.is_sign_positive() {
+            let close = shares.min(self.shares);
+            let cost_closed = if close == self.shares {
+                self.cost_chf
+            } else {
+                portion(self.cost_chf, close, self.shares)?
+            };
+            let proceeds_closed = if close == shares {
+                proceeds
+            } else {
+                portion(proceeds, close, shares)?
+            };
+            self.cost_chf -= cost_closed;
+            self.shares -= close;
+            let leftover = shares - close;
+            if leftover.is_zero() && self.shares.is_zero() {
+                self.cost_chf = Decimal::ZERO;
+            } else if !leftover.is_zero() {
+                self.shares -= leftover;
+                self.cost_chf = proceeds - proceeds_closed;
+            }
+            Ok(proceeds_closed - cost_closed)
+        } else {
+            self.shares -= shares;
+            self.cost_chf += proceeds;
+            Ok(Decimal::ZERO)
+        }
+    }
+
+    /// Apply a fill without a CHF value. Shares move, the cost sum does not.
+    pub(crate) fn unpriced(&mut self, kind: TransactionKind, shares: Decimal) {
+        match kind {
+            TransactionKind::Buy => self.shares += shares,
+            TransactionKind::Sell => self.shares -= shares,
+            _ => {}
+        }
+        if self.shares.is_zero() {
+            self.cost_chf = Decimal::ZERO;
+        }
+    }
+}
+
+/// The share of `amount` that belongs to `part` of `whole`.
+fn portion(amount: Decimal, part: Decimal, whole: Decimal) -> Result<Decimal> {
+    amount
+        .checked_mul(part)
+        .and_then(|product| product.checked_div(whole))
+        .ok_or_else(|| Error::Data("a transaction is too large to calculate with".to_string()))
+}
+
 #[derive(Debug, Clone, Default)]
 struct Acc {
-    shares: Decimal,
-    cost_basis_chf: Decimal,
+    lot: CostLot,
     realized_pnl_chf: Decimal,
     dividends_chf: Decimal,
     figures_incomplete: bool,
@@ -94,7 +192,7 @@ pub fn remap_fill_isins(fills: &mut [Fill], aliases: &BTreeMap<String, String>) 
 /// A buy or sell without a CHF `value` still moves the share count, but its
 /// cost is unknown. The position is flagged `figures_incomplete` and its cost
 /// basis is then unknown as well, not zero.
-pub fn compute_positions(fills: &[Fill]) -> Vec<Position> {
+pub fn compute_positions(fills: &[Fill]) -> Result<Vec<Position>> {
     let mut ordered: Vec<&Fill> = fills.iter().collect();
     ordered.sort_by(|left, right| {
         left.trade_date
@@ -125,13 +223,16 @@ pub fn compute_positions(fills: &[Fill]) -> Vec<Position> {
                 }
                 match chf {
                     Some(value) => {
-                        if fill.kind == TransactionKind::Buy {
-                            apply_buy(acc, shares, value.abs());
+                        acc.realized_pnl_chf += if fill.kind == TransactionKind::Buy {
+                            acc.lot.buy(shares, value.abs())?
                         } else {
-                            apply_sell(acc, shares, value.abs());
-                        }
+                            acc.lot.sell(shares, value.abs())?
+                        };
                     }
-                    None => apply_unpriced(acc, fill.kind, shares),
+                    None => {
+                        acc.lot.unpriced(fill.kind, shares);
+                        acc.figures_incomplete = true;
+                    }
                 }
             }
             TransactionKind::Dividend => {
@@ -148,90 +249,17 @@ pub fn compute_positions(fills: &[Fill]) -> Vec<Position> {
         }
     }
 
-    by_isin
+    Ok(by_isin
         .into_iter()
         .map(|(isin, acc)| Position {
             isin,
-            shares: acc.shares,
-            cost_basis_chf: acc.cost_basis_chf,
+            shares: acc.lot.shares,
+            cost_basis_chf: acc.lot.cost_chf,
             realized_pnl_chf: acc.realized_pnl_chf,
             dividends_chf: acc.dividends_chf,
             figures_incomplete: acc.figures_incomplete,
         })
-        .collect()
-}
-
-fn apply_buy(acc: &mut Acc, shares: Decimal, cost: Decimal) {
-    if acc.shares.is_sign_negative() {
-        let short = acc.shares.abs();
-        let cover = shares.min(short);
-        let proceeds_closed = if cover == short {
-            acc.cost_basis_chf
-        } else {
-            acc.cost_basis_chf * cover / short
-        };
-        let cost_closed = if cover == shares {
-            cost
-        } else {
-            cost * cover / shares
-        };
-        acc.realized_pnl_chf += proceeds_closed - cost_closed;
-        acc.cost_basis_chf -= proceeds_closed;
-        acc.shares += cover;
-        let leftover = shares - cover;
-        if leftover.is_zero() && acc.shares.is_zero() {
-            acc.cost_basis_chf = Decimal::ZERO;
-        } else if !leftover.is_zero() {
-            acc.shares += leftover;
-            acc.cost_basis_chf = cost - cost_closed;
-        }
-    } else {
-        acc.shares += shares;
-        acc.cost_basis_chf += cost;
-    }
-}
-
-fn apply_sell(acc: &mut Acc, shares: Decimal, proceeds: Decimal) {
-    if acc.shares.is_sign_positive() {
-        let close = shares.min(acc.shares);
-        let cost_closed = if close == acc.shares {
-            acc.cost_basis_chf
-        } else {
-            acc.cost_basis_chf * close / acc.shares
-        };
-        let proceeds_closed = if close == shares {
-            proceeds
-        } else {
-            proceeds * close / shares
-        };
-        acc.realized_pnl_chf += proceeds_closed - cost_closed;
-        acc.cost_basis_chf -= cost_closed;
-        acc.shares -= close;
-        let leftover = shares - close;
-        if leftover.is_zero() && acc.shares.is_zero() {
-            acc.cost_basis_chf = Decimal::ZERO;
-        } else if !leftover.is_zero() {
-            acc.shares -= leftover;
-            acc.cost_basis_chf = proceeds - proceeds_closed;
-        }
-    } else {
-        acc.shares -= shares;
-        acc.cost_basis_chf += proceeds;
-    }
-}
-
-/// Apply a fill that has no CHF value. Shares move, the cost sum does not, and
-/// the flag marks that sum as partial from here on.
-fn apply_unpriced(acc: &mut Acc, kind: TransactionKind, shares: Decimal) {
-    acc.figures_incomplete = true;
-    match kind {
-        TransactionKind::Buy => acc.shares += shares,
-        TransactionKind::Sell => acc.shares -= shares,
-        _ => {}
-    }
-    if acc.shares.is_zero() {
-        acc.cost_basis_chf = Decimal::ZERO;
-    }
+        .collect())
 }
 
 #[cfg(test)]
@@ -261,6 +289,22 @@ mod tests {
             shares: shares.map(dec),
             value: dec(value),
             value_currency: value_currency.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_stored_trade_that_is_too_large_is_an_error() {
+        let large = "70000000000000000000000000000";
+        for (first, second) in [
+            (TransactionKind::Buy, TransactionKind::Sell),
+            (TransactionKind::Sell, TransactionKind::Buy),
+        ] {
+            let trade = |id, kind, shares| {
+                let isin = "CH0000000001";
+                fill(id, (2024, 1, 2), kind, isin, Some(shares), large, "CHF")
+            };
+            let fills = [trade(1, first, "3"), trade(2, second, "2")];
+            assert!(matches!(compute_positions(&fills), Err(Error::Data(_))));
         }
     }
 
@@ -349,7 +393,7 @@ mod tests {
                 "CHF",
             ),
         ];
-        let positions = compute_positions(&fills);
+        let positions = compute_positions(&fills).unwrap();
         assert_eq!(positions.len(), 1);
         let position = &positions[0];
         assert_eq!(position.shares, dec("6"));
@@ -381,7 +425,7 @@ mod tests {
                 "CHF",
             ),
         ];
-        let position = &compute_positions(&fills)[0];
+        let position = &compute_positions(&fills).unwrap()[0];
         assert_eq!(position.shares, Decimal::ZERO);
         assert_eq!(position.cost_basis_chf, Decimal::ZERO);
         assert_eq!(position.realized_pnl_chf, dec("2"));
@@ -409,7 +453,7 @@ mod tests {
                 "USD",
             ),
         ];
-        let position = &compute_positions(&fills)[0];
+        let position = &compute_positions(&fills).unwrap()[0];
         assert_eq!(position.shares, dec("15"));
         assert_eq!(position.cost_basis_chf, dec("100"));
         assert!(position.figures_incomplete);
@@ -427,7 +471,7 @@ mod tests {
             "40",
             "USD",
         )];
-        let position = &compute_positions(&fills)[0];
+        let position = &compute_positions(&fills).unwrap()[0];
         assert_eq!(position.shares, dec("5"));
         assert_eq!(position.cost_basis_chf, Decimal::ZERO);
         assert!(position.figures_incomplete);
@@ -442,7 +486,7 @@ mod tests {
             "40",
             "CHF",
         )];
-        let position = &compute_positions(&complete)[0];
+        let position = &compute_positions(&complete).unwrap()[0];
         assert_eq!(position.known_cost_basis_chf(), Some(dec("40")));
     }
 
@@ -507,12 +551,12 @@ mod tests {
             ),
         ];
 
-        let between = &compute_positions(&sell_between)[0];
+        let between = &compute_positions(&sell_between).unwrap()[0];
         assert_eq!(between.shares, dec("1"));
         assert_eq!(between.cost_basis_chf, dec("40"));
         assert_eq!(between.realized_pnl_chf, dec("5"));
 
-        let averaged = &compute_positions(&buys_first)[0];
+        let averaged = &compute_positions(&buys_first).unwrap()[0];
         assert_eq!(averaged.shares, dec("1"));
         assert_eq!(averaged.cost_basis_chf, dec("25"));
         assert_eq!(averaged.realized_pnl_chf, dec("-10"));

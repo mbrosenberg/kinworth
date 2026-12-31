@@ -39,6 +39,14 @@ impl ApiError {
         )
     }
 
+    pub fn cross_site() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "cross_site",
+            "this request comes from another website",
+        )
+    }
+
     pub fn invalid_password() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,

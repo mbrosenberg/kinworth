@@ -104,11 +104,6 @@ pub fn resolve_isin(isin: &str, aliases: &BTreeMap<String, String>) -> Result<St
     Ok(current)
 }
 
-/// Resolve `isin` with the aliases stored in `conn`.
-pub fn canonical_isin(conn: &Connection, isin: &str) -> Result<String> {
-    resolve_isin(isin, &alias_map(conn)?)
-}
-
 /// Store or replace one alias, then rebuild derived positions.
 pub fn upsert_isin_alias(
     conn: &Connection,

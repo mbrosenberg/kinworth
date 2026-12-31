@@ -1,26 +1,11 @@
-import "./installTestDom";
+import { renderClient } from "./testRender";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { act, createElement, type ComponentProps } from "react";
-import { createRoot } from "react-dom/client";
 
 import { ManageDrawer } from "./components/ManageDrawer";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
-import { installTestDom } from "./installTestDom";
-import { ThemeProvider } from "./theme";
 import type { FamilyMember, ManualItemInput, ManualRow } from "./types";
-
-async function renderClient(node: ReturnType<typeof createElement>) {
-  installTestDom();
-  const host = document.createElement("div");
-  document.body.appendChild(host);
-  const root = createRoot(host);
-  await act(async () => {
-    root.render(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-  });
-  return { host, root };
-}
 
 const members: FamilyMember[] = [
   { id: 1, name: "Person A", kind: "person", sortOrder: 1 },

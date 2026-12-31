@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { Header } from "./components/Header";
 import { HistoryView } from "./components/HistoryView";
@@ -13,16 +12,12 @@ import {
   pillarBreakdown,
   pillarLayers,
 } from "./historyChart";
-import { I18nProvider } from "./i18n";
-import { ThemeProvider } from "./theme";
+import { brokerDashboard, sampleMembers } from "./testData";
+import { render } from "./testMarkup";
 import { de } from "./i18n/de";
 import { wealthTotals } from "./pillars";
 import { dateInTimezone, formatZurichClock, timezoneAbbreviation, todayLocalIso } from "./timezone";
-import { FREE_ASSETS_ACCOUNT, PILLAR_3A_ACCOUNT, type Dashboard, type NetWorthSnapshot } from "./types";
-
-function render(node: ReturnType<typeof createElement>): string {
-  return renderToStaticMarkup(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-}
+import type { Dashboard, NetWorthSnapshot } from "./types";
 
 /** The same points as stored snapshots and as the daily wealth of the chart. */
 function daily(points: NetWorthSnapshot[]) {
@@ -52,89 +47,15 @@ function point(date: string, total: string, monthly = false): NetWorthSnapshot {
   };
 }
 
-function sampleDashboard(): Dashboard {
-  return {
-    scope: null,
-    headline: {
-      cashBalanceChf: "60",
-      investedCost: "70",
-      cashPlusCost: "130",
-      marketValue: "80",
-      unrealizedPnl: "10",
-      portfolioValue: "140",
-      realizedPnl: "0",
-      dividends: "0",
-      interest: "0",
-      buys: "70",
-      sells: "0",
-      transactionCount: 2,
-      fxCount: 0,
-      pricesComplete: true,
-      figuresIncomplete: false,
-      baseCurrency: "CHF",
-      cashLines: [],
-      cashTotalBase: "60",
-      pricesAsOf: "2024-06-01",
-      fxAsOf: "2024-06-01",
-      missingFx: false,
-      manualAssetsTotal: "0",
-      liabilitiesTotal: "0",
-    },
-    accounts: [
-      {
-        key: FREE_ASSETS_ACCOUNT,
-        kind: "broker",
-        name: "Sample Brokerage",
-        cashBalanceChf: "40",
-        cashUpdatedAt: "2024-06-01T00:00:00Z",
-        investedCost: "50",
-        marketValue: "55",
-        unrealizedPnl: "5",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
-        transactionCount: 1,
-        pricesComplete: true,
-        cashLines: [],
-        cashTotalBase: "40",
-        ownerId: 1,
-        category: "free_assets",
-      },
-      {
-        key: PILLAR_3A_ACCOUNT,
-        kind: "broker",
-        name: "Sample Pillar 3a",
-        cashBalanceChf: "20",
-        cashUpdatedAt: "2024-06-01T00:00:00Z",
-        investedCost: "20",
-        marketValue: "25",
-        unrealizedPnl: "5",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
-        transactionCount: 1,
-        pricesComplete: true,
-        cashLines: [],
-        cashTotalBase: "20",
-        ownerId: 2,
-        category: "pillar3a",
-      },
-    ],
+function testDashboard(): Dashboard {
+  return brokerDashboard({
     holdings: [],
-    crypto: [],
-    manuals: [],
-    familyMembers: [
-      { id: 1, name: "Person A", kind: "person", sortOrder: 1 },
-      { id: 2, name: "Person B", kind: "person", sortOrder: 2 },
-    ],
-    owners: [],
-    unpricedOpenCount: 0,
-    hasTransactions: true,
-  };
+    familyMembers: sampleMembers().filter((member) => member.kind === "person"),
+  });
 }
 
 describe("history view", () => {
-  const dashboard = sampleDashboard();
+  const dashboard = testDashboard();
   const totals = wealthTotals(dashboard);
   const status = {
     autoSnapshotEnabled: true,
@@ -339,7 +260,7 @@ describe("pillar chart layers", () => {
 
   it("lists the fourth layer in the legend only when a visible snapshot has one", () => {
     const base = {
-      totals: wealthTotals(sampleDashboard()),
+      totals: wealthTotals(testDashboard()),
       status: null,
       baseCurrency: "CHF",
       pendingMark: false,
@@ -415,7 +336,7 @@ describe("time zone display", () => {
     const html = render(
       createElement(HistoryView, {
         ...daily([point("2024-05-01", "760"), point("2024-06-01", "800")]),
-        totals: wealthTotals(sampleDashboard()),
+        totals: wealthTotals(testDashboard()),
         status: {
           autoSnapshotEnabled: true,
           scheduleTime: "22:30",

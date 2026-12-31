@@ -22,6 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::Router;
 use kinworth_app::CommandError;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
@@ -42,7 +43,7 @@ use crate::notify_admin::{
 };
 use crate::oidc::OidcPendingStore;
 use crate::sso::{delete_admin_sso, put_admin_sso, test_admin_sso};
-use crate::vault::{Vault, VaultState};
+use crate::vault::{lock_ledger, Vault, VaultState};
 
 use cashflow::{
     create_cashflow_category, create_recurring_expense, create_recurring_saving,
@@ -304,7 +305,8 @@ pub fn app(state: AppState) -> Router {
         .route("/admin/openbao/enable", post(enable_admin_openbao))
         .route("/admin/openbao/disable", post(disable_admin_openbao))
         .layer(DefaultBodyLimit::max(MAX_CSV_BYTES))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_gate));
+        .layer(middleware::from_fn_with_state(state.clone(), auth_gate))
+        .layer(middleware::from_fn(refuse_other_sites));
 
     let static_dir = state.static_dir.clone();
     let index = static_dir.join("index.html");
@@ -321,6 +323,49 @@ pub fn app(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Refuse a change that a page from somewhere else asks for.
+///
+/// The session cookie is `SameSite=Lax`. A browser still sends it for a page on
+/// another subdomain or on another port of the same host, and a few routes need
+/// no preflight. Requests without these headers do not come from a browser.
+async fn refuse_other_sites(request: Request, next: Next) -> Response {
+    let reads = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if !reads && from_other_site(request.headers()) {
+        return ApiError::cross_site().into_response();
+    }
+    next.run(request).await
+}
+
+fn from_other_site(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return !matches!(site.as_bytes(), b"same-origin" | b"none");
+    }
+    // Browsers leave that header out when the page came over plain HTTP.
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return false;
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok());
+    let same = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| origin.split_once("://"))
+        .zip(host)
+        .is_some_and(|((scheme, origin), host)| {
+            let port = if scheme == "https" { ":443" } else { ":80" };
+            let bare = |host: &str| host.strip_suffix(port).unwrap_or(host).to_ascii_lowercase();
+            bare(origin) == bare(host)
+        });
+    !same
+}
+
+/// Let a request pass if its user may do it.
+///
+/// It sits on the router below `/api`, so the paths here come without that part.
 async fn auth_gate(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -365,42 +410,29 @@ fn may_write(user: &kinworth_core::User) -> bool {
 fn only_reads(method: &Method, path: &str) -> bool {
     *method == Method::GET
         || *method == Method::HEAD
-        || (*method == Method::POST
-            && matches!(path, "/positions/detail" | "/api/positions/detail"))
+        || (*method == Method::POST && path == "/positions/detail")
 }
 
 fn is_admin_api(path: &str) -> bool {
-    path.starts_with("/admin/")
-        || path.starts_with("/api/admin/")
-        || path == "/admin"
-        || path == "/api/admin"
+    path == "/admin" || path.starts_with("/admin/")
 }
 
 fn is_public_api(path: &str) -> bool {
     matches!(
         path,
         "/health"
-            | "/api/health"
             | "/auth/status"
-            | "/api/auth/status"
             | "/auth/setup"
-            | "/api/auth/setup"
             | "/auth/login"
-            | "/api/auth/login"
             | "/auth/oidc/start"
-            | "/api/auth/oidc/start"
             | "/auth/oidc/callback"
-            | "/api/auth/oidc/callback"
             | "/auth/recover"
-            | "/api/auth/recover"
             | "/auth/logout"
-            | "/api/auth/logout"
             | "/auth/openbao-unlock"
-            | "/api/auth/openbao-unlock"
     )
 }
 
-fn state_name(state: VaultState) -> &'static str {
+pub(crate) fn state_name(state: VaultState) -> &'static str {
     match state {
         VaultState::NeedsSetup => "needs_setup",
         VaultState::Locked => "locked",
@@ -431,10 +463,7 @@ fn map_vault_error(err: kinworth_core::Error) -> ApiError {
 }
 
 fn with_no_store(mut response: Response) -> Response {
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
+    no_store(&mut response);
     response
 }
 
@@ -495,22 +524,38 @@ async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
+/// Run a job that takes long or waits on the disk or the network on the blocking
+/// pool. It runs to its end, also when the client hangs up. `failure` describes a
+/// panic in it.
+pub(crate) async fn blocking<T: Send + 'static>(
+    failure: &str,
+    job: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(job).await.map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database",
+            format!("{failure}: {err}"),
+        )
+    })?
+}
+
+/// Do work that waits for the ledger or for its answers.
+///
+/// On a server thread, tokio then moves the other requests to another thread, so
+/// they go on meanwhile. The runtime of most tests has one thread and cannot.
+pub(crate) fn block_worker<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 pub(crate) fn with_ledger<T>(
     state: &AppState,
     body: impl FnOnce(&kinworth_core::Connection) -> Result<T, CommandError>,
 ) -> ApiResult<T> {
-    let ledger = state
-        .vault
-        .ledger()
-        .map_err(|_| ApiError::locked(state_name(state.vault.status().state)))?;
-    let conn = ledger.lock().map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            "lock poisoned",
-        )
-    })?;
-    body(&conn).map_err(ApiError::from)
+    with_ledger_mut(state, |conn| body(conn))
 }
 
 fn with_ledger_mut<T>(
@@ -521,14 +566,7 @@ fn with_ledger_mut<T>(
         .vault
         .ledger()
         .map_err(|_| ApiError::locked(state_name(state.vault.status().state)))?;
-    let mut conn = ledger.lock().map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            "lock poisoned",
-        )
-    })?;
-    body(&mut conn).map_err(ApiError::from)
+    block_worker(|| body(&mut lock_ledger(&ledger))).map_err(ApiError::from)
 }
 
 pub(crate) fn with_ledger_core<T>(
@@ -536,9 +574,25 @@ pub(crate) fn with_ledger_core<T>(
     body: impl FnOnce(&kinworth_core::Connection) -> kinworth_core::Result<T>,
 ) -> kinworth_core::Result<T> {
     let ledger = state.vault.ledger()?;
-    let conn = ledger
-        .lock()
-        .map_err(|_| kinworth_core::Error::Encryption("ledger lock poisoned".to_string()))?;
+    block_worker(|| body(&lock_ledger(&ledger)))
+}
+
+/// Run `body` on the connection for market data, which does not hold up the other
+/// requests. Its lock keeps two refreshes from overlapping.
+///
+/// Such a body waits on the network. Call it off the async runtime.
+fn with_refresh_ledger<T>(
+    state: &AppState,
+    body: impl FnOnce(&kinworth_core::Connection) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    if !state.vault.is_unlocked() {
+        return Err(CommandError::new("locked", "the ledger is locked"));
+    }
+    let ledger = state
+        .vault
+        .refresh_ledger()
+        .map_err(|err| CommandError::new("locked", err.to_string()))?;
+    let conn = lock_ledger(&ledger);
     body(&conn)
 }
 
@@ -555,24 +609,30 @@ pub(crate) fn ensure_runtime_ready(state: &AppState, password: Option<&str>) {
         .lock()
         .map(|guard| guard.defaults())
         .unwrap_or_else(|poisoned| poisoned.into_inner().defaults());
-    let seeded = with_ledger_core(state, |conn| {
-        kinworth_core::bootstrap_users(conn, password)?;
+    // On its own, so that a user who cannot be prepared costs no settings and no SSO.
+    if let Err(err) = with_ledger_core(state, |conn| kinworth_core::bootstrap_users(conn, password))
+    {
+        tracing::error!("could not prepare the users: {err}");
+    }
+    let loaded = with_ledger_core(state, |conn| {
         let stored = kinworth_core::load_or_seed_app_settings(conn, &defaults)?;
+        let provider = stored_provider(conn);
         if let Ok(mut runtime) = state.runtime.lock() {
             runtime.apply_stored(&stored);
-            runtime.oidc_client = stored_provider(conn);
+            runtime.oidc_client = provider.clone();
         }
-        if let Some(config) = &state.oidc_env {
+        // Whichever provider is in effect, as the one from the environment can come and go.
+        if let Some(config) = state.oidc_env.as_ref().or(provider.as_ref()) {
             if kinworth_core::link_users_to_issuer(conn, &config.issuer_url)? {
                 tracing::warn!(
                     "another OIDC issuer is set, SSO users are linked again at their next sign-in"
                 );
             }
         }
-        kinworth_core::set_snapshot_timezone(conn, &stored.snapshot_tz)
+        Ok(())
     });
-    if let Err(err) = seeded {
-        tracing::error!("could not prepare users and settings: {err}");
+    if let Err(err) = loaded {
+        tracing::error!("could not load the settings: {err}");
     }
     // Without this there are no automatic backups, so nothing above may prevent it.
     if let Err(err) = with_ledger_core(state, |conn| state.backup.load(conn)) {

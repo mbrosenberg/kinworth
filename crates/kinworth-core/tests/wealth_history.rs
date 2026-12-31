@@ -1,8 +1,11 @@
 //! Net worth over time, rebuilt from depots, dated balances, and snapshots.
 
+mod common;
+
 use std::str::FromStr;
 
 use chrono::NaiveDate;
+use common::dec;
 use kinworth_core::{
     create_account, create_manual_item, import_history_csv, list_account_cash,
     list_wealth_history_on, open_in_memory, record_net_worth_snapshot_on, set_account_cash_on,
@@ -10,13 +13,8 @@ use kinworth_core::{
     WealthHistory, WealthPoint, BROKER_ACCOUNT_KIND, CASH_ACCOUNT_KIND, CATEGORY_REAL_ESTATE,
 };
 use rusqlite::{params, Connection};
-use rust_decimal::Decimal;
 
 const ISIN: &str = "IE00SYNTH001";
-
-fn dec(text: &str) -> Decimal {
-    Decimal::from_str(text).unwrap()
-}
 
 fn day(text: &str) -> NaiveDate {
     NaiveDate::from_str(text).unwrap()
@@ -286,6 +284,70 @@ fn pillar2_certificates_hold_from_the_end_of_their_year() {
     assert_eq!(history.points[0].date, day("2021-12-31"));
     assert_eq!(on(&history, "2022-12-30").pillar_2, dec("30000"));
     assert_eq!(on(&history, "2022-12-31").pillar_2, dec("35000"));
+}
+
+/// Date a certificate, as if it had been entered and corrected on these days.
+fn certificate(conn: &Connection, name: &str, year: i32, entered: &str, corrected: &str) {
+    conn.execute(
+        "UPDATE pillar2_annual_entries SET created_at = ?1, updated_at = ?2
+         WHERE year = ?3 AND account_id = (SELECT id FROM accounts WHERE label = ?4)",
+        params![
+            format!("{entered}T10:00:00Z"),
+            format!("{corrected}T10:00:00Z"),
+            year,
+            name
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_corrected_pillar2_value_stays_in_the_earlier_part_of_the_chart() {
+    let conn = open_in_memory().unwrap();
+    account(&conn, "Savings", CASH_ACCOUNT_KIND, "free_assets");
+    cash(&conn, "Savings", "2024-01-01", "1000");
+    added_on(&conn, "Savings", "2024-01-01");
+    account(&conn, "Pension", CASH_ACCOUNT_KIND, "pillar2");
+    account(&conn, "Second pension", CASH_ACCOUNT_KIND, "pillar2");
+    upsert_pillar2_entry(&conn, "Pension", 2024, "200000").unwrap();
+    upsert_pillar2_entry(&conn, "Second pension", 2024, "50000").unwrap();
+    for date in ["2024-03-10", "2024-08-31"] {
+        record_net_worth_snapshot_on(&conn, day(date)).unwrap();
+    }
+    upsert_pillar2_entry(&conn, "Pension", 2024, "210000").unwrap();
+    certificate(&conn, "Pension", 2024, "2024-03-10", "2024-09-05");
+    certificate(&conn, "Second pension", 2024, "2024-03-10", "2024-03-10");
+
+    let history = list_wealth_history_on(&conn, None, day("2024-09-30")).unwrap();
+    for date in ["2024-03-10", "2024-08-31", "2024-09-04", "2024-09-05"] {
+        let point = on(&history, date);
+        assert_eq!(point.pillar_2, dec("260000"), "{date}");
+        assert_eq!(point.free_assets, dec("1000"), "{date}");
+        assert!(point.complete, "{date}");
+    }
+    assert!(!on(&history, "2024-03-09").complete);
+    assert_eq!(
+        gap_names(&history),
+        [
+            ("Pension".to_string(), "2024-03-10".to_string()),
+            ("Second pension".to_string(), "2024-03-10".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_pillar2_value_entered_early_starts_with_its_year() {
+    let conn = open_in_memory().unwrap();
+    account(&conn, "Savings", CASH_ACCOUNT_KIND, "free_assets");
+    cash(&conn, "Savings", "2023-12-01", "1000");
+    account(&conn, "Pension", CASH_ACCOUNT_KIND, "pillar2");
+    upsert_pillar2_entry(&conn, "Pension", 2024, "200000").unwrap();
+    certificate(&conn, "Pension", 2024, "2023-12-15", "2023-12-15");
+
+    let history = list_wealth_history_on(&conn, None, day("2024-02-01")).unwrap();
+    assert_eq!(on(&history, "2023-12-31").total(), dec("1000"));
+    assert!(!on(&history, "2023-12-31").complete);
+    assert_eq!(on(&history, "2024-01-01").total(), dec("201000"));
 }
 
 #[test]

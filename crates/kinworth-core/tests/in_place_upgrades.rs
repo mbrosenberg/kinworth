@@ -3,9 +3,12 @@
 //! Each test writes a ledger file in the shape an earlier build left behind,
 //! reopens it through `open_path`, and checks that every row survived.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use common::{fixture_bytes, temp_dir};
 use kinworth_core::{
     create_crypto_holding, import_bytes, list_crypto_holdings, list_family_members, list_positions,
     list_transactions, open_path, CryptoHoldingInput, DepotCsvParser, Error, CONTENT_HASH_PREFIX,
@@ -31,22 +34,8 @@ CREATE TABLE crypto_holdings (
 );
 ";
 
-fn fixture_bytes() -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/synthetic_depot.csv");
-    std::fs::read(path).unwrap()
-}
-
 fn temp_ledger(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-upgrade-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("ledger.db")
+    temp_dir(&format!("upgrade-{name}")).join("ledger.db")
 }
 
 fn cleanup(path: &Path) {

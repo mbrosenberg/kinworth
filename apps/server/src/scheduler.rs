@@ -8,7 +8,7 @@ use chrono_tz::Tz;
 use kinworth_app::{CommandError, RefreshView};
 use kinworth_core::{
     household_snapshot_before, household_snapshot_exists, ledger_has_snapshot_data,
-    record_snapshot_if_complete, snapshot_enabled_at, Connection,
+    record_snapshot_if_complete, snapshot_enabled_at, Connection, RefreshMode,
 };
 use tracing::{error, info};
 
@@ -18,6 +18,7 @@ use crate::notify;
 use crate::problems::Problem;
 use crate::routes::{refresh_market, AppState};
 use crate::sso_check::check_sso_sessions;
+use crate::vault::lock_ledger;
 
 const STARTUP_DELAY: Duration = Duration::from_secs(2);
 
@@ -147,7 +148,7 @@ pub fn spawn_refresh(state: AppState) {
             elapsed = Duration::ZERO;
             let state = state.clone();
             run_blocking("background refresh", move || {
-                let outcome = refresh_market(&state);
+                let outcome = refresh_market(&state, RefreshMode::Scheduled);
                 note_refresh(&state, &outcome);
                 let report = outcome.map_err(|err| err.detail)?;
                 info!(
@@ -309,9 +310,7 @@ fn note_snapshot(
     }
     let missing = {
         let ledger = state.vault.ledger().map_err(|err| err.to_string())?;
-        let conn = ledger
-            .lock()
-            .map_err(|_| "ledger lock poisoned".to_string())?;
+        let conn = lock_ledger(&ledger);
         last_snapshot_is_missing(&conn, schedule, Utc::now())?
     };
     state
@@ -376,9 +375,7 @@ fn catch_up_if_needed(state: &AppState, schedule: &SnapshotSchedule) -> Result<(
         return Ok(());
     }
     let ledger = state.vault.ledger().map_err(|err| err.to_string())?;
-    let conn = ledger
-        .lock()
-        .map_err(|_| "ledger lock poisoned".to_string())?;
+    let conn = lock_ledger(&ledger);
     if !ledger_has_snapshot_data(&conn).map_err(|err| err.to_string())? {
         return Ok(());
     }
@@ -405,7 +402,7 @@ fn refresh_and_snapshot(state: &AppState) -> Result<(), String> {
     if !state.vault.is_unlocked() {
         return Ok(());
     }
-    let refreshed = refresh_market(state);
+    let refreshed = refresh_market(state, RefreshMode::Scheduled);
     note_refresh(state, &refreshed);
     match refreshed {
         Ok(report) => info!(
@@ -415,9 +412,7 @@ fn refresh_and_snapshot(state: &AppState) -> Result<(), String> {
         Err(err) => error!("daily snapshot refresh failed: {}", err.detail),
     }
     let ledger = state.vault.ledger().map_err(|err| err.to_string())?;
-    let conn = ledger
-        .lock()
-        .map_err(|_| "ledger lock poisoned".to_string())?;
+    let conn = lock_ledger(&ledger);
     match record_snapshot_if_complete(&conn) {
         Ok(Some(snapshot)) => info!("recorded daily snapshot for {}", snapshot.snapshot_date),
         Ok(None) => info!("daily snapshot skipped because the book could not be valued"),

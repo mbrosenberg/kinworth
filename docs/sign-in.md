@@ -58,7 +58,7 @@ With [OpenBao](openbao.md), the household password does not open a session. Whil
 
 ### Open sessions
 
-A session lasts up to 30 days. During that time, Kinworth asks the provider about every open SSO session again, about every 15 minutes. It uses the refresh token from the sign-in, which it only keeps in memory. Sessions that were opened with a password are not checked, not even those of users with **SSO + local**.
+A session lasts up to 30 days. If it ends while you use the dashboard, sign in again as the same user, and you are back on the same page. During that time, Kinworth asks the provider about every open SSO session again, about every 15 minutes. It uses the refresh token from the sign-in, which it only keeps in memory. Sessions that were opened with a password are not checked, not even those of users with **SSO + local**.
 
 | Answer of the provider | What happens |
 | --- | --- |

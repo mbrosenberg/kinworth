@@ -35,9 +35,10 @@ export function ledgerEdits(ledger: Ledger, dashboard: Dashboard | null) {
   }
 
   async function deletePillar2Entry(accountKey: string, year: number) {
-    const previous = dashboard?.accounts
-      .find((account) => account.key === accountKey)
-      ?.pillar2Entries?.find((entry) => entry.year === year);
+    const account = dashboard?.accounts.find((item) => item.key === accountKey);
+    // The server takes no yearly value for a depot, so one that is deleted there cannot come back.
+    const previous =
+      account?.kind === "cash" ? account.pillar2Entries?.find((entry) => entry.year === year) : undefined;
     const ok = await ledger.confirmChange((client) => client.deletePillar2Entry(accountKey, year));
     if (ok && previous) {
       undo.offer({

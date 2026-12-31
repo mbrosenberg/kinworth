@@ -3,7 +3,8 @@
 //! Each row is one calendar year and one CHF amount for a Pillar 2 account.
 //! The highest stored year is the account's current value. Cash balances on
 //! that account stay in the ledger and apply again only when every annual
-//! entry has been deleted.
+//! entry has been deleted. A depot takes no annual value, because its positions
+//! make up its value already.
 
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -12,8 +13,10 @@ use chrono::{Datelike, NaiveDate};
 use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
 
-use crate::accounts::{get_ledger_account, list_ledger_accounts, CATEGORY_PILLAR2};
-use crate::db_util::{table_exists, timestamp};
+use crate::accounts::{
+    get_ledger_account, list_ledger_accounts, CASH_ACCOUNT_KIND, CATEGORY_PILLAR2,
+};
+use crate::db_util::{add_column_if_missing, table_exists, timestamp};
 use crate::decimal_util::{canonical_decimal, parse_localized_decimal};
 use crate::error::{Error, Result};
 use crate::history::{NetWorthSnapshot, SNAPSHOT_SOURCE_MANUAL};
@@ -44,6 +47,8 @@ pub struct Pillar2AnnualEntry {
     pub account_label: String,
     pub year: i32,
     pub value_chf: Decimal,
+    /// When this year was first entered. A later correction keeps it.
+    pub created_at: String,
     pub updated_at: String,
 }
 
@@ -62,6 +67,24 @@ pub fn ensure_pillar2_annual_table(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Add the day of the first entry used by schema version 25.
+///
+/// The ledger only knows when an existing row was last changed, so that is
+/// where such a row starts.
+pub fn ensure_pillar2_created_at(conn: &Connection) -> Result<()> {
+    add_column_if_missing(
+        conn,
+        "pillar2_annual_entries",
+        "created_at",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    conn.execute(
+        "UPDATE pillar2_annual_entries SET created_at = updated_at WHERE created_at = ''",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Annual entries for one account, newest year first.
 pub fn list_pillar2_entries(
     conn: &Connection,
@@ -77,7 +100,7 @@ pub fn list_all_pillar2_entries(conn: &Connection) -> Result<Vec<Pillar2AnnualEn
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT e.id, e.account_id, a.label, e.year, e.value_chf, e.updated_at
+        "SELECT e.id, e.account_id, a.label, e.year, e.value_chf, e.created_at, e.updated_at
          FROM pillar2_annual_entries e
          JOIN accounts a ON a.id = e.account_id
          ORDER BY a.id, e.year DESC",
@@ -90,7 +113,11 @@ pub fn list_all_pillar2_entries(conn: &Connection) -> Result<Vec<Pillar2AnnualEn
     Ok(entries)
 }
 
-/// Insert or overwrite one year's CHF value.
+/// Insert or overwrite one year's CHF value of a cash account. A correction
+/// keeps `created_at`.
+///
+/// An older ledger may hold values for a depot. They stay readable and can be
+/// deleted, but no new one is accepted.
 pub fn upsert_pillar2_entry(
     conn: &Connection,
     account_label: &str,
@@ -98,12 +125,15 @@ pub fn upsert_pillar2_entry(
     value_chf: &str,
 ) -> Result<Pillar2AnnualEntry> {
     let (account_id, label) = require_pillar2_account(conn, account_label)?;
+    if get_ledger_account(conn, &label)?.kind != CASH_ACCOUNT_KIND {
+        return Err(Error::Pillar2AccountRequired(label));
+    }
     let year = validate_year(year)?;
     let amount = parse_value(value_chf)?;
     let updated_at = timestamp();
     conn.execute(
-        "INSERT INTO pillar2_annual_entries (account_id, year, value_chf, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO pillar2_annual_entries (account_id, year, value_chf, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?4)
          ON CONFLICT (account_id, year) DO UPDATE SET
             value_chf = excluded.value_chf,
             updated_at = excluded.updated_at",
@@ -419,7 +449,7 @@ fn list_entries_for_account(
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT id, account_id, year, value_chf, updated_at
+        "SELECT id, account_id, year, value_chf, created_at, updated_at
          FROM pillar2_annual_entries
          WHERE account_id = ?1
          ORDER BY year DESC",
@@ -431,17 +461,19 @@ fn list_entries_for_account(
             row.get::<_, i32>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
         ))
     })?;
     let mut entries = Vec::new();
     for row in rows {
-        let (id, account_id, year, value_chf, updated_at) = row?;
+        let (id, account_id, year, value_chf, created_at, updated_at) = row?;
         entries.push(Pillar2AnnualEntry {
             id,
             account_id,
             account_label: label.to_string(),
             year,
             value_chf: parse_stored_decimal(value_chf)?,
+            created_at,
             updated_at,
         });
     }
@@ -480,7 +512,7 @@ fn parse_stored_decimal(value: String) -> Result<Decimal> {
     Decimal::from_str(&value).map_err(|_| Error::Data(format!("invalid stored decimal '{value}'")))
 }
 
-type EntryRow = (i64, i64, String, i32, String, String);
+type EntryRow = (i64, i64, String, i32, String, String, String);
 
 fn map_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRow> {
     Ok((
@@ -490,17 +522,19 @@ fn map_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRow> {
         row.get(3)?,
         row.get(4)?,
         row.get(5)?,
+        row.get(6)?,
     ))
 }
 
 fn parse_entry(row: EntryRow) -> Result<Pillar2AnnualEntry> {
-    let (id, account_id, account_label, year, value_chf, updated_at) = row;
+    let (id, account_id, account_label, year, value_chf, created_at, updated_at) = row;
     Ok(Pillar2AnnualEntry {
         id,
         account_id,
         account_label,
         year,
         value_chf: parse_stored_decimal(value_chf)?,
+        created_at,
         updated_at,
     })
 }
@@ -508,7 +542,7 @@ fn parse_entry(row: EntryRow) -> Result<Pillar2AnnualEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::{create_account, AccountInput, CASH_ACCOUNT_KIND};
+    use crate::accounts::{create_account, AccountInput, BROKER_ACCOUNT_KIND};
     use crate::cash::set_account_cash;
     use crate::family::list_family_members;
     use crate::history::record_net_worth_snapshot;
@@ -669,6 +703,38 @@ mod tests {
         assert!(matches!(err, Error::InvalidPillar2Year(1969)));
         let err = upsert_pillar2_entry(&conn, &key, 2026, "-1").unwrap_err();
         assert!(matches!(err, Error::InvalidPillar2Value));
+    }
+
+    #[test]
+    fn a_depot_takes_no_new_value_and_an_older_one_can_be_deleted() {
+        let conn = open_in_memory().unwrap();
+        let key = create_account(
+            &conn,
+            AccountInput {
+                name: "Vested benefits depot".to_string(),
+                kind: BROKER_ACCOUNT_KIND.to_string(),
+                category: Some(CATEGORY_PILLAR2.to_string()),
+                owner_id: None,
+                institution: None,
+            },
+        )
+        .unwrap()
+        .label;
+        let err = upsert_pillar2_entry(&conn, &key, 2025, "80000").unwrap_err();
+        assert!(matches!(err, Error::Pillar2AccountRequired(_)));
+
+        // Earlier versions stored such a value.
+        let account_id = crate::accounts::account_id(&conn, &key).unwrap();
+        conn.execute(
+            "INSERT INTO pillar2_annual_entries (account_id, year, value_chf, updated_at)
+             VALUES (?1, 2025, '80000', '2025-06-01T00:00:00Z')",
+            params![account_id],
+        )
+        .unwrap();
+        assert_eq!(list_pillar2_entries(&conn, &key).unwrap().len(), 1);
+        assert_eq!(value_now(&conn).cash_total, Some(dec("80000")));
+        delete_pillar2_entry(&conn, &key, 2025).unwrap();
+        assert!(list_pillar2_entries(&conn, &key).unwrap().is_empty());
     }
 
     #[test]

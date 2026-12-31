@@ -1,11 +1,12 @@
 //! Optional home-network login with an HttpOnly session cookie.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::http::{header, HeaderMap, HeaderValue};
-use rand::RngCore;
+use rand::Rng;
 use serde::Deserialize;
 
 pub const SESSION_COOKIE: &str = "kinworth_session";
@@ -115,6 +116,8 @@ pub struct DueSession {
 #[derive(Debug)]
 pub struct SessionStore {
     tokens: Mutex<HashMap<String, SessionRecord>>,
+    /// How often sessions were revoked. It only changes under the `tokens` lock.
+    revocations: AtomicU64,
     ttl: Duration,
 }
 
@@ -128,13 +131,24 @@ impl SessionStore {
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             tokens: Mutex::new(HashMap::new()),
+            revocations: AtomicU64::new(0),
             ttl,
         }
     }
 
-    /// Issue a session bound to `user_id`.
-    pub fn issue_for(&self, user_id: &str) -> String {
-        self.issue(user_id, None)
+    /// How often sessions of a user, or of everyone, were revoked.
+    ///
+    /// Read it before checking a password, and pass it to
+    /// [`Self::issue_if_unchanged`] afterwards.
+    pub fn revocations(&self) -> u64 {
+        self.revocations.load(Ordering::SeqCst)
+    }
+
+    /// Issue a session bound to `user_id`, unless sessions were revoked since
+    /// `seen` was read. The password may then be an old one.
+    pub fn issue_if_unchanged(&self, user_id: &str, seen: u64) -> Option<String> {
+        let mut tokens = self.tokens.lock().ok()?;
+        (self.revocations() == seen).then(|| self.insert(&mut tokens, user_id, None))
     }
 
     /// Issue a session for a user whom the identity provider has just confirmed.
@@ -143,17 +157,16 @@ impl SessionStore {
     /// of this one from now on.
     pub fn issue_sso(&self, user_id: &str, sign_in: SsoSignIn) -> String {
         let now = Instant::now();
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
         if sign_in.replaces_older_tokens && sign_in.refresh_token.is_some() {
-            if let Ok(mut tokens) = self.tokens.lock() {
-                for record in tokens.values_mut() {
-                    if let Some(sso) = record.sso_of(user_id, &sign_in.subject) {
-                        sso.follows = sso.follows || sso.refresh_token.take().is_some();
-                        if !sso.follows {
-                            continue;
-                        }
-                        sso.confirmed_at = now;
-                        sso.groups.clone_from(&sign_in.groups);
+            for record in tokens.values_mut() {
+                if let Some(sso) = record.sso_of(user_id, &sign_in.subject) {
+                    sso.follows = sso.follows || sso.refresh_token.take().is_some();
+                    if !sso.follows {
+                        continue;
                     }
+                    sso.confirmed_at = now;
+                    sso.groups.clone_from(&sign_in.groups);
                 }
             }
         }
@@ -165,24 +178,27 @@ impl SessionStore {
             confirmed_at: now,
             checked_at: now,
         };
-        self.issue(user_id, Some(sso))
+        self.insert(&mut tokens, user_id, Some(sso))
     }
 
-    fn issue(&self, user_id: &str, sso: Option<SsoLink>) -> String {
+    fn insert(
+        &self,
+        tokens: &mut HashMap<String, SessionRecord>,
+        user_id: &str,
+        sso: Option<SsoLink>,
+    ) -> String {
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
-        if let Ok(mut tokens) = self.tokens.lock() {
-            prune_sessions(&mut tokens, self.ttl, Instant::now());
-            tokens.insert(
-                token.clone(),
-                SessionRecord {
-                    issued_at: Instant::now(),
-                    user_id: user_id.to_string(),
-                    sso,
-                },
-            );
-        }
+        prune_sessions(tokens, self.ttl, Instant::now());
+        tokens.insert(
+            token.clone(),
+            SessionRecord {
+                issued_at: Instant::now(),
+                user_id: user_id.to_string(),
+                sso,
+            },
+        );
         token
     }
 
@@ -336,6 +352,7 @@ impl SessionStore {
     /// Drop every session of `user_id`, except the one named by `keep`.
     pub fn revoke_user(&self, user_id: &str, keep: Option<&str>) {
         if let Ok(mut tokens) = self.tokens.lock() {
+            self.count_revocation();
             sign_out(&mut tokens, |token, record| {
                 record.user_id != user_id || Some(token) == keep
             });
@@ -345,15 +362,28 @@ impl SessionStore {
     /// Drop every session except the one named by `keep`.
     pub fn revoke_others(&self, keep: Option<&str>) {
         if let Ok(mut tokens) = self.tokens.lock() {
+            self.count_revocation();
             sign_out(&mut tokens, |token, _| Some(token) == keep);
         }
     }
 
-    /// Drop every session. Used when the vault is locked.
+    /// Drop every session, when the vault is locked or recovered.
     pub fn clear_all(&self) {
         if let Ok(mut tokens) = self.tokens.lock() {
+            self.count_revocation();
             tokens.clear();
         }
+    }
+
+    /// Call it under the `tokens` lock.
+    fn count_revocation(&self) {
+        self.revocations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn issue_for(&self, user_id: &str) -> String {
+        self.issue_if_unchanged(user_id, self.revocations())
+            .unwrap()
     }
 
     #[cfg(test)]
@@ -828,5 +858,24 @@ mod tests {
         store.revoke_others(Some(&other));
         assert!(!store.contains(&second));
         assert!(store.contains(&other));
+    }
+
+    #[test]
+    fn a_password_checked_before_a_revocation_opens_no_session() {
+        let store = SessionStore::default();
+        let revocations: [fn(&SessionStore); 3] = [
+            |store| store.revoke_user("a", None),
+            |store| store.revoke_others(None),
+            SessionStore::clear_all,
+        ];
+        for revoke in revocations {
+            let seen = store.revocations();
+            revoke(&store);
+            assert!(store.issue_if_unchanged("a", seen).is_none());
+        }
+        let own = store.issue_for("a");
+        let seen = store.revocations();
+        store.revoke(&own);
+        assert!(store.issue_if_unchanged("a", seen).is_some());
     }
 }

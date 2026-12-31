@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 
 import { CATEGORY_COLORS, categoryLabel } from "../cashflowCategories";
 import { memberLabel, useI18n } from "../i18n";
@@ -107,11 +107,6 @@ export function CashflowEntryEditor({
   const [creatingCategory, setCreatingCategory] = useState(false);
   const [invalid, setInvalid] = useState(false);
 
-  const splitTotal = useMemo(
-    () => (savingForm.splits ?? []).reduce((sum, split) => sum + Number(normalizeAmount(split.amount) || "0"), 0),
-    [savingForm.splits],
-  );
-
   function selectIncomePerson(memberId: number) {
     const stored = incomes.find((income) => income.memberId === memberId);
     setIncomeMemberId(memberId);
@@ -162,9 +157,17 @@ export function CashflowEntryEditor({
         setInvalid(true);
         return;
       }
+      // People with an empty or zero amount take no part in the split.
+      const splits = splitEnabled
+        ? (savingForm.splits ?? []).filter((split) => Number(normalizeAmount(split.amount)) !== 0)
+        : [];
       if (splitEnabled) {
-        const splits = (savingForm.splits ?? []).filter((split) => isPositiveAmount(split.amount));
-        if (splits.length === 0 || Math.abs(splitTotal - Number(normalizeAmount(savingForm.amount))) > 0.001) {
+        const splitTotal = splits.reduce((sum, split) => sum + Number(normalizeAmount(split.amount)), 0);
+        if (
+          splits.length === 0 ||
+          !splits.every((split) => isPositiveAmount(split.amount)) ||
+          Math.abs(splitTotal - Number(normalizeAmount(savingForm.amount))) > 0.001
+        ) {
           setInvalid(true);
           return;
         }
@@ -173,7 +176,7 @@ export function CashflowEntryEditor({
       const payload = {
         ...savingForm,
         notes: savingForm.notes?.trim() ? savingForm.notes : null,
-        splits: splitEnabled ? savingForm.splits : [],
+        splits,
       };
       if (kind === "tax") {
         onSaveTax?.(payload);

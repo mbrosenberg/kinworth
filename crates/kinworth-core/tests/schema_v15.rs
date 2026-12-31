@@ -2,10 +2,12 @@
 //! wallets into accounts. A version 14 ledger must upgrade in place without
 //! losing a row.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use chrono::NaiveDate;
+use common::{dec, schema_version, temp_dir};
 use kinworth_core::{
     list_account_cash, list_crypto_holdings, list_family_members, list_institutions,
     list_ledger_accounts, list_manual_items, list_net_worth_history, list_positions,
@@ -16,22 +18,18 @@ use kinworth_core::{
 use rusqlite::Connection;
 use rust_decimal::Decimal;
 
-fn dec(text: &str) -> Decimal {
-    Decimal::from_str(text).unwrap()
-}
-
 #[test]
 fn fresh_database_starts_at_version_15_without_accounts() {
-    let path = tempfile_dir("fresh").join("fresh.db");
+    let path = temp_dir("schema-v15-fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     assert!(list_ledger_accounts(&conn).unwrap().is_empty());
     assert!(list_crypto_holdings(&conn).unwrap().is_empty());
 }
 
 #[test]
 fn migrates_schema_v14_in_place_without_losing_rows() {
-    let path = tempfile_dir("upgrade").join("ledger-v14.db");
+    let path = temp_dir("schema-v15-upgrade").join("ledger-v14.db");
     let before = {
         let conn = Connection::open(&path).unwrap();
         create_v14_schema(&conn);
@@ -41,7 +39,7 @@ fn migrates_schema_v14_in_place_without_losing_rows() {
     };
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
 
     // Three wallet accounts and one institution are added. Every other table keeps its rows.
     let after = row_counts(&conn);
@@ -210,7 +208,7 @@ fn migrates_schema_v14_in_place_without_losing_rows() {
 
     // Opening the upgraded file again changes nothing.
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 24);
+    assert_eq!(schema_version(&reopened), 25);
     let mut expected = after.clone();
     *expected.get_mut("net_worth_snapshots").unwrap() += 4;
     assert_eq!(row_counts(&reopened), expected);
@@ -219,7 +217,7 @@ fn migrates_schema_v14_in_place_without_losing_rows() {
 
 #[test]
 fn migration_gives_every_wallet_its_own_key_when_names_collide() {
-    let path = tempfile_dir("collide").join("ledger-v14.db");
+    let path = temp_dir("schema-v15-collide").join("ledger-v14.db");
     {
         let conn = Connection::open(&path).unwrap();
         create_v14_schema(&conn);
@@ -285,7 +283,7 @@ fn migration_gives_every_wallet_its_own_key_when_names_collide() {
 
 #[test]
 fn migrates_the_same_coin_held_by_two_people_in_the_default_wallet() {
-    let path = tempfile_dir("shared").join("ledger-v14.db");
+    let path = temp_dir("schema-v15-shared").join("ledger-v14.db");
     {
         let conn = Connection::open(&path).unwrap();
         create_v14_schema(&conn);
@@ -327,7 +325,7 @@ fn migrates_the_same_coin_held_by_two_people_in_the_default_wallet() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     let holdings = list_crypto_holdings(&conn).unwrap();
     assert_eq!(holdings.len(), 3);
     let (first, second, third) = (coin(&holdings, 1), coin(&holdings, 2), coin(&holdings, 3));
@@ -380,11 +378,6 @@ fn coin(holdings: &[CryptoHolding], id: i64) -> &CryptoHolding {
         .iter()
         .find(|holding| holding.id == id)
         .unwrap_or_else(|| panic!("coin {id} is missing"))
-}
-
-fn schema_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap()
 }
 
 fn row_counts(conn: &Connection) -> BTreeMap<String, i64> {
@@ -692,16 +685,4 @@ fn create_v14_schema(conn: &Connection) {
         );",
     )
     .unwrap();
-}
-
-fn tempfile_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v15-{name}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

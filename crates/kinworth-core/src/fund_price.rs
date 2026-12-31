@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::currency::{major_unit, normalize_isin};
 use crate::decimal_util::parse_localized_decimal;
 use crate::error::{Error, Result};
-use crate::http::{get_retrying, MarketHttp};
+use crate::http::{get_ok, MarketHttp};
 use crate::listings::get_listing;
 use crate::pricing::{upsert_market_price, PriceQuote};
 use crate::storage::list_transactions;
@@ -113,13 +113,10 @@ pub fn fetch_and_store_security_price_with_policy(
     }
     match fetch_live_close(conn, http, &isin) {
         Ok(quote) => upsert_market_price(conn, &quote),
-        Err(yahoo_err) => {
-            warn_provider(YAHOO_SOURCE, &isin, &yahoo_err);
-            match fetch_fallback_quote(conn, http, &isin, policy) {
-                Ok(quote) => upsert_market_price(conn, &quote),
-                Err(_) => Err(yahoo_err),
-            }
-        }
+        Err(yahoo_err) => match fetch_fallback_quote(conn, http, &isin, policy) {
+            Ok(quote) => upsert_market_price(conn, &quote),
+            Err(_) => Err(yahoo_err),
+        },
     }
 }
 
@@ -141,10 +138,7 @@ pub fn fetch_fallback_quote(
     ] {
         match attempt(http, &isin, preferred, policy) {
             Ok(quote) => return Ok(quote),
-            Err(err) => {
-                warn_provider(provider_name(&err), &isin, &err);
-                last_error = err;
-            }
+            Err(err) => last_error = err,
         }
     }
     Err(last_error)
@@ -486,17 +480,6 @@ fn accept_fresh(
     Ok(quote)
 }
 
-fn get_ok(http: &dyn MarketHttp, provider: &'static str, url: &str) -> Result<String> {
-    let response = get_retrying(http, url)?;
-    if !(200..300).contains(&response.status) {
-        return Err(provider_message(
-            provider,
-            format!("HTTP {}", response.status),
-        ));
-    }
-    Ok(response.body)
-}
-
 fn json_decimal(value: Option<&Value>, provider: &'static str) -> Result<Decimal> {
     let Some(value) = value else {
         return Err(provider_message(provider, "price missing"));
@@ -603,17 +586,6 @@ fn provider_message(provider: &'static str, message: impl Into<String>) -> Error
         provider,
         message: message.into(),
     }
-}
-
-fn provider_name(err: &Error) -> &'static str {
-    match err {
-        Error::Provider { provider, .. } => provider,
-        _ => "fund",
-    }
-}
-
-fn warn_provider(provider: &str, isin: &str, err: &Error) {
-    eprintln!("warning: {provider} quote failed for {isin}: {err}");
 }
 
 #[cfg(test)]

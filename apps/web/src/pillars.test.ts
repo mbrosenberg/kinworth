@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 
 import { cryptoRowForQuery, filterDashboardForOwner } from "./portfolio";
 import { accountPositions, accountTotalValue, groupPillars, openHoldings, wealthBuckets, wealthTotals } from "./pillars";
+import { brokerDashboard, sampleAccount } from "./testData";
 import {
   FREE_ASSETS_ACCOUNT,
   PILLAR_3A_ACCOUNT,
@@ -11,161 +12,32 @@ import {
   type Dashboard,
 } from "./types";
 
-function sampleDashboard(): Dashboard {
+function testDashboard(): Dashboard {
+  const broker = brokerDashboard();
   return {
-    scope: null,
+    ...broker,
     headline: {
+      ...broker.headline,
       cashBalanceChf: "90",
-      investedCost: "70",
       cashPlusCost: "160",
-      marketValue: "80",
-      unrealizedPnl: "10",
       portfolioValue: "255",
-      realizedPnl: "0",
-      dividends: "0",
-      interest: "0",
-      buys: "70",
-      sells: "0",
-      transactionCount: 2,
-      fxCount: 0,
-      pricesComplete: true,
-      figuresIncomplete: false,
-      baseCurrency: "CHF",
-      cashLines: [],
       cashTotalBase: "90",
-      pricesAsOf: "2024-06-01",
-      fxAsOf: "2024-06-01",
-      missingFx: false,
       manualAssetsTotal: "220",
       liabilitiesTotal: "50",
     },
     accounts: [
+      ...broker.accounts,
       {
-        key: FREE_ASSETS_ACCOUNT,
-        kind: "broker",
-        name: "Sample Brokerage",
-        cashBalanceChf: "40",
+        ...sampleAccount("Joint Savings", "cash", "free_assets", 3, "0", "30"),
         cashUpdatedAt: "2024-06-01T00:00:00Z",
-        investedCost: "50",
-        marketValue: "55",
-        unrealizedPnl: "5",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
-        transactionCount: 1,
-        pricesComplete: true,
-        cashLines: [{ currency: "CHF", amount: "40", amountBase: "40", updatedAt: "2024-06-01T00:00:00Z", missingFx: false }],
-        cashTotalBase: "40",
-        ownerId: 1,
-        institution: "Broker Beta",
-        category: "free_assets",
-      },
-      {
-        key: PILLAR_3A_ACCOUNT,
-        kind: "broker",
-        name: "Sample Pillar 3a",
-        cashBalanceChf: "20",
-        cashUpdatedAt: "2024-06-01T00:00:00Z",
-        investedCost: "20",
-        marketValue: "25",
-        unrealizedPnl: "5",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
-        transactionCount: 1,
-        pricesComplete: true,
-        cashLines: [{ currency: "CHF", amount: "20", amountBase: "20", updatedAt: "2024-06-01T00:00:00Z", missingFx: false }],
-        cashTotalBase: "20",
-        ownerId: 2,
-        institution: "Broker Beta",
-        category: "pillar3a",
-      },
-      {
-        key: "Joint Savings",
-        kind: "cash",
-        name: "Joint Savings",
-        cashBalanceChf: "30",
-        cashUpdatedAt: "2024-06-01T00:00:00Z",
-        investedCost: "0",
-        marketValue: "0",
-        unrealizedPnl: "0",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
-        transactionCount: 0,
-        pricesComplete: true,
         cashLines: [{ currency: "CHF", amount: "30", amountBase: "30", updatedAt: "2024-06-01T00:00:00Z", missingFx: false }],
-        cashTotalBase: "30",
-        ownerId: 3,
         institution: "Bank Alpha",
-        category: "free_assets",
       },
       {
-        key: "Wallet",
-        kind: "crypto",
+        ...sampleAccount("Wallet", "crypto", "free_assets", 1, "12", "0"),
         name: "Sample Wallet",
-        cashBalanceChf: "0",
-        cashUpdatedAt: null,
         investedCost: "10",
-        marketValue: "12",
         unrealizedPnl: "2",
-        realizedPnl: "0",
-        dividends: "0",
-        interest: "0",
-        transactionCount: 0,
-        pricesComplete: true,
-        cashLines: [],
-        cashTotalBase: "0",
-        ownerId: 1,
-        category: "free_assets",
-      },
-    ],
-    holdings: [
-      {
-        accountKey: FREE_ASSETS_ACCOUNT,
-        isin: "IE00SYNTH001",
-        securityName: "Sample Equity ETF",
-        shares: "2",
-        costBasisChf: "50",
-        costBasis: "50",
-        realizedPnlChf: "0",
-        realizedPnl: "0",
-        dividendsChf: "0",
-        dividends: "0",
-        figuresIncomplete: false,
-        closed: false,
-        price: "27.5",
-        priceCurrency: "CHF",
-        priceAsOf: "2024-06-01",
-        priceSource: "manual",
-        marketValue: "55",
-        unrealizedPnl: "5",
-        missingPrice: false,
-        missingFx: false,
-        ownerId: 1,
-      },
-      {
-        accountKey: PILLAR_3A_ACCOUNT,
-        isin: "IE00SYNTH002",
-        securityName: "Sample Bond ETF",
-        shares: "1",
-        costBasisChf: "20",
-        costBasis: "20",
-        realizedPnlChf: "0",
-        realizedPnl: "0",
-        dividendsChf: "0",
-        dividends: "0",
-        figuresIncomplete: false,
-        closed: false,
-        price: "25",
-        priceCurrency: "CHF",
-        priceAsOf: "2024-06-01",
-        priceSource: "manual",
-        marketValue: "25",
-        unrealizedPnl: "5",
-        missingPrice: false,
-        missingFx: false,
-        ownerId: 2,
       },
     ],
     crypto: [
@@ -234,20 +106,12 @@ function sampleDashboard(): Dashboard {
         updatedAt: "2024-06-01T00:00:00Z",
       },
     ],
-    familyMembers: [
-      { id: 1, name: "Person A", kind: "person", sortOrder: 1 },
-      { id: 2, name: "Person B", kind: "person", sortOrder: 2 },
-      { id: 3, name: "Joint", kind: "joint", sortOrder: 3 },
-    ],
-    owners: [],
-    unpricedOpenCount: 0,
-    hasTransactions: true,
   };
 }
 
 describe("three-pillar grouping", () => {
   it("splits cash and investments across Free Assets, Pillar 3a, and Pillar 2", () => {
-    const groups = groupPillars(sampleDashboard());
+    const groups = groupPillars(testDashboard());
     const free = groups.find((group) => group.id === "free");
     const pillar3a = groups.find((group) => group.id === "pillar3a");
     const pillar2 = groups.find((group) => group.id === "pillar2");
@@ -268,7 +132,7 @@ describe("three-pillar grouping", () => {
   });
 
   it("computes total wealth, pension exclusions, and availability", () => {
-    const totals = wealthTotals(sampleDashboard());
+    const totals = wealthTotals(testDashboard());
     assert.equal(totals.freeAssets, "137");
     assert.equal(totals.pillar3a, "45");
     assert.equal(totals.pillar2, "80");
@@ -281,7 +145,7 @@ describe("three-pillar grouping", () => {
   });
 
   it("respects the owner filter when grouping pillars", () => {
-    const filtered = filterDashboardForOwner(sampleDashboard(), 1);
+    const filtered = filterDashboardForOwner(testDashboard(), 1);
     const totals = wealthTotals(filtered);
     assert.equal(totals.freeAssets, "107");
     assert.equal(totals.pillar3a, "0");
@@ -297,7 +161,7 @@ describe("three-pillar grouping", () => {
   });
 
   it("puts bank accounts and depots into the pillar stored on the account", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     dashboard.accounts.push(
       pillarAccount("Pillar 3a account", "cash", "pillar3a", 1, "300", "0"),
       pillarAccount("Vested benefits", "cash", "pillar2", 1, "200", "0"),
@@ -354,7 +218,7 @@ describe("three-pillar grouping", () => {
   });
 
   it("treats a crypto wallet as one free-assets account with its own owner", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     dashboard.accounts.push({
       ...pillarAccount("Second wallet", "crypto", "free_assets", 2, "0", "30"),
       cashLines: [],
@@ -405,7 +269,7 @@ describe("three-pillar grouping", () => {
   });
 
   it("scopes account positions and totals to the clicked cash or investments row", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     const groups = groupPillars(dashboard);
     const cashRow = groups[0]?.cash.find((row) => row.accountKey === FREE_ASSETS_ACCOUNT);
     const investRow = groups[0]?.investments.find((row) => row.accountKey === FREE_ASSETS_ACCOUNT);
@@ -494,7 +358,7 @@ describe("three-pillar grouping", () => {
 
 describe("wealth home buckets", () => {
   it("splits free investments, pensions, cash reserves, and property", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     const buckets = wealthBuckets(dashboard);
     assert.deepEqual(
       buckets.map((bucket) => bucket.id),
@@ -509,7 +373,7 @@ describe("wealth home buckets", () => {
 
 describe("unknown values in the wealth totals", () => {
   it("leaves a pillar empty instead of zero when none of its rows has a value", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     for (const account of dashboard.accounts) {
       if (account.key === PILLAR_3A_ACCOUNT) {
         account.marketValue = null;
@@ -535,7 +399,7 @@ describe("unknown values in the wealth totals", () => {
   });
 
   it("keeps a stored manual pillar 2 item in pillar 2 totals", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     const pension = dashboard.manuals.find((item) => item.category === "pillar2");
     assert.ok(pension);
     const totals = wealthTotals(dashboard);
@@ -546,7 +410,7 @@ describe("unknown values in the wealth totals", () => {
   });
 
   it("keeps a pillar without any row at zero", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     dashboard.manuals = dashboard.manuals.filter((item) => item.category !== "pillar2");
     const totals = wealthTotals(dashboard);
     assert.equal(totals.pillar2, "0");
@@ -554,7 +418,7 @@ describe("unknown values in the wealth totals", () => {
   });
 
   it("leaves every net total empty while a liability has no CHF value", () => {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     dashboard.manuals.push({
       id: 4,
       name: "Sample Foreign Loan",
@@ -571,7 +435,7 @@ describe("unknown values in the wealth totals", () => {
     });
     const totals = wealthTotals(dashboard);
     assert.equal(totals.liabilityUnvalued, true);
-    assert.equal(wealthTotals(sampleDashboard()).liabilityUnvalued, false);
+    assert.equal(wealthTotals(testDashboard()).liabilityUnvalued, false);
     assert.equal(totals.realEstateNet, null);
     assert.equal(totals.totalWealth, null, "gross assets must not be shown as total wealth");
     assert.equal(totals.withoutPillar2, null);
@@ -590,7 +454,7 @@ describe("unknown values in the wealth totals", () => {
   });
 
   it("subtracts converted liabilities from an owner's net worth", () => {
-    const joint = filterDashboardForOwner(sampleDashboard(), 3);
+    const joint = filterDashboardForOwner(testDashboard(), 3);
     assert.equal(joint.headline.manualAssetsTotal, "140");
     assert.equal(joint.headline.liabilitiesTotal, "50");
     assert.equal(joint.headline.portfolioValue, "120");
@@ -600,7 +464,7 @@ describe("unknown values in the wealth totals", () => {
 describe("one coin held by two people in wallets with the same name", () => {
   // Each person has an own wallet account. Both wallets carry the same display name.
   function sharedWalletDashboard(): Dashboard {
-    const dashboard = sampleDashboard();
+    const dashboard = testDashboard();
     const first = dashboard.crypto[0];
     const wallet = dashboard.accounts.find((account) => account.kind === "crypto");
     assert.ok(first);
@@ -665,7 +529,7 @@ describe("one coin held by two people in wallets with the same name", () => {
 });
 
 function isolationDashboard(): Dashboard {
-  const dashboard = sampleDashboard();
+  const dashboard = testDashboard();
   const free = dashboard.accounts.find((account) => account.key === FREE_ASSETS_ACCOUNT);
   const pillar = dashboard.accounts.find((account) => account.key === PILLAR_3A_ACCOUNT);
   assert.ok(free);

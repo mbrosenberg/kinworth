@@ -53,6 +53,10 @@ describe("monthly update", () => {
     );
   });
 
+  it("leaves out a pension depot, which its positions value", () => {
+    assert.deepEqual(monthlyRows([{ ...pension, kind: "broker" }]), []);
+  });
+
   it("saves a changed balance in its own currency and leaves the others alone", () => {
     const rows = monthlyRows([account("Travel", { cashLines: [line("EUR", "100"), line("USD", "20")] })]);
     assert.deepEqual(planMonthlyUpdate(rows, { "Travel:EUR": " 150 ", "Travel:USD": "" }, 2024), [

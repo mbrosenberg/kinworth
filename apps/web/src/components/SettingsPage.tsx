@@ -21,7 +21,8 @@ import {
   type AdminUserInput,
 } from "../api";
 import { readFailure } from "../api";
-import { useI18n } from "../i18n";
+import { useI18n, type Translate } from "../i18n";
+import { askBeforeOverwrite } from "../openbaoKey";
 import { ROLE_LABELS, ROLES } from "../roles";
 import { AuditPanel } from "./AuditPanel";
 import { BackupPanel } from "./BackupPanel";
@@ -50,17 +51,29 @@ const SECTIONS: {
   { id: "audit", label: "settings.audit" },
 ];
 
+/** What to tell about a change that the server refused. */
+function accessFailure(t: Translate, err: unknown): string {
+  const failure = readFailure(err);
+  if (failure.code === "openbao_key_exists") {
+    return t("errors.openbao_key_exists");
+  }
+  return failure.code === "admin_lockout" ? t("settings.adminLockout") : failure.detail;
+}
+
 export function SettingsPage({
   vaultUnlocked,
   initialUsers,
   initialSettings,
   initialOpenBao,
+  onKeySwitched,
   onChangePassword,
 }: {
   vaultUnlocked: boolean;
   initialUsers?: AdminUser[];
   initialSettings?: AdminSettings;
   initialOpenBao?: AdminOpenBao;
+  /** OpenBao or a household password took over the key of the ledger. A new recovery key comes with the password. */
+  onKeySwitched: (next: AdminOpenBao) => void;
   onChangePassword?: () => void;
 }) {
   const { t } = useI18n();
@@ -93,11 +106,6 @@ export function SettingsPage({
       cancelled = true;
     };
   }, [initialSettings, initialUsers, t]);
-
-  function userFailure(err: unknown): string {
-    const failure = readFailure(err);
-    return failure.code === "admin_lockout" ? t("settings.adminLockout") : failure.detail;
-  }
 
   async function reloadUsers() {
     setUsers(await listAdminUsers());
@@ -151,7 +159,7 @@ export function SettingsPage({
                 await reloadUsers();
                 setToast(t("settings.userDeleted"));
               } catch (err) {
-                setError(userFailure(err));
+                setError(accessFailure(t, err));
               }
             }}
           />
@@ -163,6 +171,7 @@ export function SettingsPage({
           <VaultPanel
             vaultUnlocked={vaultUnlocked}
             initialOpenBao={initialOpenBao}
+            onKeySwitched={onKeySwitched}
             onChangePassword={onChangePassword}
             onBackup={async () => {
               try {
@@ -217,7 +226,7 @@ export function SettingsPage({
               setEditor(null);
               setToast(t("settings.userSaved"));
             } catch (err) {
-              setError(userFailure(err));
+              setError(accessFailure(t, err));
             }
           }}
         />
@@ -348,6 +357,7 @@ function UsersPanel({
 function VaultPanel({
   vaultUnlocked,
   initialOpenBao,
+  onKeySwitched,
   onChangePassword,
   onBackup,
   onToast,
@@ -355,6 +365,8 @@ function VaultPanel({
 }: {
   vaultUnlocked: boolean;
   initialOpenBao?: AdminOpenBao;
+  /** OpenBao or a household password took over the key of the ledger. A new recovery key comes with the password. */
+  onKeySwitched: (next: AdminOpenBao) => void;
   onChangePassword?: () => void;
   onBackup: () => void;
   onToast: (message: string) => void;
@@ -374,7 +386,6 @@ function VaultPanel({
   const [switchLocalOpen, setSwitchLocalOpen] = useState(false);
   const [localPassword, setLocalPassword] = useState("");
   const [localPasswordConfirm, setLocalPasswordConfirm] = useState("");
-  const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialOpenBao) {
@@ -471,9 +482,6 @@ function VaultPanel({
         {t("settings.downloadBackup")}
       </button>
       <p className="-mt-2 text-xs text-muted">{t(kmsActive ? "settings.backupHintKms" : "settings.backupHint")}</p>
-      {recoveryKey ? (
-        <p className="rounded-xl bg-sand px-3 py-2 font-mono text-sm text-ink">{recoveryKey}</p>
-      ) : null}
       <section className="rounded-xl border border-line p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-serif text-lg text-ink">{t("settings.openbaoTitle")}</h2>
@@ -618,13 +626,14 @@ function VaultPanel({
                     return;
                   }
                   try {
-                    const saved = await enableAdminOpenBao(formInput());
+                    const saved = await askBeforeOverwrite(t, (overwriteKey) => enableAdminOpenBao(formInput(), overwriteKey));
                     applyOpenBao(saved);
                     setBannerOk(true);
                     setBanner(t("settings.openbaoEnabled"));
                     onToast(t("settings.openbaoEnabled"));
+                    onKeySwitched(saved);
                   } catch (err) {
-                    onError(readFailure(err).detail);
+                    onError(accessFailure(t, err));
                   }
                 }}
                 className="min-h-11 rounded-xl bg-pine-fill px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
@@ -657,13 +666,13 @@ function VaultPanel({
               try {
                 const saved = await disableAdminOpenBao(true, localPassword, localPasswordConfirm);
                 applyOpenBao(saved);
-                setRecoveryKey(saved.recoveryKey ?? null);
                 setSwitchLocalOpen(false);
                 setLocalPassword("");
                 setLocalPasswordConfirm("");
                 setBannerOk(true);
                 setBanner(t("settings.openbaoDisabled"));
                 onToast(t("settings.openbaoDisabled"));
+                onKeySwitched(saved);
               } catch (err) {
                 onError(readFailure(err).detail);
               }

@@ -21,6 +21,7 @@ import {
 import { projectionInputsForScope } from "../projectionInputs";
 import type { CashflowView, Dashboard } from "../types";
 import { Chart, type ChartTick } from "./Chart";
+import { NumberInput, roundInput } from "./NumberInput";
 
 export function ProjectionBoard({
   dashboard,
@@ -313,12 +314,13 @@ function CalculatorRow({
       </div>
       <label className="flex items-center gap-2 text-sm">
         <span className="sr-only">{title}</span>
-        <NumberInput value={amount} onChange={onAmount} />
+        <NumberInput className="w-24" value={amount} onChange={onAmount} />
         <span className="text-xs text-muted">{amountSuffix}</span>
       </label>
       <label className="flex items-center gap-2 text-sm">
         <span className="text-muted">{rateLabel}</span>
         <NumberInput
+          className="w-24"
           ariaLabel={`${title} ${rateLabel}`}
           value={roundInput(rate * 100)}
           onChange={(next) => onRate(next / 100)}
@@ -359,7 +361,7 @@ function Pillar3aRow({
       <div className="flex flex-wrap items-center gap-2">
         <label className="flex items-center gap-2 text-sm">
           <span className="sr-only">{t("projection.pillar3a")}</span>
-          <NumberInput id="projection-pillar3a-annual" value={amount} onChange={onAmount} />
+          <NumberInput id="projection-pillar3a-annual" className="w-24" value={amount} onChange={onAmount} />
           <span className="text-xs text-muted">{t("projection.perYear")}</span>
         </label>
         {presets.map((count) => (
@@ -379,6 +381,7 @@ function Pillar3aRow({
       <label className="flex items-center gap-2 text-sm">
         <span className="text-muted">{t("projection.returnShort")}</span>
         <NumberInput
+          className="w-24"
           ariaLabel={`${t("projection.pillar3a")} ${t("projection.returnShort")}`}
           value={roundInput(rate * 100)}
           onChange={(next) => onRate(next / 100)}
@@ -516,50 +519,10 @@ function HorizonControls({
   );
 }
 
-function NumberInput({
-  id,
-  value,
-  onChange,
-  ariaLabel,
-}: {
-  id?: string;
-  value: number;
-  onChange: (value: number) => void;
-  ariaLabel?: string;
-}) {
-  const [draft, setDraft] = useState(String(roundInput(value)));
-  useEffect(() => {
-    setDraft(String(roundInput(value)));
-  }, [value]);
-  return (
-    <input
-      id={id}
-      type="number"
-      inputMode="decimal"
-      step="any"
-      aria-label={ariaLabel}
-      value={draft}
-      onChange={(event) => {
-        const next = event.target.value;
-        setDraft(next);
-        const parsed = Number(next);
-        if (Number.isFinite(parsed)) {
-          onChange(parsed);
-        }
-      }}
-      className="min-h-10 w-24 rounded-xl border border-line bg-card px-2 py-1 text-sm text-ink"
-    />
-  );
-}
-
 function money(value: number): string {
   return Number.isFinite(value) ? value.toFixed(2) : "0.00";
 }
 
 function endWealth(result: ProjectionResult): number {
   return result.points[result.points.length - 1]?.totalWealth ?? 0;
-}
-
-function roundInput(value: number): number {
-  return Math.round(value * 1000) / 1000;
 }

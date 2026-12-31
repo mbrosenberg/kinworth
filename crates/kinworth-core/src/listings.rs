@@ -8,6 +8,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::currency::{normalize_currency, normalize_isin, normalize_source};
 use crate::db_util::timestamp;
 use crate::error::{Error, Result};
+use crate::fund_price::AUTOMATIC_PRICE_SOURCES;
+use crate::settings::snapshot_today;
 
 /// Source stored when the user sets a listing by hand.
 pub const MANUAL_LISTING_SOURCE: &str = "manual";
@@ -100,6 +102,9 @@ pub fn upsert_automatic_listing(
 }
 
 /// Store a user override. Later OpenFIGI lookups leave this row unchanged.
+///
+/// A new listing also drops the automatic prices of today, because they may
+/// come from the old one.
 pub fn set_manual_listing(
     conn: &Connection,
     isin: &str,
@@ -107,14 +112,30 @@ pub fn set_manual_listing(
     symbol: &str,
     currency: &str,
 ) -> Result<InstrumentListing> {
-    upsert_listing(
-        conn,
-        isin,
-        exchange,
-        symbol,
-        currency,
-        MANUAL_LISTING_SOURCE,
-    )
+    let previous = get_listing(conn, isin)?;
+    let tx = conn.unchecked_transaction()?;
+    let listing = upsert_listing(&tx, isin, exchange, symbol, currency, MANUAL_LISTING_SOURCE)?;
+    let unchanged = previous.is_some_and(|previous| {
+        previous.exchange == listing.exchange
+            && previous.symbol == listing.symbol
+            && previous.currency == listing.currency
+    });
+    if !unchanged {
+        drop_automatic_prices_of_today(&tx, &listing.isin)?;
+    }
+    tx.commit()?;
+    Ok(listing)
+}
+
+fn drop_automatic_prices_of_today(conn: &Connection, isin: &str) -> Result<()> {
+    let today = snapshot_today(conn)?.to_string();
+    for source in AUTOMATIC_PRICE_SOURCES {
+        conn.execute(
+            "DELETE FROM market_prices WHERE isin = ?1 AND as_of_date = ?2 AND source = ?3",
+            params![isin, today, source],
+        )?;
+    }
+    Ok(())
 }
 
 /// Store a user ticker for an ISIN.
@@ -199,6 +220,7 @@ fn normalize_token(raw: &str, label: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pricing::{list_market_prices, set_manual_price, MANUAL_SOURCE};
     use crate::storage::open_in_memory;
 
     #[test]
@@ -248,5 +270,47 @@ mod tests {
         .unwrap();
         assert_eq!(kept.symbol, "SAMP.SW");
         assert_eq!(kept.source, MANUAL_LISTING_SOURCE);
+    }
+
+    #[test]
+    fn a_new_ticker_drops_the_automatic_prices_of_today() {
+        let conn = open_in_memory().unwrap();
+        let isin = "CH00SYNTH001";
+        let today = snapshot_today(&conn).unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        let store = |date: chrono::NaiveDate, source: &str| {
+            set_manual_price(
+                &conn,
+                isin,
+                &date.to_string(),
+                10.into(),
+                "CHF",
+                Some(source),
+            )
+            .unwrap();
+        };
+        let stored = || -> Vec<(chrono::NaiveDate, String)> {
+            list_market_prices(&conn, Some(isin))
+                .unwrap()
+                .into_iter()
+                .map(|quote| (quote.as_of_date, quote.source))
+                .collect()
+        };
+        set_manual_ticker(&conn, isin, "WRONG", None, None).unwrap();
+        store(yesterday, YAHOO_LISTING_SOURCE);
+        store(today, YAHOO_LISTING_SOURCE);
+        store(today, MANUAL_SOURCE);
+
+        set_manual_ticker(&conn, isin, "WRONG", None, None).unwrap();
+        assert_eq!(stored().len(), 3, "the same ticker changes nothing");
+
+        set_manual_ticker(&conn, isin, "RIGHT", None, None).unwrap();
+        assert_eq!(
+            stored(),
+            [
+                (yesterday, YAHOO_LISTING_SOURCE.to_string()),
+                (today, MANUAL_SOURCE.to_string()),
+            ]
+        );
     }
 }

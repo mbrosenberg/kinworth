@@ -3,6 +3,7 @@
 mod common;
 
 use std::path::Path;
+use std::time::Duration;
 
 use axum::http::{header, StatusCode};
 use kinworth_server::AppState;
@@ -212,5 +213,52 @@ async fn only_administrators_and_only_backups_can_be_downloaded() {
         assert_eq!(as_member.0, StatusCode::FORBIDDEN, "{method} {uri}");
         let signed_out = json_request(state.clone(), method, uri, body, None).await;
         assert_eq!(signed_out.0, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_backup_waits_for_no_request_and_holds_the_last_change() {
+    let (dir, encrypted) = setup_state();
+    setup_admin(&encrypted).await;
+    let (plain_dir, plain) = insecure_state();
+    for (dir, state) in [(dir, encrypted), (plain_dir, plain)] {
+        let copy = dir.path().join("copy.db");
+        // A request holds the connection, and has even begun its next change.
+        let ledger = state.vault.ledger().unwrap();
+        let conn = ledger.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE test_rows (note TEXT); INSERT INTO test_rows VALUES ('saved');
+             BEGIN IMMEDIATE; INSERT INTO test_rows VALUES ('not saved yet');",
+        )
+        .unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let (vault, copy) = (state.vault.clone(), copy.clone());
+            move || done.send(vault.backup_to(&copy))
+        });
+        finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the backup waits for the request")
+            .unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+
+        let copied = if state.vault.insecure() {
+            kinworth_core::open_path(&copy).unwrap()
+        } else {
+            let dek = state.vault.export_active_dek().unwrap();
+            let key = kinworth_core::MasterKey::from_bytes(dek.as_slice().try_into().unwrap());
+            assert!(!kinworth_core::is_plaintext_sqlite(&copy).unwrap());
+            kinworth_core::open_path_with_key(&copy, &key).unwrap()
+        };
+        let check: String = copied
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        let notes: String = copied
+            .query_row("SELECT group_concat(note) FROM test_rows", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(notes, "saved");
     }
 }

@@ -11,21 +11,29 @@
 use std::collections::HashMap;
 
 use kinworth_core::{
-    canonical_decimal, latest_fx_date, latest_pillar2_values, latest_price_date, list_account_cash,
-    list_account_cash_history, list_all_pillar2_entries, list_crypto_holdings, list_family_members,
-    list_institutions, list_ledger_accounts, list_positions, market_freshness, portfolio_summary,
-    AccountSummary, CachePolicy, CachingPricingService, Connection, CryptoValuation, Error,
-    FamilyMember, ManualValuation, NoopProvider, Pillar2AnnualEntry, PortfolioSummary,
-    PortfolioValuation, PositionValuation, StoredPosition, TransactionKind, ValuationGap,
-    CATEGORY_FREE_ASSETS, CATEGORY_PILLAR3A, CRYPTO_ACCOUNT_KIND,
+    canonical_decimal, default_pillar, latest_fx_date, latest_pillar2_values, latest_price_date,
+    list_account_cash, list_account_cash_history, list_all_pillar2_entries, list_crypto_holdings,
+    list_family_members, list_institutions, list_ledger_accounts, list_positions, market_freshness,
+    portfolio_summary, AccountSummary, CachePolicy, CachingPricingService, Connection,
+    CryptoValuation, Error, FamilyMember, ManualValuation, NoopProvider, Pillar2AnnualEntry,
+    PortfolioSummary, PortfolioValuation, PositionValuation, StoredPosition, TransactionKind,
+    ValuationGap, CATEGORY_FREE_ASSETS, CRYPTO_ACCOUNT_KIND,
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
+
+use crate::FamilyMemberView;
 
 #[derive(Debug)]
 pub enum SnapshotError {
     InvalidAccount,
     Ledger(Error),
+}
+
+impl From<Error> for SnapshotError {
+    fn from(err: Error) -> Self {
+        Self::Ledger(err)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -210,15 +218,6 @@ pub struct ManualRow {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct FamilyMemberView {
-    pub id: i64,
-    pub name: String,
-    pub kind: String,
-    pub sort_order: i64,
-}
-
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerBreakdown {
@@ -253,23 +252,19 @@ struct Rollup {
 /// `scope` is `None` for the combined book, or one stored account key.
 pub fn build_dashboard(conn: &Connection, scope: Option<&str>) -> Result<Dashboard, SnapshotError> {
     if let Some(key) = scope {
-        let exists = list_ledger_accounts(conn)
-            .map_err(SnapshotError::Ledger)?
+        let exists = list_ledger_accounts(conn)?
             .iter()
             .any(|account| account.label == key);
         if !exists {
             return Err(SnapshotError::InvalidAccount);
         }
     }
-    let summary = portfolio_summary(conn).map_err(SnapshotError::Ledger)?;
-    let stored_positions = list_positions(conn).map_err(SnapshotError::Ledger)?;
+    let summary = portfolio_summary(conn)?;
+    let stored_positions = list_positions(conn)?;
     let engine = CachingPricingService::new(NoopProvider, NoopProvider);
     let policy = CachePolicy::default();
-    let valuation = engine
-        .value_portfolio(conn, None, &policy)
-        .map_err(SnapshotError::Ledger)?;
-    let chf_fx = chf_to_base(conn, &engine, &valuation.base_currency, &policy)
-        .map_err(SnapshotError::Ledger)?;
+    let valuation = engine.value_portfolio(conn, None, &policy)?;
+    let chf_fx = chf_to_base(conn, &engine, &valuation.base_currency, &policy)?;
     let stored_by_key: HashMap<(String, String), &StoredPosition> = stored_positions
         .iter()
         .map(|position| {
@@ -290,7 +285,7 @@ pub fn build_dashboard(conn: &Connection, scope: Option<&str>) -> Result<Dashboa
         })
         .collect::<Vec<_>>();
 
-    let ledger_accounts = list_ledger_accounts(conn).map_err(SnapshotError::Ledger)?;
+    let ledger_accounts = list_ledger_accounts(conn)?;
     let mut keys: Vec<String> = ledger_accounts
         .iter()
         .map(|account| account.label.clone())
@@ -301,12 +296,12 @@ pub fn build_dashboard(conn: &Connection, scope: Option<&str>) -> Result<Dashboa
         }
     }
 
-    let stored_cash = list_account_cash(conn, None).map_err(SnapshotError::Ledger)?;
-    let pillar2_latest = latest_pillar2_values(conn).map_err(SnapshotError::Ledger)?;
-    let pillar2_entries = list_all_pillar2_entries(conn).map_err(SnapshotError::Ledger)?;
-    let cash_history = list_account_cash_history(conn).map_err(SnapshotError::Ledger)?;
-    let stored_crypto = list_crypto_holdings(conn).map_err(SnapshotError::Ledger)?;
-    let members = list_family_members(conn).map_err(SnapshotError::Ledger)?;
+    let stored_cash = list_account_cash(conn, None)?;
+    let pillar2_latest = latest_pillar2_values(conn)?;
+    let pillar2_entries = list_all_pillar2_entries(conn)?;
+    let cash_history = list_account_cash_history(conn)?;
+    let stored_crypto = list_crypto_holdings(conn)?;
+    let members = list_family_members(conn)?;
     let crypto_owner: HashMap<i64, Option<i64>> = stored_crypto
         .iter()
         .map(|holding| (holding.id, holding.owner_id))
@@ -363,13 +358,7 @@ pub fn build_dashboard(conn: &Connection, scope: Option<&str>) -> Result<Dashboa
                 institution_id,
                 category: ledger
                     .map(|account| account.category.clone())
-                    .unwrap_or_else(|| {
-                        if *key == "3a" {
-                            CATEGORY_PILLAR3A.to_string()
-                        } else {
-                            CATEGORY_FREE_ASSETS.to_string()
-                        }
-                    }),
+                    .unwrap_or_else(|| default_pillar(key).to_string()),
                 latest_pillar2_year: pillar2_latest.get(key).map(|latest| latest.year),
                 pillar2_entries: pillar2_entries
                     .iter()
@@ -404,12 +393,8 @@ pub fn build_dashboard(conn: &Connection, scope: Option<&str>) -> Result<Dashboa
         rollup = add_crypto_rollup(rollup, &valuation);
     }
     let flows = summary_for(&summary, scope);
-    let prices_as_of = latest_price_date(conn)
-        .map_err(SnapshotError::Ledger)?
-        .map(|date| date.to_string());
-    let fx_as_of = latest_fx_date(conn)
-        .map_err(SnapshotError::Ledger)?
-        .map(|date| date.to_string());
+    let prices_as_of = latest_price_date(conn)?.map(|date| date.to_string());
+    let fx_as_of = latest_fx_date(conn)?.map(|date| date.to_string());
     let headline = headline_from(HeadlineInput {
         flows: &flows,
         rollup,
@@ -445,7 +430,7 @@ pub fn build_dashboard(conn: &Connection, scope: Option<&str>) -> Result<Dashboa
         .iter()
         .any(|account| account.by_kind.values().any(|totals| totals.count > 0));
     let owners = owner_breakdown(&members, &accounts, &valuation, &crypto_rows, scope);
-    let freshness = market_freshness(conn).map_err(SnapshotError::Ledger)?;
+    let freshness = market_freshness(conn)?;
 
     Ok(Dashboard {
         scope: scope.map(str::to_string),
@@ -462,9 +447,8 @@ pub fn build_dashboard(conn: &Connection, scope: Option<&str>) -> Result<Dashboa
         } else {
             Vec::new()
         },
-        family_members: members.iter().map(member_view).collect(),
-        institutions: list_institutions(conn)
-            .map_err(SnapshotError::Ledger)?
+        family_members: members.iter().cloned().map(Into::into).collect(),
+        institutions: list_institutions(conn)?
             .into_iter()
             .map(|institution| InstitutionSnapshot {
                 id: institution.id,
@@ -824,15 +808,6 @@ fn manual_row(item: &ManualValuation) -> ManualRow {
         signed_base: item.signed_base.map(money),
         missing_fx: item.gap.is_some(),
         updated_at: item.updated_at.clone(),
-    }
-}
-
-fn member_view(member: &FamilyMember) -> FamilyMemberView {
-    FamilyMemberView {
-        id: member.id,
-        name: member.name.clone(),
-        kind: member.kind.clone(),
-        sort_order: member.sort_order,
     }
 }
 

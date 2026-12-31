@@ -2,16 +2,19 @@
 //!
 //! A version 15 ledger upgrades in place. No existing table is rewritten or emptied.
 
+mod common;
+
+use common::{count, schema_version, temp_dir};
 use kinworth_core::{
     create_account, list_transactions, open_path, AccountInput, BROKER_ACCOUNT_KIND,
 };
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
 #[test]
 fn fresh_database_is_schema_16_with_empty_history_tables() {
-    let path = tempfile_dir("fresh").join("fresh.db");
+    let path = temp_dir("schema-v16-fresh").join("fresh.db");
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     assert_eq!(count(&conn, "historical_security_prices"), 0);
     assert_eq!(count(&conn, "historical_fx_rates"), 0);
     assert_eq!(count(&conn, "transactions"), 0);
@@ -19,7 +22,7 @@ fn fresh_database_is_schema_16_with_empty_history_tables() {
 
 #[test]
 fn migrates_schema_v15_without_losing_rows_or_cached_history() {
-    let path = tempfile_dir("upgrade").join("ledger-v15.db");
+    let path = temp_dir("schema-v16-upgrade").join("ledger-v15.db");
     {
         let conn = open_path(&path).unwrap();
         create_account(
@@ -74,7 +77,7 @@ fn migrates_schema_v15_without_losing_rows_or_cached_history() {
     }
 
     let conn = open_path(&path).unwrap();
-    assert_eq!(schema_version(&conn), 24);
+    assert_eq!(schema_version(&conn), 25);
     assert_eq!(list_transactions(&conn).unwrap().len(), 1);
     assert_eq!(count(&conn, "market_prices"), 1);
     assert_eq!(count(&conn, "securities"), 1);
@@ -107,33 +110,9 @@ fn migrates_schema_v15_without_losing_rows_or_cached_history() {
     drop(conn);
 
     let reopened = open_path(&path).unwrap();
-    assert_eq!(schema_version(&reopened), 24);
+    assert_eq!(schema_version(&reopened), 25);
     assert_eq!(count(&reopened, "historical_security_prices"), 1);
     assert_eq!(count(&reopened, "historical_fx_rates"), 1);
     assert_eq!(count(&reopened, "transactions"), 1);
     assert_eq!(count(&reopened, "market_prices"), 1);
-}
-
-fn schema_version(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap()
-}
-
-fn count(conn: &Connection, table: &str) -> i64 {
-    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
-    })
-    .unwrap()
-}
-
-fn tempfile_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v16-{name}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

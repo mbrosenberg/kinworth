@@ -1,130 +1,29 @@
-import "./installTestDom";
+import { renderClient, setNativeValue } from "./testRender";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
-import { createRoot } from "react-dom/client";
 import { act } from "react";
-import { installTestDom } from "./installTestDom";
 
 import { CashflowBoard } from "./components/CashflowBoard";
 import { HubPillar2Years } from "./components/HubPillar2Years";
-import { I18nProvider } from "./i18n";
 import { de } from "./i18n/de";
-import { ThemeProvider } from "./theme";
-import type {
-  AccountSnapshot,
-  CashflowView,
-  FamilyMember,
-  PersonCashflow,
-  RecurringExpenseView,
-} from "./types";
+import { regularTotals, salariedPerson, sampleCashflow, sampleExpense } from "./testData";
+import type { AccountSnapshot, CashflowView } from "./types";
 
-async function renderClient(node: ReturnType<typeof createElement>) {
-  installTestDom();
-  const host = document.createElement("div");
-  document.body.appendChild(host);
-  const root = createRoot(host);
-  await act(async () => {
-    root.render(createElement(ThemeProvider, null, createElement(I18nProvider, { initial: "de" }, node)));
-  });
-  return { host, root };
-}
-
-function setNativeValue(element: HTMLInputElement | HTMLSelectElement, value: string) {
-  const proto = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-  const tracker = (element as unknown as { _valueTracker?: { setValue: (next: string) => void } })._valueTracker;
-  tracker?.setValue(element.value);
-  setter?.call(element, value);
-  element.dispatchEvent(new window.InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
-  element.dispatchEvent(new window.Event("change", { bubbles: true }));
-}
-
-const members: FamilyMember[] = [
-  { id: 1, name: "Person A", kind: "person", sortOrder: 1 },
-  { id: 2, name: "Person B", kind: "person", sortOrder: 2 },
-  { id: 3, name: "Joint", kind: "joint", sortOrder: 3 },
-];
-
-function person(memberId: number, name: string, monthlyNet: string, monthlyGross: string): PersonCashflow {
-  return {
-    memberId,
-    name,
-    kind: "person",
-    currency: "CHF",
-    monthlyGross,
-    monthlyNet,
-    salaryMonths: 12,
-    annualBonusGross: "0",
-    annualBonusNet: "0",
-    monthlyGrossBase: monthlyGross,
-    monthlyNetBase: monthlyNet,
-    annualBonusGrossBase: "0",
-    annualBonusNetBase: "0",
-    annualGrossBase: String(Number(monthlyGross) * 12),
-    annualNetBase: String(Number(monthlyNet) * 12),
-    avgMonthlyNetBase: monthlyNet,
-    deductionRatePct: "16.666666",
-    missingFx: false,
-    hasIncome: true,
-  };
-}
-
-function expense(
-  id: number,
-  name: string,
-  category: string,
-  monthlyBase: string,
-  ownerId: number | null,
-  notes: string | null = null,
-): RecurringExpenseView {
-  return {
-    id,
-    name,
-    category,
-    amount: monthlyBase,
-    currency: "CHF",
-    frequency: "monthly",
-    ownerId,
-    notes,
-    monthlyNative: monthlyBase,
-    annualNative: String(Number(monthlyBase) * 12),
-    amountBase: monthlyBase,
-    monthlyBase,
-    annualBase: String(Number(monthlyBase) * 12),
-    missingFx: false,
-  };
-}
-
-function sampleCashflow(): CashflowView {
-  const people = [person(1, "Person A", "5000", "6000"), person(2, "Person B", "4000", "4800")];
-  const totals = {
-    monthlyNetIncome: "9000",
-    monthlyExpenses: "2550",
-    monthlySurplus: "6450",
-    savingsRatePct: "71.666666",
-    annualGrossIncome: "129600",
-    annualNetIncome: "108000",
-    annualExpenses: "30600",
-    annualSavings: "77400",
-  };
-  return {
-    baseCurrency: "CHF",
-    members,
-    incomes: [],
+function testCashflow(): CashflowView {
+  return sampleCashflow({
     expenses: [
-      expense(1, "Rent", "housing", "2000", 3, "lease"),
-      expense(2, "Market", "groceries", "400", 1, "weekly shop"),
-      expense(3, "Gym", "leisure", "100", 2),
+      sampleExpense(1, "Rent", "housing", "2000", 3, "lease"),
+      sampleExpense(2, "Market", "groceries", "400", 1, "weekly shop"),
+      sampleExpense(3, "Gym", "leisure", "100", 2),
     ],
-    people,
-    householdBase: totals,
-    householdIncl: totals,
-    categories: [],
-    jointSplitBase: { monthlyJointExpenses: "2000", equal: [], proportional: [] },
-    jointSplitIncl: { monthlyJointExpenses: "2000", equal: [], proportional: [] },
-    missingFx: false,
-  };
+    people: [
+      salariedPerson(1, "Person A", "5000", "6000"),
+      salariedPerson(2, "Person B", "4000", "4800"),
+    ],
+    householdBase: regularTotals(),
+    householdIncl: regularTotals(),
+  });
 }
 
 function pillar2Account(): AccountSnapshot {
@@ -156,7 +55,7 @@ describe("expense search and editor", () => {
   it("filters the cash-flow list by a German category label", async () => {
     const { host } = await renderClient(
       createElement(CashflowBoard, {
-        cashflow: sampleCashflow(),
+        cashflow: testCashflow(),
         onEditExpense: () => undefined,
         onDeleteExpense: () => undefined,
         onAddExpense: () => undefined,
@@ -180,7 +79,7 @@ describe("expense search and editor", () => {
     let opened = 0;
     const { host } = await renderClient(
       createElement(CashflowBoard, {
-        cashflow: sampleCashflow(),
+        cashflow: testCashflow(),
         onEditExpense: () => undefined,
         onDeleteExpense: () => undefined,
         onAddExpense: () => {

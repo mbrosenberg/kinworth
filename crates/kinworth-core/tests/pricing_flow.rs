@@ -1,5 +1,6 @@
-use std::str::FromStr;
+mod common;
 
+use common::dec;
 use kinworth_core::{
     get_base_currency, get_position_detail, import_bytes, list_account_cash, open_in_memory,
     open_path, record_net_worth_snapshot, render_valuation, set_account_cash, set_account_owner,
@@ -7,10 +8,6 @@ use kinworth_core::{
     DepotCsvParser, NoopProvider, PositionQuery, ValuationGap, DEFAULT_PERSON_A, DEFAULT_PERSON_B,
 };
 use rust_decimal::Decimal;
-
-fn dec(text: &str) -> Decimal {
-    Decimal::from_str(text).unwrap()
-}
 
 fn header() -> &'static [u8] {
     b"date,type,currency,price,shares,amount,taxes,fees,isin,value,value currency,security name\n"
@@ -379,6 +376,15 @@ fn two_priced_positions_and_one_unpriced_keep_partial_totals_and_weights() {
         },
     )
     .unwrap();
+    assert_eq!(chf_detail.cost_basis_native, chf_detail.cost_basis_base);
+    assert!(chf_detail.avg_cost_native.is_some());
+    assert_eq!(usd_detail.native_currency, "USD");
+    assert!(usd_detail.cost_basis_base.is_some());
+    assert_eq!(
+        usd_detail.cost_basis_native, None,
+        "the cost is known in CHF"
+    );
+    assert_eq!(usd_detail.avg_cost_native, None);
     assert!(chf_detail.portfolio_weight_pct.is_some());
     assert!(usd_detail.portfolio_weight_pct.is_some());
     assert!(unpriced_detail.portfolio_weight_pct.is_none());

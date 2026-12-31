@@ -12,7 +12,7 @@ import {
   type StoredTax,
 } from "./cashflowPreview";
 import { DEFAULT_EXPENSE_CATEGORIES, DEFAULT_SAVING_CATEGORIES, DEFAULT_TAX_CATEGORIES } from "./cashflowCategories";
-import { addDecimal, subtractDecimal } from "./decimal";
+import { addDecimal, divideDecimal, multiplyDecimal, negateDecimal, subtractDecimal } from "./decimal";
 import { wealthTotals } from "./pillars";
 import { filterDashboardForOwner } from "./portfolio";
 import {
@@ -529,7 +529,7 @@ export function createPreviewClient(): LedgerClient {
       if (!account) {
         throw { code: "unknown_account", detail: "" };
       }
-      if (account.category !== "pillar2") {
+      if (account.category !== "pillar2" || account.kind !== "cash") {
         throw { code: "invalid_account", detail: "" };
       }
       if (!Number.isInteger(year) || year < 1970 || year > 2100) {
@@ -1411,8 +1411,8 @@ function headlineFor(
     missingLiabilities || liabilities === null
       ? null
       : assets === null
-        ? negate(liabilities)
-        : addDecimal(assets, negate(liabilities));
+        ? negateDecimal(liabilities)
+        : subtractDecimal(assets, liabilities);
   const cryptoUnrealizedTotal =
     crypto.length === 0
       ? "0"
@@ -1470,7 +1470,7 @@ function convertHolding(row: HoldingRow, baseCurrency: string): HoldingRow {
       ? null
       : row.shares.startsWith("-")
         ? addDecimal(costBasis, marketValue)
-        : addDecimal(marketValue, negate(costBasis));
+        : subtractDecimal(marketValue, costBasis);
   return {
     ...row,
     costBasis,
@@ -1499,7 +1499,7 @@ function convertCrypto(book: Book, row: StoredCrypto): CryptoRow {
       ? null
       : convertCash(nativeCost, row.costCurrency, baseCurrency);
   const unrealized =
-    marketValue === null || costBasis === null ? null : addDecimal(marketValue, negate(costBasis));
+    marketValue === null || costBasis === null ? null : subtractDecimal(marketValue, costBasis);
   return {
     id: row.id,
     symbol: row.symbol,
@@ -1532,6 +1532,8 @@ function previewDetail(book: Book, query: PositionQuery): PositionDetail {
     if (!row) {
       throw { code: "database", detail: "" };
     }
+    // The ledger knows the cost of a security in CHF only.
+    const costBasisNative = (row.priceCurrency ?? "CHF") === "CHF" ? row.costBasisChf : null;
     return {
       kind: "security",
       name: row.securityName,
@@ -1540,9 +1542,9 @@ function previewDetail(book: Book, query: PositionQuery): PositionDetail {
       accountName: row.accountKey,
       nativeCurrency: row.priceCurrency ?? "CHF",
       quantity: row.shares,
-      avgCostNative: divideSafe(row.costBasisChf, row.shares),
+      avgCostNative: divideSafe(costBasisNative, row.shares),
       avgCostBase: divideSafe(row.costBasis, row.shares),
-      costBasisNative: row.costBasisChf,
+      costBasisNative,
       costBasisBase: row.costBasis,
       price: row.price,
       priceDate: row.priceAsOf,
@@ -1598,7 +1600,7 @@ function previewDetail(book: Book, query: PositionQuery): PositionDetail {
       priceSource: "manual",
       fxRate: row.currency === dashboard.headline.baseCurrency ? "1" : TO_CHF[row.currency] ?? null,
       fxPair: `${row.currency}/${dashboard.headline.baseCurrency}`,
-      marketValueNative: row.isLiability ? negate(row.amount) : row.amount,
+      marketValueNative: row.isLiability ? negateDecimal(row.amount) : row.amount,
       marketValueBase: row.signedBase,
       unrealizedPnl: "0",
       unrealizedPnlPct: "0",
@@ -1620,18 +1622,19 @@ function previewDetail(book: Book, query: PositionQuery): PositionDetail {
     if (!row) {
       throw { code: "unknown_crypto", detail: "" };
     }
+    const nativeCurrency = row.priceCurrency ?? row.costCurrency ?? "USD";
+    const nativeCost = row.costCurrency === nativeCurrency ? row.avgBuyPrice : null;
     return {
       kind: "crypto",
       name: row.name,
       instrument: row.symbol,
       accountKey: row.accountKey,
       accountName: row.walletLabel,
-      nativeCurrency: row.priceCurrency ?? "USD",
+      nativeCurrency,
       quantity: row.quantity,
-      avgCostNative: row.avgBuyPrice,
+      avgCostNative: nativeCost,
       avgCostBase: divideSafe(row.costBasis, row.quantity),
-      costBasisNative:
-        row.avgBuyPrice === null ? null : multiplyDecimal(row.quantity, row.avgBuyPrice),
+      costBasisNative: nativeCost === null ? null : multiplyDecimal(row.quantity, nativeCost),
       costBasisBase: row.costBasis,
       price: row.price,
       priceDate: row.priceAsOf,
@@ -2166,7 +2169,7 @@ function convertManual(row: StoredManual, baseCurrency: string): ManualRow {
     notes: row.notes,
     institution: row.institution,
     amountBase,
-    signedBase: amountBase === null ? null : row.isLiability ? negate(amountBase) : amountBase,
+    signedBase: amountBase === null ? null : row.isLiability ? negateDecimal(amountBase) : amountBase,
     missingFx: amountBase === null,
     updatedAt: row.updatedAt,
   };
@@ -2592,21 +2595,6 @@ function fromCanonical(value: string): string {
   return addDecimal(value, "0");
 }
 
-function negate(value: string): string {
-  return value.startsWith("-") ? value.slice(1) : value === "0" ? "0" : `-${value}`;
-}
-
-function multiplyDecimal(left: string, right: string): string {
-  return fromScaled(toScaled(left, 8) * toScaled(right, 8), 16);
-}
-
-function divideDecimal(left: string, right: string): string {
-  const scale = 8;
-  const numerator = toScaled(left, scale) * 10n ** BigInt(scale);
-  const denominator = toScaled(right, scale);
-  return fromScaled(numerator / denominator, scale);
-}
-
 function divideSafe(total: string | null, quantity: string): string | null {
   if (total === null || quantity === "0") {
     return null;
@@ -2619,27 +2607,4 @@ function ratio(part: string | null, whole: string | null): string | null {
     return null;
   }
   return multiplyDecimal(divideDecimal(part, whole), "100");
-}
-
-function toScaled(value: string, scale: number): bigint {
-  const negative = value.startsWith("-");
-  const unsigned = negative ? value.slice(1) : value;
-  const [whole, fraction = ""] = unsigned.split(".");
-  const digits = `${whole}${fraction.padEnd(scale, "0").slice(0, scale)}`.replace(/^0+(?=\d)/, "") || "0";
-  const scaled = BigInt(digits);
-  return negative ? -scaled : scaled;
-}
-
-function fromScaled(value: bigint, scale: number): string {
-  const negative = value < 0n;
-  let digits = (negative ? -value : value).toString();
-  if (scale > 0) {
-    digits = digits.padStart(scale + 1, "0");
-    const whole = digits.slice(0, -scale).replace(/^0+(?=\d)/, "") || "0";
-    const fraction = digits.slice(-scale).replace(/0+$/, "");
-    const body = fraction.length > 0 ? `${whole}.${fraction}` : whole;
-    return negative && body !== "0" ? `-${body}` : body;
-  }
-  const body = digits.replace(/^0+(?=\d)/, "") || "0";
-  return negative && body !== "0" ? `-${body}` : body;
 }

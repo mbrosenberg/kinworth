@@ -1,5 +1,6 @@
 /** Persist the savings plan and return assumptions in localStorage, one set per person view. */
 
+import { defaultStorage } from "./browserStorage";
 import type { MortgageScope } from "./mortgageInputs";
 import {
   DEFAULT_PROJECTION_ASSUMPTIONS,
@@ -78,13 +79,5 @@ export function writeOwnHorizon(
     storage?.setItem(OWN_HORIZON_STORAGE_KEY, String(horizonYears));
   } catch {
     // Ignore quota or private-mode failures; the open board still keeps the choice.
-  }
-}
-
-function defaultStorage(): Storage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
   }
 }

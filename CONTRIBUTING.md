@@ -51,7 +51,7 @@ npm run typecheck
 npm run build
 ```
 
-A new frontend test file has to be added to the `test` script in `apps/web/package.json`. The browser tests are described under [Tests](docs/development.md#tests).
+`npm test` in `apps/web` runs every `*.test.ts` and `*.test.tsx` file under `src`. Shared render helpers and sample books are in `src/testRender.tsx`, `src/testMarkup.tsx`, and `src/testData.ts`. The browser tests are described under [Tests](docs/development.md#tests).
 
 ## Pull requests
 

@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rust_decimal::Decimal;
 
 use crate::currency::normalize_currency;
-use crate::db_util::{column_exists, table_exists, timestamp};
+use crate::db_util::{add_column_if_missing, column_exists, table_exists, timestamp};
 use crate::decimal_util::canonical_decimal;
 use crate::error::{Error, Result};
 use crate::family::resolve_owner_id;
@@ -84,9 +84,7 @@ pub fn ensure_manual_institution(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "manual_items")? {
         return Ok(());
     }
-    if !column_exists(conn, "manual_items", "institution")? {
-        conn.execute_batch("ALTER TABLE manual_items ADD COLUMN institution TEXT;")?;
-    }
+    add_column_if_missing(conn, "manual_items", "institution", "TEXT")?;
     Ok(())
 }
 

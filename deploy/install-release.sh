@@ -144,11 +144,14 @@ gh_authenticated() {
 
 # curl with the token when one is set. A public repository needs none.
 github_curl() {
-  local auth=()
+  local version=(-H "X-GitHub-Api-Version: 2022-11-28")
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    # Every user of the machine can read the arguments of a command, so the token
+    # goes through a file descriptor. printf is part of bash and starts no process.
+    curl -H @<(printf 'Authorization: Bearer %s\n' "${GITHUB_TOKEN}") "${version[@]}" "$@"
+  else
+    curl "${version[@]}" "$@"
   fi
-  curl "${auth[@]}" -H "X-GitHub-Api-Version: 2022-11-28" "$@"
 }
 
 api_get() {

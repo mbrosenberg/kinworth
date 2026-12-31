@@ -690,9 +690,9 @@ async fn cashflow_incomes_and_expenses_over_http() {
     assert_eq!(cashflow["baseCurrency"], "CHF");
     assert_eq!(cashflow["people"].as_array().unwrap().len(), 2);
     assert_eq!(cashflow["householdBase"]["monthlyNetIncome"], "11900");
-    assert_eq!(cashflow["incomeMonthly"], "11900");
-    assert_eq!(cashflow["yearEndExtraBase"], "11200");
-    assert_eq!(cashflow["incomeAnnual"], "154000");
+    assert_eq!(cashflow["householdMonthly"]["income"], "11900");
+    assert_eq!(cashflow["householdMonthly"]["yearEndExtraBase"], "11200");
+    assert_eq!(cashflow["householdAnnual"]["income"], "154000");
     assert_eq!(cashflow["people"][0]["regularMonthlyIncome"], "6800");
     assert_eq!(cashflow["people"][0]["thirteenthSalaryBase"], "6800");
     assert_eq!(cashflow["expenses"].as_array().unwrap().len(), 2);
@@ -864,9 +864,9 @@ async fn cashflow_categories_savings_and_allowance_over_http() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cashflow["allowanceMonthly"], "300");
     assert_eq!(cashflow["householdBase"]["monthlyNetIncome"], "9300");
-    assert_eq!(cashflow["incomeMonthly"], "9300");
-    assert_eq!(cashflow["yearEndExtraBase"], "6000");
-    assert_eq!(cashflow["savingsMonthly"], "600");
+    assert_eq!(cashflow["householdMonthly"]["income"], "9300");
+    assert_eq!(cashflow["householdMonthly"]["yearEndExtraBase"], "6000");
+    assert_eq!(cashflow["householdMonthly"]["savings"], "600");
     assert_eq!(cashflow["people"].as_array().unwrap().len(), 2);
     assert_eq!(cashflow["people"][0]["savingsMonthly"], "300");
     assert_eq!(cashflow["people"][1]["savingsMonthly"], "300");
@@ -1000,8 +1000,7 @@ async fn cashflow_tax_crud_and_after_tax_summary_over_http() {
     let (status, cashflow, _) =
         json_request(state.clone(), "GET", "/api/cashflow", None, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(cashflow["taxesMonthly"], "1000");
-    assert_eq!(cashflow["incomeAfterTaxMonthly"], "9000");
+    assert_eq!(cashflow["householdMonthly"]["incomeAfterTax"], "9000");
     assert_eq!(cashflow["people"][0]["taxesMonthly"], "700");
     assert_eq!(cashflow["people"][1]["taxesMonthly"], "300");
     assert_eq!(cashflow["householdMonthly"]["taxes"], "1000");
@@ -1408,6 +1407,41 @@ async fn rejected_input_is_a_client_error_with_a_stable_code() {
 }
 
 #[tokio::test]
+async fn amounts_that_are_too_large_are_refused_and_stored_ones_are_an_error() {
+    let (_dir, state) = insecure_state();
+    let get = |uri| json_request(state.clone(), "GET", uri, None, None);
+    let (_, members, _) = get("/api/family-members").await;
+    for (index, person) in members.as_array().unwrap().iter().take(2).enumerate() {
+        let id = person["id"].as_i64().unwrap();
+        let save = |net: &str| {
+            let income = json!({
+                "monthlyGross": net, "monthlyNet": net, "salaryMonths": 12,
+                "annualBonusGross": "0", "annualBonusNet": "0", "currency": "CHF"
+            });
+            let uri = format!("/api/cashflow/incomes/{id}");
+            let state = state.clone();
+            async move { json_request(state, "PUT", &uri, Some(income), None).await }
+        };
+        let (status, body, _) = save("70000000000000000000000000000").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{index}: {body}");
+        assert_eq!(body["code"], "invalid_amount");
+        let (status, body, _) = save("6000").await;
+        assert_eq!(status, StatusCode::OK, "{index}: {body}");
+    }
+
+    // An older server has stored such amounts.
+    execute(
+        &state.vault,
+        "UPDATE member_incomes SET monthly_net = '70000000000000000000000000000'",
+    );
+    let (status, body, _) = get("/api/cashflow").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["code"], "database");
+    let (status, _, _) = get("/api/portfolio").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn two_people_hold_the_same_coin_in_the_default_wallet_over_http() {
     let (_dir, state) = insecure_state();
     let (_, members, _) =
@@ -1463,6 +1497,76 @@ async fn two_people_hold_the_same_coin_in_the_default_wallet_over_http() {
         .map(|row| row["ownerId"].as_i64().unwrap())
         .collect();
     assert!(owners.contains(&person_a) && owners.contains(&person_b));
+}
+
+#[tokio::test]
+async fn a_position_detail_keeps_its_json_keys() {
+    let (_dir, state) = insecure_state();
+    let (status, _, _) = json_request(
+        state.clone(),
+        "POST",
+        "/api/import/csv",
+        Some(json!({ "accountKey": "Freies", "csv": fixture_csv(), "filename": "sample.csv" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let uri = "/api/positions/detail?kind=security&accountKey=Freies&instrument=IE00SYNTH002";
+    let (_, detail, _) = json_request(state, "GET", uri, None, None).await;
+    let keys = |value: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        keys(&detail),
+        [
+            "accountKey",
+            "accountName",
+            "avgCostBase",
+            "avgCostNative",
+            "costBasisBase",
+            "costBasisNative",
+            "dividends",
+            "editable",
+            "figuresIncomplete",
+            "fxPair",
+            "fxRate",
+            "instrument",
+            "kind",
+            "listingCurrency",
+            "listingExchange",
+            "listingSource",
+            "marketValueBase",
+            "marketValueNative",
+            "missingFx",
+            "missingPrice",
+            "name",
+            "nativeCurrency",
+            "portfolioWeightPct",
+            "price",
+            "priceDate",
+            "priceSource",
+            "quantity",
+            "realizedPnl",
+            "ticker",
+            "transactions",
+            "unrealizedPnl",
+            "unrealizedPnlPct",
+        ]
+    );
+    assert_eq!(
+        keys(&detail["transactions"][0]),
+        [
+            "amount",
+            "currency",
+            "fees",
+            "kind",
+            "price",
+            "quantity",
+            "tradeDate",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1590,7 +1694,11 @@ async fn requests_are_served_while_a_refresh_waits_on_the_network() {
             release: release_rx,
             announced: std::cell::Cell::new(false),
         };
-        kinworth_server::refresh_market_with(&refresh_state, &http)
+        kinworth_server::refresh_market_with(
+            &refresh_state,
+            &http,
+            kinworth_core::RefreshMode::Explicit,
+        )
     });
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(30))
@@ -2199,7 +2307,7 @@ async fn setup_encrypts_an_existing_plaintext_ledger() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
 }
 
 #[tokio::test]

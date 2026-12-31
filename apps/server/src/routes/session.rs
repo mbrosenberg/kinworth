@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kinworth_core::AuditAction;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::audit::{Client, Event};
 use crate::auth::{
@@ -15,7 +16,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::vault::VaultState;
 
 use super::{
-    current_user, ensure_runtime_ready, map_vault_error, with_ledger_core, with_no_store, AppState,
+    blocking, current_user, ensure_runtime_ready, map_vault_error, with_ledger_core, with_no_store,
+    AppState,
 };
 
 /// Account name the login limiter uses for the household password, the
@@ -50,6 +52,9 @@ pub(super) struct SetupBody {
     password_confirm: Option<String>,
     mode: Option<String>,
     setup_code: Option<String>,
+    /// Replace the key of another ledger in OpenBao.
+    #[serde(default)]
+    overwrite_key: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,18 +122,15 @@ pub(super) async fn auth_status(State(state): State<AppState>, headers: HeaderMa
     with_no_store(Json(health_view(&state, &headers)).into_response())
 }
 
-fn session_response_for(
-    state: &AppState,
-    headers: &HeaderMap,
-    body: impl Serialize,
-    user_id: &str,
-) -> Response {
-    let token = state.sessions.issue_for(user_id);
+/// Answer with the cookie of the new session, if there is one.
+fn session_response(headers: &HeaderMap, body: impl Serialize, token: Option<&str>) -> Response {
     let mut response = Json(body).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        set_session_cookie(&token, cookie_secure(headers)),
-    );
+    if let Some(token) = token {
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            set_session_cookie(token, cookie_secure(headers)),
+        );
+    }
     response
 }
 
@@ -188,75 +190,57 @@ pub(super) async fn setup(
     // is the only way to sign in, so refuse it before anything is encrypted.
     kinworth_core::validate_password(&password).map_err(map_vault_error)?;
     let timezone = state.snapshot.timezone.clone();
-    if mode == "openbao_kms" {
-        if !crate::env_configured() {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "OpenBao KMS setup requires OpenBao environment configuration",
-            ));
-        }
-        tokio::task::spawn_blocking({
-            let state = state.clone();
-            let timezone = timezone.clone();
-            move || setup_openbao_kms(&state, &timezone)
-        })
-        .await
-        .map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database",
-                format!("setup task failed: {err}"),
-            )
-        })??;
-        ensure_runtime_ready(&state, Some(&password));
-        let user = bootstrap_session_user(&state, None).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database",
-                "the ledger is encrypted, but the administrator could not be created",
-            )
-        })?;
-        record_setup(&state, client, &user, mode);
-        return Ok(session_response_for(
-            &state,
-            &headers,
-            SetupView {
-                recovery_key: String::new(),
-                state: VaultState::Unlocked,
-                authenticated: true,
-            },
-            &user.id,
+    let with_openbao = mode == "openbao_kms";
+    if with_openbao && !crate::env_configured() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "OpenBao KMS setup requires OpenBao environment configuration",
         ));
     }
-    let recovery = tokio::task::spawn_blocking({
+    let (recovery_key, token) = blocking("setup task failed", {
         let state = state.clone();
-        let password = password.clone();
-        move || state.vault.setup(&password, &timezone)
+        let mode = mode.to_string();
+        // All of it belongs into this task. A handler ends when its client hangs
+        // up, and a ledger without its administrator would remain.
+        move || -> ApiResult<_> {
+            let seen = state.sessions.revocations();
+            let recovery_key = if with_openbao {
+                setup_openbao_kms(&state, &timezone, body.overwrite_key)?;
+                String::new()
+            } else {
+                state
+                    .vault
+                    .setup(&password, &timezone)
+                    .map_err(map_vault_error)?
+            };
+            ensure_runtime_ready(&state, Some(&password));
+            let user = bootstrap_session_user(&state, None);
+            if with_openbao && user.is_none() {
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "database",
+                    "the ledger is encrypted, but the administrator could not be created",
+                ));
+            }
+            if let Some(user) = &user {
+                record_setup(&state, client, user, &mode);
+            }
+            let user_id = user.map(|user| user.id).unwrap_or_default();
+            // Without a session the answer still has to show the recovery key.
+            let token = state.sessions.issue_if_unchanged(&user_id, seen);
+            Ok((recovery_key, token))
+        }
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("setup task failed: {err}"),
-        )
-    })?
-    .map_err(map_vault_error)?;
-    ensure_runtime_ready(&state, Some(&password));
-    let user_id = bootstrap_session_user(&state, None)
-        .inspect(|user| record_setup(&state, client, user, mode))
-        .map(|user| user.id)
-        .unwrap_or_default();
-    Ok(session_response_for(
-        &state,
+    .await?;
+    Ok(session_response(
         &headers,
         SetupView {
-            recovery_key: recovery,
+            recovery_key,
             state: VaultState::Unlocked,
-            authenticated: true,
+            authenticated: token.is_some(),
         },
-        &user_id,
+        token.as_deref(),
     ))
 }
 
@@ -269,33 +253,35 @@ fn record_setup(state: &AppState, client: Client, user: &kinworth_core::User, mo
 }
 
 fn openbao_gateway_error(err: crate::openbao::OpenBaoError) -> ApiError {
-    ApiError::new(StatusCode::BAD_GATEWAY, err.outcome(), err.message())
+    let status = match err {
+        crate::openbao::OpenBaoError::KeyExists => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(status, err.outcome(), err.message())
 }
 
 /// Store a new vault key in OpenBao, then encrypt the ledger with it.
-fn setup_openbao_kms(state: &AppState, timezone: &str) -> ApiResult<()> {
+fn setup_openbao_kms(state: &AppState, timezone: &str, overwrite_key: bool) -> ApiResult<()> {
     let db_path = state.vault.db_path();
     let config = crate::openbao::load_config(db_path);
-    let client =
-        crate::openbao::OpenBaoClient::from_config(&config).map_err(openbao_gateway_error)?;
-    client.health().map_err(openbao_gateway_error)?;
-    client.authenticate().map_err(openbao_gateway_error)?;
-    let mut saved = config;
-    saved.enabled = true;
+    let client = crate::openbao::connect(&config).map_err(openbao_gateway_error)?;
+    let mut stored_key = None;
     let created = state.vault.setup_kms(timezone, |dek| {
-        crate::openbao::store_vault_key(&client, dek).map_err(openbao_gateway_error)?;
-        crate::openbao::save_config(db_path, &saved).map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                err.outcome(),
-                err.message(),
-            )
-        })
+        stored_key = Some(Zeroizing::new(dek.to_vec()));
+        crate::openbao::store_key_and_enable(&client, db_path, &config, dek, overwrite_key)
+            .map_err(openbao_gateway_error)
     });
     if let Err(err) = created {
         // Keep the configuration when the ledger already uses the stored key.
         if !state.vault.holds_encrypted_ledger().unwrap_or(true) {
             let _ = crate::openbao::remove_config(db_path);
+            // No ledger uses the new key, and the next attempt would take it for
+            // the key of another server.
+            if let Some(dek) = stored_key {
+                if let Err(err) = client.discard_vault_key(&dek) {
+                    tracing::warn!("could not remove the unused key from OpenBao: {err}");
+                }
+            }
         }
         return Err(err);
     }
@@ -325,6 +311,14 @@ impl Guess<'_> {
             None => event.by_claimed(self.existing_username(state)),
         }
         .record(state);
+    }
+
+    fn record_success(&self, state: &AppState, action: AuditAction, user: &kinworth_core::User) {
+        Event::new(action)
+            .via(self.client)
+            .by(user)
+            .detail(format!("method={}", self.method))
+            .record(state);
     }
 
     /// The typed username, if it belongs to a user.
@@ -414,9 +408,9 @@ pub(super) async fn login(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let locked = status.state == VaultState::Locked;
-    let user = tokio::task::spawn_blocking({
+    let (user, token) = blocking("login task failed", {
         let state = state.clone();
-        move || -> ApiResult<_> {
+        move || {
             let username = username.as_deref();
             let method = if locked || username.is_none() {
                 "household_password"
@@ -430,34 +424,39 @@ pub(super) async fn login(
                 user: None,
                 client,
             };
-            let user = count_attempt(&state, &guess, || {
-                authenticate_login(&state, locked, username, &password, &timezone)
-            })?;
-            let event = |action| {
-                Event::new(action)
-                    .via(client)
-                    .by(&user)
-                    .detail(format!("method={method}"))
-            };
-            if locked {
-                event(AuditAction::LedgerUnlocked).record(&state);
-            }
-            event(AuditAction::SignIn).record(&state);
-            Ok(user)
+            sign_in(&state, &guess, || {
+                let user = authenticate_login(&state, locked, username, &password, &timezone)?;
+                if locked {
+                    guess.record_success(&state, AuditAction::LedgerUnlocked, &user);
+                }
+                Ok(user)
+            })
         }
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("login task failed: {err}"),
-        )
-    })??;
+    .await?;
     let mut view = health_view(&state, &headers);
     view.authenticated = true;
     view.user = Some((&user).into());
-    Ok(session_response_for(&state, &headers, view, &user.id))
+    Ok(session_response(&headers, view, Some(&token)))
+}
+
+/// Check the credentials and open a session for their user.
+///
+/// A reset or a change of the password ends the sessions that exist by then. A
+/// check that began before it may have accepted the old password, so it opens none.
+fn sign_in(
+    state: &AppState,
+    guess: &Guess<'_>,
+    check: impl FnOnce() -> kinworth_core::Result<kinworth_core::User>,
+) -> ApiResult<(kinworth_core::User, String)> {
+    let seen = state.sessions.revocations();
+    let user = count_attempt(state, guess, check)?;
+    let Some(token) = state.sessions.issue_if_unchanged(&user.id, seen) else {
+        guess.record_failure(state, guess.action, "sessions_revoked");
+        return Err(ApiError::unauthorized());
+    };
+    guess.record_success(state, guess.action, &user);
+    Ok((user, token))
 }
 
 fn authenticate_login(
@@ -474,9 +473,7 @@ fn authenticate_login(
             ));
         }
         let username = username.ok_or(kinworth_core::Error::InvalidPassword)?;
-        return with_ledger_core(state, |conn| {
-            kinworth_core::authenticate_local(conn, username, password)
-        });
+        return authenticate_local(state, username, password);
     }
     if locked {
         state.vault.unlock_with_password(password, timezone)?;
@@ -485,12 +482,24 @@ fn authenticate_login(
             .ok_or(kinworth_core::Error::InvalidPassword);
     }
     if let Some(username) = username {
-        return with_ledger_core(state, |conn| {
-            kinworth_core::authenticate_local(conn, username, password)
-        });
+        return authenticate_local(state, username, password);
     }
     state.vault.unlock_with_password(password, timezone)?;
     bootstrap_session_user(state, None).ok_or(kinworth_core::Error::InvalidPassword)
+}
+
+/// Check a user's own password. The check is slow on purpose, so the ledger is free
+/// for other requests meanwhile.
+fn authenticate_local(
+    state: &AppState,
+    username: &str,
+    password: &str,
+) -> kinworth_core::Result<kinworth_core::User> {
+    let login = with_ledger_core(state, |conn| {
+        kinworth_core::PasswordLogin::find(conn, username)
+    })?;
+    let verified = login.verify(password)?;
+    with_ledger_core(state, |conn| verified.finish(conn))
 }
 
 pub(super) async fn recover(
@@ -508,10 +517,8 @@ pub(super) async fn recover(
     // Refused before the key is looked at, so it is no failed use of the key.
     kinworth_core::validate_password(&body.new_password).map_err(map_vault_error)?;
     let timezone = state.snapshot.timezone.clone();
-    let recovery_key = tokio::task::spawn_blocking({
+    let (recovery_key, token) = blocking("recovery task failed", {
         let state = state.clone();
-        let recovery_key = body.recovery_key.clone();
-        let new_password = body.new_password.clone();
         move || -> ApiResult<_> {
             let locked = !state.vault.is_unlocked();
             let guess = Guess {
@@ -521,35 +528,34 @@ pub(super) async fn recover(
                 user: None,
                 client,
             };
+            let seen = state.sessions.revocations();
             let recovery_key = count_attempt(&state, &guess, || {
-                state.vault.recover(&recovery_key, &new_password, &timezone)
+                state
+                    .vault
+                    .recover(&body.recovery_key, &body.new_password, &timezone)
             })?;
+            // Here and not in the handler, which ends when its client hangs up.
+            state.sessions.clear_all();
+            ensure_runtime_ready(&state, Some(&body.new_password));
             record_recovery(&state, client, locked);
-            Ok(recovery_key)
+            let user_id = bootstrap_session_user(&state, None)
+                .map(|user| user.id)
+                .unwrap_or_default();
+            // The recovery itself has revoked the sessions once. If somebody else
+            // did as well, the answer still has to show the new recovery key.
+            let token = state.sessions.issue_if_unchanged(&user_id, seen + 1);
+            Ok((recovery_key, token))
         }
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("recovery task failed: {err}"),
-        )
-    })??;
-    state.sessions.clear_all();
-    ensure_runtime_ready(&state, Some(&body.new_password));
-    let user_id = bootstrap_session_user(&state, None)
-        .map(|user| user.id)
-        .unwrap_or_default();
-    Ok(session_response_for(
-        &state,
+    .await?;
+    Ok(session_response(
         &headers,
         RecoverView {
             recovery_key,
             state: VaultState::Unlocked,
-            authenticated: true,
+            authenticated: token.is_some(),
         },
-        &user_id,
+        token.as_deref(),
     ))
 }
 
@@ -583,8 +589,8 @@ pub(super) async fn change_password(
     }
     let user = current_user(&state, &headers)?;
     kinworth_core::validate_password(&body.new_password).map_err(map_vault_error)?;
-    tokio::task::spawn_blocking({
-        let state = state.clone();
+    blocking("password change failed", {
+        let own_session = session_token(&headers);
         move || -> ApiResult<()> {
             let guess = Guess {
                 account: HOUSEHOLD,
@@ -598,6 +604,8 @@ pub(super) async fn change_password(
                     .vault
                     .change_password(&body.current_password, &body.new_password)
             })?;
+            // Here and not in the handler, which ends when its client hangs up.
+            state.sessions.revoke_others(own_session.as_deref());
             Event::new(AuditAction::PasswordChanged)
                 .via(client)
                 .by(&user)
@@ -606,17 +614,7 @@ pub(super) async fn change_password(
             Ok(())
         }
     })
-    .await
-    .map_err(|err| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database",
-            format!("password change failed: {err}"),
-        )
-    })??;
-    state
-        .sessions
-        .revoke_others(session_token(&headers).as_deref());
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -705,4 +703,53 @@ fn bootstrap_session_user(state: &AppState, username: Option<&str>) -> Option<ki
         kinworth_core::get_user(conn, &admin.id)
     })
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_password_reset_during_the_sign_in_leaves_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::open_test_state(dir.path());
+        let old = "household-secret";
+        let admin = with_ledger_core(&state, |conn| {
+            let admin = kinworth_core::first_active_admin(conn)?.unwrap();
+            kinworth_core::set_user_password(conn, &admin.id, old)
+        })
+        .unwrap();
+        let guess = Guess {
+            account: "admin",
+            action: AuditAction::SignIn,
+            method: "password",
+            user: None,
+            client: Client::default(),
+        };
+        let check = || authenticate_login(&state, false, Some("admin"), old, "Europe/Zurich");
+
+        let refused = sign_in(&state, &guess, || {
+            let user = check()?;
+            with_ledger_core(&state, |conn| {
+                kinworth_core::set_user_password(conn, &admin.id, "another-secret")
+            })?;
+            state.sessions.revoke_user(&admin.id, None);
+            Ok(user)
+        });
+        assert_eq!(refused.unwrap_err().status, StatusCode::UNAUTHORIZED);
+
+        let wrong = sign_in(&state, &guess, check);
+        assert_eq!(wrong.unwrap_err().body.code, "invalid_password");
+        let (_, token) = sign_in(&state, &guess, || {
+            authenticate_login(
+                &state,
+                false,
+                Some("admin"),
+                "another-secret",
+                "Europe/Zurich",
+            )
+        })
+        .unwrap();
+        assert!(state.sessions.contains(&token));
+    }
 }

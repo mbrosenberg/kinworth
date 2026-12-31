@@ -214,7 +214,7 @@ pub enum Error {
     #[error("Pillar 2 entry for year {year} was not found")]
     UnknownPillar2Entry { year: i32 },
 
-    #[error("account '{0}' is not a Pillar 2 account")]
+    #[error("account '{0}' does not take yearly Pillar 2 values")]
     Pillar2AccountRequired(String),
 
     #[error("I/O error: {0}")]

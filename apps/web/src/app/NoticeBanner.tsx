@@ -57,16 +57,17 @@ export function NoticeBanner({
       />
     );
   }
-  const key: MessageKey = isErrorCode(notice.failure.code)
-    ? `errors.${notice.failure.code}`
-    : "errors.generic";
+  const failure = notice.kind === "error" ? notice.failure : null;
+  const key: MessageKey =
+    failure === null ? "common.outdated" : isErrorCode(failure.code) ? `errors.${failure.code}` : "errors.generic";
   const showDetail =
-    notice.failure.detail.length > 0 &&
-    (notice.failure.code === "invalid_csv" || notice.failure.code === "unreadable_file");
+    failure !== null &&
+    failure.detail.length > 0 &&
+    (failure.code === "invalid_csv" || failure.code === "unreadable_file");
   return (
     <div role="alert" className="rounded-xl bg-clay-soft px-3 py-2 text-sm text-clay">
       <p>{t(key)}</p>
-      {showDetail ? <p className="mt-1 font-mono text-xs">{notice.failure.detail}</p> : null}
+      {showDetail ? <p className="mt-1 font-mono text-xs">{failure.detail}</p> : null}
       <button type="button" onClick={onRetry} className="mt-2 font-semibold underline">
         {t("common.retry")}
       </button>

@@ -1,3 +1,5 @@
+import { defaultStorage } from "./browserStorage";
+
 export type ThemeName = "light" | "dark";
 
 export const THEME_STORAGE_KEY = "kinworth-theme";
@@ -56,14 +58,6 @@ export function applyTheme(theme: ThemeName, root: HTMLElement | null = defaultR
 
 export function readResolvedTheme(): ThemeName {
   return resolveTheme(readStoredTheme(), prefersDarkScheme());
-}
-
-function defaultStorage(): Storage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
 }
 
 function defaultMedia(): MediaQueryList | null {

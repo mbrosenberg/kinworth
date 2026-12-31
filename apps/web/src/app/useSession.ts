@@ -9,14 +9,17 @@ import {
   recoverVault,
   retryOpenBaoUnlock,
   setupVault,
+  type AdminOpenBao,
   type LedgerClient,
   type RuntimeMode,
 } from "../api";
 import { useI18n } from "../i18n";
 import { consumeOidcError, oidcErrorKey } from "../oidcError";
+import { askBeforeOverwrite } from "../openbaoKey";
 import { probeHealth, type HealthStatus, type SessionUser, type VaultKeyMode, type VaultState } from "../runtime";
 import { mayEdit } from "../roles";
 import { authErrorMessage, MIN_PASSWORD_LENGTH } from "./authErrors";
+import { forgetOpenPage } from "./useOpenPage";
 
 /** Survives a page reload until the user confirms that the key is stored. */
 const RECOVERY_KEY_ITEM = "kinworth.recoveryKey";
@@ -166,7 +169,9 @@ export function useSession() {
       return;
     }
     try {
-      const result = await setupVault(password, passwordConfirm, setupCode, setupMode);
+      const result = await askBeforeOverwrite(t, (overwriteKey) =>
+        setupVault(password, passwordConfirm, setupCode, setupMode, overwriteKey),
+      );
       if (result.recoveryKey) {
         keepRecoveryKey(result.recoveryKey);
       }
@@ -233,6 +238,7 @@ export function useSession() {
     setRecoverError(null);
   }
 
+  /** Rejects when the server did not end the session. */
   async function signOut() {
     await logout();
     // The sign-in card offers what is set up now, not what was at page load.
@@ -241,14 +247,28 @@ export function useSession() {
       applyHealth(health);
     }
     setAuthenticated(false);
+    forgetOpenPage();
     forgetSession();
   }
 
+  /** Rejects when the server did not lock the ledger. */
   async function lockNow() {
     await lockVault();
+    forgetOpenPage();
     setAuthenticated(false);
     setVaultState("locked");
     forgetSession();
+  }
+
+  /**
+   * The settings changed where the key of the ledger comes from. A household
+   * password comes with a new recovery key, which the server shows only once.
+   */
+  function keySwitched(next: AdminOpenBao) {
+    setVaultKeyMode(next.vaultKeyMode);
+    if (next.recoveryKey) {
+      keepRecoveryKey(next.recoveryKey);
+    }
   }
 
   async function retryKmsUnlock() {
@@ -298,6 +318,7 @@ export function useSession() {
     canLock: canSignOut && canEdit && vaultKeyMode === "local_password",
     vaultState,
     vaultKeyMode,
+    keySwitched,
     oidcEnabled,
     oidcProviderName,
     openbaoAvailable,

@@ -6,7 +6,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::db_util::{column_exists, table_exists, timestamp};
+use crate::db_util::{add_column_if_missing, column_exists, table_exists, timestamp};
 use crate::error::{Error, Result};
 
 const FAMILY_SCHEMA: &str = "
@@ -304,11 +304,12 @@ fn ensure_owner_column(conn: &Connection, table: &str) -> Result<()> {
     if !table_exists(conn, table)? {
         return Ok(());
     }
-    if !column_exists(conn, table, "owner_id")? {
-        conn.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN owner_id INTEGER REFERENCES family_members(id);"
-        ))?;
-    }
+    add_column_if_missing(
+        conn,
+        table,
+        "owner_id",
+        "INTEGER REFERENCES family_members(id)",
+    )?;
     Ok(())
 }
 

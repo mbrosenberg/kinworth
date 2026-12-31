@@ -32,7 +32,13 @@ sudo ./deploy/install-release.sh            # latest release
 sudo ./deploy/install-release.sh v1.2.3     # a certain release
 ```
 
-It checks the download against its checksum, backs up an existing ledger, installs the files, starts the service `kinworth`, and waits until the server answers. For a private repository, sign in first with `sudo gh auth login`, or run `sudo GITHUB_TOKEN=<token> ./deploy/install-release.sh`.
+It checks the download against its checksum, backs up an existing ledger, installs the files, starts the service `kinworth`, and waits until the server answers. For a private repository, sign in first with `sudo gh auth login`, or pass a token. Do not type it into the command itself, because other users of the machine can see that:
+
+```bash
+read -rs GITHUB_TOKEN && export GITHUB_TOKEN    # paste the token and press Enter
+sudo --preserve-env=GITHUB_TOKEN ./deploy/install-release.sh
+unset GITHUB_TOKEN
+```
 
 | Path | Content |
 | --- | --- |
@@ -106,7 +112,7 @@ Until then the server fetches no prices, takes no snapshot, writes no backup, an
 The server speaks plain HTTP and is made for a trusted network. Never forward port 8080 from your router.
 
 - **VPN.** Install Tailscale or WireGuard on the server and on your devices, and open the VPN address on port 8080.
-- **HTTPS proxy.** Put Caddy, Traefik, or nginx in front. The proxy has to pass on the `Host` header and set `X-Forwarded-Proto: https`. The session cookie is then marked as secure, and single sign-on uses the right address. When the proxy runs on the same machine, close the port to everyone else: set `KINWORTH_BIND=127.0.0.1:8080` for the service, or change the port in `docker-compose.yml` to `"127.0.0.1:8080:8080"`. In a container, `KINWORTH_BIND` has to stay as it is.
+- **HTTPS proxy.** Put Caddy, Traefik, or nginx in front. The proxy has to pass on the `Host` header and set `X-Forwarded-Proto: https`. The session cookie is then marked as secure, and single sign-on uses the right address. Over plain HTTP on another port than 80, the header must keep the port. In nginx, write `proxy_set_header Host $http_host;`, because `$host` drops the port. When the proxy runs on the same machine, close the port to everyone else: set `KINWORTH_BIND=127.0.0.1:8080` for the service, or change the port in `docker-compose.yml` to `"127.0.0.1:8080:8080"`. In a container, `KINWORTH_BIND` has to stay as it is.
 
 With Caddy the whole configuration is:
 
@@ -127,6 +133,7 @@ kinworth.example.com {
 | The chart says **Total (incomplete)** for a day | An amount is not known for that day. The note under the chart names it. |
 | The server does not start | Read the log. Settings are checked at the start, and the message names the wrong one. |
 | The sign-in says “The local ledger could not be updated.”, and the log says “unsupported database schema version” | An older server does not open a newer ledger. See [Go back to an earlier version](backup.md#go-back-to-an-earlier-version). |
+| “The server refused this request because it comes from another website.” | Open the dashboard under its own address. Behind a proxy, check that it passes on the `Host` header with its port (nginx: `$http_host`, not `$host`), see [Remote access](#remote-access). |
 | You need more detail in the log | Set `RUST_LOG=debug` and restart. |
 
 `kinworth-server --healthcheck` asks the running server for its state. Its exit code is 0 when the server answers.

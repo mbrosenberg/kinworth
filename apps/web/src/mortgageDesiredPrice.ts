@@ -1,5 +1,6 @@
 /** Remember the purchase price a person typed into the mortgage check, one per person view. */
 
+import { defaultStorage } from "./browserStorage";
 import type { MortgageScope } from "./mortgageInputs";
 
 export const MORTGAGE_DESIRED_PRICE_STORAGE_KEY = "kinworth-mortgage-desired-price";
@@ -38,13 +39,5 @@ export function writeDesiredPurchasePrice(
     }
   } catch {
     // Ignore quota or private-mode failures; the in-memory value still applies.
-  }
-}
-
-function defaultStorage(): Storage | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
   }
 }

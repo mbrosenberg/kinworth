@@ -16,6 +16,7 @@ export function ImportPanel({
   accounts,
   members,
   pending,
+  awaitingAccount,
   previewing,
   preview,
   fileName,
@@ -29,6 +30,8 @@ export function ImportPanel({
   accounts: AccountSnapshot[];
   members: FamilyMember[];
   pending: boolean;
+  /** A new depot is not selected yet, so nothing may be imported. */
+  awaitingAccount: boolean;
   previewing: boolean;
   preview: ImportPreview | null;
   fileName: string | null;
@@ -45,7 +48,7 @@ export function ImportPanel({
   const [institution, setInstitution] = useState("");
   const [category, setCategory] = useState("free_assets");
   const [ownerId, setOwnerId] = useState(members[0]?.id ?? 0);
-  const busy = pending || previewing;
+  const busy = pending || awaitingAccount || previewing;
   const selectedAccount =
     brokerAccounts.find((account) => account.key === accountKey) ?? brokerAccounts[0];
   const selectedKey = selectedAccount?.key ?? accountKey;
@@ -101,12 +104,18 @@ export function ImportPanel({
           />
         </label>
       </div>
+      {awaitingAccount ? (
+        <p role="status" className="mt-3 text-sm text-muted">
+          {t("import.awaitingAccount")}
+        </p>
+      ) : null}
       {preview ? (
         <ImportPreviewCard
           preview={preview}
           fileName={fileName}
           targetAccount={targetAccount}
           pending={pending}
+          disabled={busy}
           onConfirm={onConfirm}
           onCancel={onCancelPreview}
         />
@@ -173,7 +182,7 @@ export function ImportPanel({
                 </option>
               ))}
             </select>
-            <button type="submit" disabled={pending} className="rounded-xl bg-pine-fill min-h-11 px-3 py-2 text-base sm:text-sm font-semibold text-white">
+            <button type="submit" disabled={pending || awaitingAccount} className="rounded-xl bg-pine-fill min-h-11 px-3 py-2 text-base sm:text-sm font-semibold text-white">
               {t("import.createAndSelect")}
             </button>
           </form>
@@ -188,6 +197,7 @@ function ImportPreviewCard({
   fileName,
   targetAccount,
   pending,
+  disabled,
   onConfirm,
   onCancel,
 }: {
@@ -195,13 +205,14 @@ function ImportPreviewCard({
   fileName: string | null;
   targetAccount: string;
   pending: boolean;
+  disabled: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
   const { t, locale } = useI18n();
   const skipped = preview.skipped ?? [];
   const unknownCurrencies = preview.unknownCurrencies ?? [];
-  const canImport = preview.newRows > 0 && !pending;
+  const canImport = preview.newRows > 0 && !disabled;
   const period =
     preview.dateFrom && preview.dateTo
       ? `${formatDate(locale, preview.dateFrom)} – ${formatDate(locale, preview.dateTo)}`

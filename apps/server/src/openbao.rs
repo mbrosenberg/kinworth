@@ -205,6 +205,8 @@ pub enum OpenBaoError {
     NotInitialized,
     AuthFailed,
     NotFound,
+    /// The path holds the key of another ledger.
+    KeyExists,
     Unexpected(String),
 }
 
@@ -214,6 +216,7 @@ impl OpenBaoError {
         match self {
             Self::Sealed => "openbao_sealed",
             Self::AuthFailed => "openbao_auth_failed",
+            Self::KeyExists => "openbao_key_exists",
             Self::InvalidConfig(_)
             | Self::Unreachable
             | Self::NotInitialized
@@ -231,6 +234,10 @@ impl OpenBaoError {
             Self::NotInitialized => "OpenBao is not initialized".to_string(),
             Self::AuthFailed => "OpenBao authentication failed".to_string(),
             Self::NotFound => "OpenBao secret was not found".to_string(),
+            Self::KeyExists => {
+                "OpenBao holds another vault key at this path, which another server may need"
+                    .to_string()
+            }
             Self::Unexpected(detail) => detail.clone(),
         }
     }
@@ -252,6 +259,35 @@ const FORMAT_VERSION: u64 = 1;
 struct StoredSecret {
     fields: serde_json::Map<String, Value>,
     version: u64,
+}
+
+impl StoredSecret {
+    /// True when the path holds a vault key, or something unreadable in its
+    /// place, that is not `dek`.
+    fn holds_other_key(&self, dek: &[u8]) -> bool {
+        match self.fields.get(FIELD_VAULT_KEY) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(stored)) if stored.trim().is_empty() => false,
+            Some(_) => !self.holds_key(dek),
+        }
+    }
+
+    fn holds_key(&self, dek: &[u8]) -> bool {
+        self.fields
+            .get(FIELD_VAULT_KEY)
+            .and_then(Value::as_str)
+            .and_then(|stored| decode_dek(stored).ok())
+            .is_some_and(|stored| dek_eq(dek, &stored))
+    }
+
+    /// Take the vault key out. Returns whether there was one.
+    fn remove_key(&mut self) -> bool {
+        let had_key = self.fields.remove(FIELD_VAULT_KEY).is_some();
+        if self.fields.get(FIELD_VERSION) == Some(&FORMAT_VERSION.into()) {
+            self.fields.remove(FIELD_VERSION);
+        }
+        had_key
+    }
 }
 
 fn expect_success(status: u16, action: &str) -> Result<(), OpenBaoError> {
@@ -337,14 +373,19 @@ impl OpenBaoClient {
         Ok(Zeroizing::new(encoded.to_string()))
     }
 
-    /// Write the encoded vault key to KV v2. Other fields at the path stay, as a
-    /// platform may keep further secrets of the same app there.
-    pub fn write_vault_key(&self, encoded_dek: &str) -> Result<(), OpenBaoError> {
+    /// Write the vault key to KV v2. Other fields at the path stay, as a
+    /// platform may keep further secrets of the same app there. The key of
+    /// another ledger stays as well, unless `overwrite` is set.
+    pub fn write_vault_key(&self, dek: &[u8], overwrite: bool) -> Result<(), OpenBaoError> {
+        let encoded = encode_dek(dek)?;
         let token = self.client_token()?;
         let mut secret = self.read_secret(&token)?.unwrap_or_default();
+        if !overwrite && secret.holds_other_key(dek) {
+            return Err(OpenBaoError::KeyExists);
+        }
         secret
             .fields
-            .insert(FIELD_VAULT_KEY.to_string(), encoded_dek.into());
+            .insert(FIELD_VAULT_KEY.to_string(), encoded.as_str().into());
         secret
             .fields
             .entry(FIELD_VERSION)
@@ -354,14 +395,15 @@ impl OpenBaoClient {
 
     /// Remove the vault key. Without other fields at the path, every version of
     /// the secret goes. Otherwise a new version without the key replaces it, and
-    /// the older versions stay with OpenBao.
-    pub fn delete_vault_key(&self) -> Result<(), OpenBaoError> {
+    /// the older versions stay with OpenBao. The key of another ledger stays.
+    pub fn delete_vault_key(&self, dek: &[u8]) -> Result<(), OpenBaoError> {
         let token = self.client_token()?;
         let mut secret = self.read_secret(&token)?.unwrap_or_default();
-        let had_key = secret.fields.remove(FIELD_VAULT_KEY).is_some();
-        if secret.fields.get(FIELD_VERSION) == Some(&FORMAT_VERSION.into()) {
-            secret.fields.remove(FIELD_VERSION);
+        if secret.holds_other_key(dek) {
+            tracing::warn!("OpenBao holds the key of another ledger, so it was not removed");
+            return Ok(());
         }
+        let had_key = secret.remove_key();
         if !secret.fields.is_empty() {
             return if had_key {
                 self.write_secret(&token, secret)
@@ -369,10 +411,30 @@ impl OpenBaoClient {
                 Ok(())
             };
         }
+        self.delete_secret(&token)
+    }
+
+    /// Take back the key of a setup that failed. The older versions of the
+    /// secret stay, because they may hold the key of another ledger.
+    pub fn discard_vault_key(&self, dek: &[u8]) -> Result<(), OpenBaoError> {
+        let token = self.client_token()?;
+        let mut secret = self.read_secret(&token)?.unwrap_or_default();
+        if !secret.holds_key(dek) {
+            return Ok(());
+        }
+        secret.remove_key();
+        if secret.version == 1 {
+            return self.delete_secret(&token);
+        }
+        self.write_secret(&token, secret)
+    }
+
+    /// Remove every version of the secret.
+    fn delete_secret(&self, token: &str) -> Result<(), OpenBaoError> {
         let (status, _) = send(
             agent()
                 .delete(self.secret_url("metadata"))
-                .header("X-Vault-Token", token.as_str())
+                .header("X-Vault-Token", token)
                 .call(),
         )?;
         if status == 404 {
@@ -521,6 +583,28 @@ pub fn load_config(db_path: &Path) -> OpenBaoConfig {
     config
 }
 
+/// Name of the environment variable that fixes another address, mount, or path
+/// than `config` has. A key stored there would not be found at the next start,
+/// because [`load_config`] puts the value of the environment back.
+pub fn env_pinned_mismatch(config: &OpenBaoConfig) -> Option<&'static str> {
+    let differs = |name: &str, value: &str| {
+        env_nonempty(name).is_some_and(|fixed| fixed.trim_matches('/') != value.trim_matches('/'))
+    };
+    let addr_name = if env_nonempty(ENV_ADDR).is_some() {
+        ENV_ADDR
+    } else {
+        ENV_ADDR_FALLBACK
+    };
+    [
+        (addr_name, &config.address),
+        (ENV_MOUNT, &config.mount),
+        (ENV_SECRET_PATH, &config.secret_path),
+    ]
+    .into_iter()
+    .find(|(name, value)| differs(name, value.trim()))
+    .map(|(name, _)| name)
+}
+
 /// True when OpenBao address and credentials are present in the environment.
 pub fn env_configured() -> bool {
     env_addr().is_some() && credentials_present_in_env()
@@ -635,10 +719,39 @@ pub fn decode_dek(encoded: &str) -> Result<Zeroizing<Vec<u8>>, OpenBaoError> {
     Ok(Zeroizing::new(bytes))
 }
 
+/// Client for an OpenBao that answers, is unsealed, and accepts the credentials.
+pub fn connect(config: &OpenBaoConfig) -> Result<OpenBaoClient, OpenBaoError> {
+    let client = OpenBaoClient::from_config(config)?;
+    client.health()?;
+    client.authenticate()?;
+    Ok(client)
+}
+
+/// Store the vault key, and only then save the settings that make the server
+/// rely on it. See [`OpenBaoClient::write_vault_key`] for `overwrite`.
+pub fn store_key_and_enable(
+    client: &OpenBaoClient,
+    db_path: &Path,
+    config: &OpenBaoConfig,
+    dek: &[u8],
+    overwrite: bool,
+) -> Result<(), OpenBaoError> {
+    store_vault_key(client, dek, overwrite)?;
+    let enabled = OpenBaoConfig {
+        enabled: true,
+        ..config.clone()
+    };
+    save_config(db_path, &enabled)
+}
+
 /// Write the vault key and read it back, so a key is never relied on before
 /// it is known to be readable.
-pub fn store_vault_key(client: &OpenBaoClient, dek: &[u8]) -> Result<(), OpenBaoError> {
-    client.write_vault_key(encode_dek(dek)?.as_str())?;
+fn store_vault_key(
+    client: &OpenBaoClient,
+    dek: &[u8],
+    overwrite: bool,
+) -> Result<(), OpenBaoError> {
+    client.write_vault_key(dek, overwrite)?;
     if dek_eq(dek, &decode_dek(&client.read_vault_key()?)?) {
         Ok(())
     } else {

@@ -1,5 +1,5 @@
-import type { Locale } from "./i18n/catalog";
-import { DATE_LOCALES } from "./i18n/format";
+import { translate, type Locale } from "./i18n/catalog";
+import { DATE_LOCALES, formatDate } from "./i18n/format";
 
 /** Zone the server dates snapshots in when it reports none. */
 export const DEFAULT_SNAPSHOT_TIMEZONE = "Europe/Zurich";
@@ -43,6 +43,18 @@ export function dateInTimezone(timezone?: string | null, at: Date = new Date()):
 /** Today's date on the device's own clock, as `YYYY-MM-DD`. */
 export function todayLocalIso(at: Date = new Date()): string {
   return dateInTimezone(null, at);
+}
+
+/** Date of an ISO timestamp in `Europe/Zurich`, or the word for today. */
+export function formatZurichDay(locale: Locale, iso: string, now: Date = new Date()): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  const day = dateInTimezone(DEFAULT_SNAPSHOT_TIMEZONE, date);
+  return day === dateInTimezone(DEFAULT_SNAPSHOT_TIMEZONE, now)
+    ? translate(locale, "common.today")
+    : formatDate(locale, day);
 }
 
 /** Clock time of an ISO timestamp in `Europe/Zurich`, as `HH:MM`. */

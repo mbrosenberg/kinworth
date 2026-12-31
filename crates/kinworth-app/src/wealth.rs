@@ -40,7 +40,7 @@ pub fn list_wealth_history_view(
     conn: &Connection,
     owner_id: Option<i64>,
 ) -> Result<WealthHistoryView, CommandError> {
-    let history = list_wealth_history(conn, owner_id).map_err(CommandError::from_ledger)?;
+    let history = list_wealth_history(conn, owner_id)?;
     Ok(WealthHistoryView {
         points: history
             .points

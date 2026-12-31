@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { readFailure } from "../api";
 import {
   fetchReloadBundle,
   shouldReuseHistoryFetch,
@@ -47,8 +48,11 @@ export function useBook() {
   };
 }
 
-/** Load the book at page load, after a sign-in, and on retry. */
-export function useBookLoad(session: Session, book: Book, notices: Notices) {
+/**
+ * Load the book at page load, after a sign-in, and on retry. The history of the
+ * chosen person comes along, so it is not loaded for the household first.
+ */
+export function useBookLoad(session: Session, book: Book, notices: Notices, person: number | null) {
   useEffect(() => {
     let cancelled = false;
     session
@@ -57,10 +61,20 @@ export function useBookLoad(session: Session, book: Book, notices: Notices) {
         if (signInNeeded) {
           return;
         }
-        const bundle = await fetchReloadBundle(client, null, null);
-        if (!cancelled) {
-          book.show(bundle, null);
-        }
+        const load = async (owner: number | null) => {
+          const bundle = await fetchReloadBundle(client, owner, null);
+          if (!cancelled) {
+            book.show(bundle, owner);
+            notices.clearFailure();
+          }
+        };
+        await load(person).catch((err: unknown) => {
+          // The browser may remember somebody who was deleted since.
+          if (person === null || readFailure(err).code !== "unknown_member") {
+            throw err;
+          }
+          return load(null);
+        });
       })
       .catch((err: unknown) => {
         if (!cancelled) {

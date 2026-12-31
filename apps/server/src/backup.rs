@@ -454,8 +454,13 @@ the backup was made. The recovery key from that time works as well.
 ";
 
 const RESTORE_WITH_OPENBAO: &str = "\
-The key for this ledger is in OpenBao, not in this archive. Back up OpenBao as
-well: without that key nobody can open the ledger.
+The key for this ledger is in OpenBao. Back up OpenBao as well.
+
+If the server had a household password before it used OpenBao, the last one and
+its recovery key still open kinworth.key.json, and with it this backup. Keep both
+secret. To use one of them, leave kinworth.openbao.json out when you restore, and
+delete the one in the data directory. Without them and without OpenBao, nobody
+can open the ledger.
 
 To restore, stop the server and put the three files into its data directory,
 replacing the ones there. Remove leftover files that end in -wal or -shm. The

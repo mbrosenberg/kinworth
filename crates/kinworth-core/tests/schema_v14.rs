@@ -1,5 +1,8 @@
 //! Schema version 14 adds institutions in place and links existing accounts.
 
+mod common;
+
+use common::temp_dir;
 use kinworth_core::{
     list_account_cash, list_institutions, list_ledger_accounts, list_positions, list_transactions,
     open_path,
@@ -8,20 +11,20 @@ use rusqlite::Connection;
 
 #[test]
 fn fresh_database_starts_empty() {
-    let dir = tempfile_dir();
+    let dir = temp_dir("schema-v14");
     let path = dir.join("fresh.db");
     let conn = open_path(&path).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     assert!(list_institutions(&conn).unwrap().is_empty());
     assert!(list_ledger_accounts(&conn).unwrap().is_empty());
 }
 
 #[test]
 fn migrates_schema_v13_institutions_without_losing_rows() {
-    let dir = tempfile_dir();
+    let dir = temp_dir("schema-v14");
     let path = dir.join("ledger-v13.db");
     {
         let conn = Connection::open(&path).unwrap();
@@ -33,7 +36,7 @@ fn migrates_schema_v13_institutions_without_losing_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
 
     let institutions = list_institutions(&conn).unwrap();
     assert_eq!(institutions.len(), 2);
@@ -281,16 +284,4 @@ fn seed_v13_book(conn: &Connection) {
         );",
     )
     .unwrap();
-}
-
-fn tempfile_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "kinworth-schema-v14-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }

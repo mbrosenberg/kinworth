@@ -15,11 +15,11 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::currency::{major_unit, normalize_currency, normalize_isin};
-use crate::db_util::{parse_date, parse_decimal, timestamp};
+use crate::db_util::{parse_date, parse_decimal, text_column, timestamp};
 use crate::decimal_util::canonical_decimal;
 use crate::error::{Error, Result};
 use crate::fund_price::DEFAULT_MAX_QUOTE_AGE_DAYS;
-use crate::http::{get_retrying, polite_pause, MarketHttp};
+use crate::http::{get_ok, polite_pause, MarketHttp};
 use crate::isin_alias::{alias_map, aliased_from_isins, resolve_isin};
 use crate::listing_choice::{
     agrees, continues, has_ended, is_better, is_dead, is_doubtful, materially_apart,
@@ -207,36 +207,6 @@ pub fn upsert_historical_fx(conn: &Connection, point: &HistoricalFxPoint) -> Res
         ],
     )?;
     Ok(())
-}
-
-/// Every cached close, ordered by ISIN then date.
-pub fn list_historical_prices(conn: &Connection) -> Result<Vec<HistoricalPricePoint>> {
-    let mut stmt = conn.prepare(
-        "SELECT isin, price_date, price, currency, source
-         FROM historical_security_prices
-         ORDER BY isin, price_date",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    })?;
-    let mut points = Vec::new();
-    for row in rows {
-        let (isin, price_date, price, currency, source) = row?;
-        points.push(HistoricalPricePoint {
-            isin,
-            price_date: parse_date(&price_date)?,
-            price: parse_decimal(&price)?,
-            currency,
-            source,
-        });
-    }
-    Ok(points)
 }
 
 /// Every cached FX rate, ordered by pair then date.
@@ -1085,20 +1055,14 @@ fn fetch_symbol_history(
     let period1 = unix_date(start);
     let period2 = unix_date(end.succ_opt().unwrap_or(end));
     let url = yahoo_daily_history_url(symbol, period1, period2);
-    let response = get_retrying(http, &url)?;
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider: YAHOO_SOURCE,
-            message: format!("HTTP {}", response.status),
-        });
-    }
+    let body = get_ok(http, YAHOO_SOURCE, &url)?;
     Ok(ListingHistory {
-        closes: parse_yahoo_daily_closes(&response.body)?
+        closes: parse_yahoo_daily_closes(&body)?
             .into_iter()
             .map(|close| (close.date, close.price, close.currency))
             .collect(),
-        misprints: parse_chart_misprints(&response.body),
-        live: parse_chart_live_quote(&response.body),
+        misprints: parse_chart_misprints(&body),
+        live: parse_chart_live_quote(&body),
     })
 }
 
@@ -1353,14 +1317,7 @@ fn request_fx_history(
     end: NaiveDate,
 ) -> Result<Vec<HistoricalFxPoint>> {
     let url = frankfurter_series_url(start, end, currency);
-    let response = get_retrying(http, &url)?;
-    if !(200..300).contains(&response.status) {
-        return Err(Error::Provider {
-            provider: FRANKFURTER_SOURCE,
-            message: format!("HTTP {}", response.status),
-        });
-    }
-    parse_frankfurter_series(&response.body)
+    parse_frankfurter_series(&get_ok(http, FRANKFURTER_SOURCE, &url)?)
 }
 
 struct SecurityTrade {
@@ -1432,44 +1389,69 @@ fn json_decimal(value: &Value) -> Result<Decimal> {
 /// Predecessor ISINs are resolved through the alias map so a close stored
 /// under a retired identifier still values the successor holding. When both
 /// identifiers have a close on the same date, the canonical row wins.
+///
+/// This runs for every chart, so it reads each row in place in key order.
 pub fn prices_by_isin(conn: &Connection) -> Result<BTreeMap<String, Vec<DatedClose>>> {
-    let aliases = alias_map(conn)?;
-    let mut grouped: BTreeMap<String, BTreeMap<NaiveDate, (Decimal, String, bool)>> =
-        BTreeMap::new();
-    for point in list_historical_prices(conn)? {
-        let canonical = resolve_isin(&point.isin, &aliases).unwrap_or_else(|_| point.isin.clone());
-        let from_canonical = point.isin == canonical;
-        let dates = grouped.entry(canonical).or_default();
-        match dates.get(&point.price_date) {
-            Some((_, _, true)) if !from_canonical => {}
-            _ => {
-                dates.insert(
-                    point.price_date,
-                    (point.price, point.currency, from_canonical),
-                );
-            }
+    let mut stmt = conn.prepare(
+        "SELECT isin, price_date, price, currency
+         FROM historical_security_prices
+         ORDER BY isin, price_date",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut stored: Vec<(String, Vec<DatedClose>)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let isin = text_column(row, 0)?;
+        if stored.last().is_none_or(|(last, _)| last != isin) {
+            stored.push((isin.to_string(), Vec::new()));
+        }
+        if let Some((_, closes)) = stored.last_mut() {
+            closes.push((
+                parse_date(text_column(row, 1)?)?,
+                parse_decimal(text_column(row, 2)?)?,
+                row.get(3)?,
+            ));
         }
     }
-    Ok(grouped
+
+    let aliases = alias_map(conn)?;
+    let mut series_of: BTreeMap<String, Vec<(bool, Vec<DatedClose>)>> = BTreeMap::new();
+    for (isin, closes) in stored {
+        let canonical = resolve_isin(&isin, &aliases).unwrap_or_else(|_| isin.clone());
+        let from_canonical = isin == canonical;
+        series_of
+            .entry(canonical)
+            .or_default()
+            .push((from_canonical, closes));
+    }
+    Ok(series_of
         .into_iter()
-        .map(|(isin, dates)| {
-            (
-                isin,
-                dates
-                    .into_iter()
-                    .map(|(date, (price, currency, _))| (date, price, currency))
-                    .collect(),
-            )
-        })
+        .map(|(isin, series)| (isin, merge_series(series)))
         .collect())
 }
 
-/// Every ISIN with at least one cached historical close.
-pub(crate) fn isins_with_history(conn: &Connection) -> Result<BTreeSet<String>> {
+/// Join the series that resolve to one ISIN. On a shared date the canonical
+/// series wins, and among predecessors the last ISIN does.
+fn merge_series(mut series: Vec<(bool, Vec<DatedClose>)>) -> Vec<DatedClose> {
+    if series.len() == 1 {
+        return series.pop().map(|(_, closes)| closes).unwrap_or_default();
+    }
+    series.sort_by_key(|(from_canonical, _)| *from_canonical);
+    let by_date: BTreeMap<NaiveDate, (Decimal, String)> = series
+        .into_iter()
+        .flat_map(|(_, closes)| closes)
+        .map(|(date, price, currency)| (date, (price, currency)))
+        .collect();
+    by_date
+        .into_iter()
+        .map(|(date, (price, currency))| (date, price, currency))
+        .collect()
+}
+
+/// True when at least one historical close of `isin` is cached.
+pub(crate) fn has_history(conn: &Connection, isin: &str) -> Result<bool> {
     Ok(conn
-        .prepare("SELECT DISTINCT isin FROM historical_security_prices")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM historical_security_prices WHERE isin = ?1)")?
+        .query_row(params![isin], |row| row.get(0))?)
 }
 
 /// Group cached CHF rates by the foreign currency. Dates are sorted.
@@ -1503,6 +1485,36 @@ mod tests {
 
     fn dec(text: &str) -> Decimal {
         Decimal::from_str(text).unwrap()
+    }
+
+    /// Every cached close, ordered by ISIN then date.
+    fn list_historical_prices(conn: &Connection) -> Result<Vec<HistoricalPricePoint>> {
+        let mut stmt = conn.prepare(
+            "SELECT isin, price_date, price, currency, source
+             FROM historical_security_prices
+             ORDER BY isin, price_date",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut points = Vec::new();
+        for row in rows {
+            let (isin, price_date, price, currency, source) = row?;
+            points.push(HistoricalPricePoint {
+                isin,
+                price_date: parse_date(&price_date)?,
+                price: parse_decimal(&price)?,
+                currency,
+                source,
+            });
+        }
+        Ok(points)
     }
 
     struct MapHttp {
@@ -1751,6 +1763,83 @@ mod tests {
         assert_eq!(series.len(), 2);
         assert_eq!(series[0].1, dec("11"));
         assert_eq!(series[1].1, dec("12"));
+    }
+
+    /// The plain way to group the closes: one map entry per row.
+    fn grouped_row_by_row(conn: &Connection) -> BTreeMap<String, Vec<DatedClose>> {
+        let aliases = alias_map(conn).unwrap();
+        let mut grouped: BTreeMap<String, BTreeMap<NaiveDate, (Decimal, String, bool)>> =
+            BTreeMap::new();
+        for point in list_historical_prices(conn).unwrap() {
+            let canonical =
+                resolve_isin(&point.isin, &aliases).unwrap_or_else(|_| point.isin.clone());
+            let from_canonical = point.isin == canonical;
+            let dates = grouped.entry(canonical).or_default();
+            match dates.get(&point.price_date) {
+                Some((_, _, true)) if !from_canonical => {}
+                _ => {
+                    dates.insert(
+                        point.price_date,
+                        (point.price, point.currency, from_canonical),
+                    );
+                }
+            }
+        }
+        let flat = |(date, (price, currency, _))| (date, price, currency);
+        grouped
+            .into_iter()
+            .map(|(isin, dates)| (isin, dates.into_iter().map(flat).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn prices_by_isin_equals_grouping_row_by_row() {
+        let conn = open_in_memory().unwrap();
+        assert!(prices_by_isin(&conn).unwrap().is_empty());
+        // The canonical ISIN sorts between its two predecessors, and one
+        // series has no alias at all. All of them share some dates.
+        for (index, isin) in [
+            "IE00SYNTH001",
+            "IE00SYNTH002",
+            "IE00SYNTH003",
+            "IE00SYNTH004",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for day in 1 + index as u32..=6 {
+                upsert_historical_price(
+                    &conn,
+                    &HistoricalPricePoint {
+                        isin: isin.to_string(),
+                        price_date: NaiveDate::from_ymd_opt(2024, 6, day).unwrap(),
+                        price: Decimal::from(100 * (index as u32 + 1) + day),
+                        currency: if index == 1 { "CHF" } else { "EUR" }.to_string(),
+                        source: "yahoo".to_string(),
+                    },
+                )
+                .unwrap();
+            }
+        }
+        conn.execute(
+            "DELETE FROM historical_security_prices
+             WHERE isin = 'IE00SYNTH002' AND price_date = '2024-06-05'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(prices_by_isin(&conn).unwrap(), grouped_row_by_row(&conn));
+
+        for predecessor in ["IE00SYNTH001", "IE00SYNTH003"] {
+            crate::isin_alias::upsert_isin_alias(&conn, predecessor, "IE00SYNTH002", None).unwrap();
+        }
+        let grouped = prices_by_isin(&conn).unwrap();
+        assert_eq!(grouped, grouped_row_by_row(&conn));
+        assert_eq!(grouped.len(), 2);
+        let prices: Vec<String> = grouped["IE00SYNTH002"]
+            .iter()
+            .map(|(_, price, _)| price.to_string())
+            .collect();
+        assert_eq!(prices, ["101", "202", "203", "204", "305", "206"]);
     }
 
     #[test]

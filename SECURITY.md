@@ -17,7 +17,7 @@ Kinworth runs on a home network for people who trust each other.
 - The ledger is encrypted at rest with SQLCipher. The key is wrapped by the household password and a recovery key, or held by OpenBao.
 - Only these API routes work without a session: health, setup, sign-in and sign-out, the reset with the recovery key, and the request to unlock with OpenBao.
 - A stolen disk or backup without the password must not reveal the ledger.
-- A website opened on a device in the same network must not be able to read or change the ledger.
+- A website opened on a device in the same network must not be able to read or change the ledger. The server refuses every change that a page from another address asks for, also one on another subdomain or port of the same host.
 
 ## What it does not protect
 

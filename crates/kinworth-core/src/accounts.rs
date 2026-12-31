@@ -77,9 +77,7 @@ pub fn ensure_account_kind(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "accounts")? {
         return Ok(());
     }
-    if !column_exists(conn, "accounts", "kind")? {
-        conn.execute_batch("ALTER TABLE accounts ADD COLUMN kind TEXT NOT NULL DEFAULT 'broker';")?;
-    }
+    add_column_if_missing(conn, "accounts", "kind", "TEXT NOT NULL DEFAULT 'broker'")?;
     conn.execute(
         "UPDATE accounts SET kind = 'broker' WHERE kind IS NULL OR kind = ''",
         [],
@@ -503,7 +501,8 @@ fn parse_pillar(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn default_pillar(label: &str) -> &'static str {
+/// Pillar of an account that has none stored.
+pub fn default_pillar(label: &str) -> &'static str {
     if label == "3a" {
         CATEGORY_PILLAR3A
     } else {
