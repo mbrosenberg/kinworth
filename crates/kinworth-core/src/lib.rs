@@ -143,8 +143,9 @@ pub use fx_provider::{
 pub use hash::{content_hash, CONTENT_HASH_PREFIX};
 pub use historical_market::{
     ensure_historical_tables, frankfurter_series_url, parse_frankfurter_series,
-    parse_yahoo_daily_closes, refresh_historical_market, HistoricalFxPoint, HistoricalPricePoint,
-    HistoricalRefreshReport, FRANKFURTER_SERIES_ROOT, WORLD_INDEX_ISIN,
+    parse_yahoo_daily_closes, refresh_historical_market, world_index_history_incomplete,
+    HistoricalFxPoint, HistoricalPricePoint, HistoricalRefreshReport, FRANKFURTER_SERIES_ROOT,
+    WORLD_INDEX_ISIN,
 };
 pub use history::{
     household_snapshot_before, household_snapshot_exists, import_history_csv,
