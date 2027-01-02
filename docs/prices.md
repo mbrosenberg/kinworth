@@ -19,13 +19,13 @@ Several of these are public web interfaces that were not made for this purpose. 
 
 Yahoo Finance sometimes repeats one price for a listing, mixes two currencies, or stops a chart. The app then compares the closes with other listings of the same security. It changes the listing only if another one reaches back as far, agrees with the last price known to be right, and is still updated. Otherwise it keeps the closes it has. A move that both listings show counts as real. A single close without a trade that is far away from the closes around it is left out. A ticker you set yourself is tried first and follows the same rules.
 
-The world index of the investment analysis is the fund iShares Core MSCI World (IE00B4L5Y983). It keeps its dividends, so its closes contain them, and its yearly costs are deducted. The closes are fetched together with the historical prices once a depot has a transaction, also when nobody owns the fund.
+The world index of the investment analysis is the fund iShares Core MSCI World (IE00B4L5Y983). It keeps its dividends, so its closes contain them, and its yearly costs are deducted. The closes are fetched together with the historical prices once a depot has a transaction, also when nobody owns the fund. The Amsterdam listing is tried first, then other listings of the same fund if that chart fails or is empty. The listing currency is converted with historical franc rates for the same depot window, even when the household holds no security in that currency. A ledger that already had depot history from before this comparison still receives the missing index closes on the next price update, scheduled refresh, or catch-up after unlock.
 
 ## What leaves your server
 
 A request contains the ISIN, ticker, coin, or currency pair that is needed, and it comes from your IP address. Amounts, quantities, names, and accounts are never sent. The server contacts nothing else, apart from your own identity provider or OpenBao if you set them up.
 
-Requests happen when you choose **Update prices** or **Load / update historical prices**, before the daily snapshot, and at the interval you set. If the server missed a snapshot, it catches up right after the ledger is unlocked. The two automatic updates skip a security or coin that already has a price from today. **Update prices** always asks again.
+Requests happen when you choose **Update prices** or **Load / update historical prices**, before the daily snapshot, and at the interval you set. If the server missed a snapshot, it catches up right after the ledger is unlocked. The same catch-up also fetches the world index when a depot already has trades and those closes are still missing. The two automatic updates skip a security or coin that already has a price from today. **Update prices** always asks again.
 
 To stay offline, turn off the snapshot and the interval under **Settings → Automation**, and do not use the two buttons.
 

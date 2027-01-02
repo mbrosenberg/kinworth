@@ -62,11 +62,25 @@ fn trade(conn: &Connection, kind: &str, date: &str, shares: &str, value: &str, f
 }
 
 fn close(conn: &Connection, isin: &str, date: &str, price: &str) {
+    close_in(conn, isin, date, price, "CHF");
+}
+
+fn close_in(conn: &Connection, isin: &str, date: &str, price: &str, currency: &str) {
     conn.execute(
         "INSERT INTO historical_security_prices
             (isin, price_date, price, currency, source, fetched_at)
-         VALUES (?1, ?2, ?3, 'CHF', 'test', '2024-01-01T00:00:00Z')",
-        params![isin, date, price],
+         VALUES (?1, ?2, ?3, ?4, 'test', '2024-01-01T00:00:00Z')",
+        params![isin, date, price, currency],
+    )
+    .unwrap();
+}
+
+fn fx(conn: &Connection, currency: &str, date: &str, rate: &str) {
+    conn.execute(
+        "INSERT INTO historical_fx_rates
+            (base_currency, quote_currency, rate_date, rate, source, fetched_at)
+         VALUES (?1, 'CHF', ?2, ?3, 'test', '2024-01-01T00:00:00Z')",
+        params![currency, date, rate],
     )
     .unwrap();
 }
@@ -170,4 +184,36 @@ fn the_index_is_compared_over_the_same_days_and_ends_with_its_closes() {
 
     let later = analyse(&conn, DepotRange::Max, "2024-02-20");
     assert_eq!(later.index_return, None);
+}
+
+#[test]
+fn a_weekend_or_holiday_on_the_period_start_still_compares_the_index() {
+    let conn = ledger();
+    // The first purchase is a Tuesday. The max period starts on New Year's Day.
+    trade(&conn, "Buy", "2024-01-02", "10", "1000", "0");
+    close(&conn, ISIN, "2024-01-02", "100");
+    close(&conn, ISIN, "2024-01-31", "110");
+    close_in(&conn, WORLD_INDEX_ISIN, "2024-01-02", "80", "EUR");
+    close_in(&conn, WORLD_INDEX_ISIN, "2024-01-31", "84", "EUR");
+    fx(&conn, "EUR", "2024-01-02", "0.95");
+    fx(&conn, "EUR", "2024-01-31", "0.95");
+
+    let analysis = analyse(&conn, DepotRange::Max, "2024-01-31");
+    assert_eq!(analysis.from, Some(day("2024-01-01")));
+    assert_eq!(analysis.index_return.unwrap().total_pct, dec("5"));
+    assert_eq!(analysis.points[0].index_pct, Some(dec("0")));
+}
+
+#[test]
+fn a_weekend_at_the_end_of_the_period_keeps_the_last_index_close() {
+    let conn = ledger();
+    trade(&conn, "Buy", "2024-01-02", "10", "1000", "0");
+    close(&conn, ISIN, "2024-01-02", "100");
+    close(&conn, ISIN, "2024-02-02", "110");
+    close(&conn, WORLD_INDEX_ISIN, "2023-12-29", "80");
+    close(&conn, WORLD_INDEX_ISIN, "2024-02-02", "84");
+
+    // 3 February 2024 is a Saturday, and the last close is Friday.
+    let analysis = analyse(&conn, DepotRange::Max, "2024-02-03");
+    assert_eq!(analysis.index_return.unwrap().total_pct, dec("5"));
 }

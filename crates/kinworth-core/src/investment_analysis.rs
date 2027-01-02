@@ -344,10 +344,20 @@ impl<'a> WorldIndex<'a> {
 
     fn value(&self, day: NaiveDate) -> Option<Decimal> {
         let known = self.closes.partition_point(|(date, _, _)| *date <= day);
-        let (date, price, currency) = self.closes[..known].last()?;
-        if (day - *date).num_days() > MAX_INDEX_AGE_DAYS {
-            return None;
-        }
+        let (_, price, currency) = if let Some(close) = self.closes[..known].last() {
+            if (day - close.0).num_days() > MAX_INDEX_AGE_DAYS {
+                return None;
+            }
+            close
+        } else {
+            // The period starts on a weekend or holiday before the first stored
+            // close. The first close stands in when it is only a few days later.
+            let close = self.closes.first()?;
+            if (close.0 - day).num_days() > MAX_INDEX_AGE_DAYS {
+                return None;
+            }
+            close
+        };
         Some(price * self.fx.rate(currency, day)?)
     }
 }

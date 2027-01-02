@@ -8,7 +8,8 @@ use chrono_tz::Tz;
 use kinworth_app::{CommandError, RefreshView};
 use kinworth_core::{
     household_snapshot_before, household_snapshot_exists, ledger_has_snapshot_data,
-    record_snapshot_if_complete, snapshot_enabled_at, Connection, RefreshMode,
+    record_snapshot_if_complete, snapshot_enabled_at, world_index_history_incomplete, Connection,
+    RefreshMode,
 };
 use tracing::{error, info};
 
@@ -133,16 +134,36 @@ pub fn spawn_daily_snapshot(state: AppState) {
 pub fn spawn_refresh(state: AppState) {
     tokio::spawn(async move {
         let mut elapsed = Duration::ZERO;
+        let mut index_caught_up = false;
         loop {
             tokio::time::sleep(TICK).await;
             elapsed += TICK;
             let hours = state.refresh_interval_hours();
             if hours == 0 {
                 elapsed = Duration::ZERO;
+                index_caught_up = false;
                 continue;
             }
+            if !state.vault.is_unlocked() {
+                index_caught_up = false;
+                continue;
+            }
+            if !index_caught_up {
+                index_caught_up = true;
+                if world_index_missing(&state) {
+                    elapsed = Duration::ZERO;
+                    let state = state.clone();
+                    run_blocking("world index catch-up", move || {
+                        let outcome = refresh_market(&state, RefreshMode::Scheduled);
+                        note_refresh(&state, &outcome);
+                        outcome.map(|_| ()).map_err(|err| err.detail)
+                    })
+                    .await;
+                    continue;
+                }
+            }
             let due = elapsed >= Duration::from_secs(hours.saturating_mul(3600));
-            if !due || !state.vault.is_unlocked() {
+            if !due {
                 continue;
             }
             elapsed = Duration::ZERO;
@@ -381,6 +402,16 @@ fn catch_up_if_needed(state: &AppState, schedule: &SnapshotSchedule) -> Result<(
     }
     let today_exists = household_snapshot_exists(&conn, today).map_err(|err| err.to_string())?;
     if today_exists {
+        let missing_index = world_index_history_incomplete(&conn).map_err(|err| err.to_string())?;
+        drop(conn);
+        if missing_index {
+            info!("backfilling world index history");
+            let refreshed = refresh_market(state, RefreshMode::Scheduled);
+            note_refresh(state, &refreshed);
+            if let Err(err) = refreshed {
+                error!("world index catch-up refresh failed: {}", err.detail);
+            }
+        }
         return Ok(());
     }
     let yesterday_exists =
@@ -392,6 +423,15 @@ fn catch_up_if_needed(state: &AppState, schedule: &SnapshotSchedule) -> Result<(
         refresh_and_snapshot(state)?;
     }
     Ok(())
+}
+
+/// True when depot trades exist and the world index still has no usable history.
+fn world_index_missing(state: &AppState) -> bool {
+    let Ok(ledger) = state.vault.ledger() else {
+        return false;
+    };
+    let conn = lock_ledger(&ledger);
+    world_index_history_incomplete(&conn).unwrap_or(false)
 }
 
 /// Refresh market data, then record today's snapshot.
