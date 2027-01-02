@@ -557,7 +557,7 @@ pub fn refresh_historical_market(
             end: today,
         };
         let fetched = if isin == WORLD_INDEX_ISIN {
-            fetch_world_index_history(conn, http, span, full_fetch)
+            fetch_world_index_history(conn, http, span, full_fetch, checked)
         } else {
             fetch_security_history(conn, http, isin, span, full_fetch, checked)
         };
@@ -845,58 +845,88 @@ fn fetch_world_index_history(
     http: &impl MarketHttp,
     span: FetchSpan,
     full_fetch: bool,
+    checked: bool,
 ) -> Result<(u64, bool)> {
-    let cached = historical_closes(conn, WORLD_INDEX_ISIN)?;
-    let stored_symbol = history_series(conn, WORLD_INDEX_ISIN)?.map(|(symbol, _)| symbol);
-    if !full_fetch {
-        if let Some(symbol) = stored_symbol.as_deref() {
-            let request = HistoryRequest {
-                isin: WORLD_INDEX_ISIN,
-                primary_symbol: WORLD_INDEX_SYMBOL.to_string(),
-                stored_symbol: Some(symbol.to_string()),
-                set_by_hand: false,
-                checked: true,
-                start: span.series_start,
-                end: span.end,
-            };
-            if let Some((stored, _)) = continue_history(conn, http, &request, span.fetch_start)? {
-                return Ok((stored, false));
-            }
-            tracing::warn!(
-                "world index listing {symbol} could not be continued, trying other listings"
-            );
+    let listing = get_listing(conn, WORLD_INDEX_ISIN)?;
+    let series = history_series(conn, WORLD_INDEX_ISIN)?;
+    let request = HistoryRequest {
+        isin: WORLD_INDEX_ISIN,
+        primary_symbol: listing.as_ref().map_or_else(
+            || WORLD_INDEX_SYMBOL.to_string(),
+            |listing| yahoo_symbol(&listing.symbol, &listing.exchange),
+        ),
+        // A ticker set by hand since the last fetch replaces the stored one.
+        set_by_hand: listing.as_ref().zip(series.as_ref()).is_some_and(
+            |(listing, (_, stored_at))| {
+                listing_is_override(listing) && listing.updated_at > *stored_at
+            },
+        ),
+        stored_symbol: series.map(|(symbol, _)| symbol),
+        checked,
+        start: span.series_start,
+        end: span.end,
+    };
+    let updated = if full_fetch || request.set_by_hand {
+        None
+    } else {
+        continue_history(conn, http, &request, span.fetch_start)?
+    };
+    match updated {
+        Some((stored, false)) => Ok((stored, false)),
+        // A flat or divergent series is compared with the other listings.
+        Some((stored, true)) => {
+            let chosen =
+                choose_world_index_listing(conn, http, &request).map_or(0, |(stored, _)| stored);
+            Ok((chosen.max(stored), false))
         }
+        None => choose_world_index_listing(conn, http, &request),
     }
-    let symbols = world_index_symbols(conn, stored_symbol.as_deref())?;
+}
+
+/// Fetch the whole world index series and keep the most complete credible listing.
+///
+/// Other listings of the same fund are tried when the current one fails, returns
+/// no closes, stops short of the needed start, or looks doubtful. A shorter
+/// answer never replaces a fuller stored series, unless the ticker was set by hand.
+fn choose_world_index_listing(
+    conn: &Connection,
+    http: &impl MarketHttp,
+    request: &HistoryRequest<'_>,
+) -> Result<(u64, bool)> {
+    let cached = historical_closes(conn, request.isin)?;
+    let symbols = world_index_symbols(conn, request)?;
     let mut last_error = None;
+    let mut chosen: Option<(String, ListingHistory)> = None;
     for (index, symbol) in symbols.iter().enumerate() {
         if index > 0 {
             pause_between_requests();
         }
-        match fetch_symbol_history(http, symbol, span.series_start, span.end) {
+        match fetch_symbol_history(http, symbol, request.start, request.end) {
             Ok(history) if history.closes.is_empty() => {
                 tracing::warn!("world index listing {symbol} returned no closes");
             }
             Ok(history) => {
-                let replace = cached.is_empty()
-                    || stored_symbol
-                        .as_deref()
-                        .is_none_or(|stored| !same_symbol(stored, symbol))
-                    || series_has_mixed_currencies(&cached)
-                    || cached.iter().any(|(_, _, currency)| {
-                        !currency.eq_ignore_ascii_case(&history.closes[0].2)
-                    });
-                let range = (span.series_start, span.end);
-                let stored = if replace {
-                    store_closes(conn, WORLD_INDEX_ISIN, symbol, &history.closes, range, true)?
-                } else {
-                    extend_closes(conn, WORLD_INDEX_ISIN, symbol, &history, range)?
-                };
-                if stored > 0 || !historical_closes(conn, WORLD_INDEX_ISIN)?.is_empty() {
-                    let whole = reaches_back_to(&history.closes, Some(span.series_start));
-                    return Ok((stored, whole));
+                let doubtful = is_doubtful(
+                    &history.closes,
+                    history.live.as_ref(),
+                    request.end,
+                    request.checked && !same_symbol(symbol, &request.primary_symbol),
+                );
+                let whole = reaches_back_to(&history.closes, Some(request.start));
+                let better = chosen.as_ref().is_none_or(|(_, current)| {
+                    world_index_candidate_is_better(current, &history, request.start, request.end)
+                });
+                if better {
+                    chosen = Some((symbol.clone(), history));
                 }
-                tracing::warn!("world index listing {symbol} stored no closes");
+                if whole
+                    && !doubtful
+                    && chosen
+                        .as_ref()
+                        .is_some_and(|(kept, _)| same_symbol(kept, symbol))
+                {
+                    break;
+                }
             }
             Err(err) => {
                 tracing::warn!("world index listing {symbol} failed: {err}");
@@ -904,14 +934,98 @@ fn fetch_world_index_history(
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| Error::Provider {
-        provider: YAHOO_SOURCE,
-        message: "world index listings returned no closes".to_string(),
-    }))
+    let Some((symbol, history)) = chosen else {
+        return Err(last_error.unwrap_or_else(|| Error::Provider {
+            provider: YAHOO_SOURCE,
+            message: "world index listings returned no closes".to_string(),
+        }));
+    };
+    if !request.set_by_hand && world_index_would_shorten(&cached, &history.closes) {
+        tracing::warn!(
+            "world index listing {symbol} is shorter than the stored series, keeping the stored closes"
+        );
+        return Ok((0, false));
+    }
+    let stored_symbol = request.stored_symbol.as_deref();
+    let same_listing = stored_symbol.is_some_and(|stored| same_symbol(stored, &symbol));
+    let one_currency = cached.iter().all(|(_, _, currency)| {
+        history
+            .closes
+            .first()
+            .is_some_and(|(_, _, fetched)| currency.eq_ignore_ascii_case(fetched))
+    });
+    let range = (request.start, request.end);
+    let replace = cached.is_empty()
+        || request.set_by_hand
+        || !same_listing
+        || series_has_mixed_currencies(&cached)
+        || !one_currency;
+    let stored = if replace
+        && (cached.is_empty()
+            || request.set_by_hand
+            || !world_index_would_shorten(&cached, &history.closes))
+    {
+        store_closes(conn, request.isin, &symbol, &history.closes, range, true)?
+    } else if !cached.is_empty() && same_listing && one_currency {
+        extend_closes(conn, request.isin, &symbol, &history, range)?
+    } else {
+        0
+    };
+    let whole = reaches_back_to(&history.closes, Some(request.start));
+    Ok((stored, whole || request.set_by_hand))
+}
+
+/// True when `candidate` covers more of the needed window than `current`.
+fn world_index_candidate_is_better(
+    current: &ListingHistory,
+    candidate: &ListingHistory,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> bool {
+    let current_doubtful = is_doubtful(&current.closes, current.live.as_ref(), end, false);
+    let candidate_doubtful = is_doubtful(&candidate.closes, candidate.live.as_ref(), end, false);
+    if current_doubtful != candidate_doubtful {
+        let oldest = current
+            .closes
+            .first()
+            .map(|(date, _, _)| *date)
+            .unwrap_or(start);
+        return !candidate_doubtful && reaches_back_to(&candidate.closes, Some(oldest));
+    }
+    let current_whole = reaches_back_to(&current.closes, Some(start));
+    let candidate_whole = reaches_back_to(&candidate.closes, Some(start));
+    if candidate_whole != current_whole {
+        return candidate_whole;
+    }
+    match (current.closes.first(), candidate.closes.first()) {
+        (Some((current_first, _, _)), Some((candidate_first, _, _)))
+            if candidate_first != current_first =>
+        {
+            candidate_first < current_first
+        }
+        _ => candidate.closes.len() > current.closes.len(),
+    }
+}
+
+/// True when storing `candidate` would drop days the cache already has.
+fn world_index_would_shorten(cached: &[DatedClose], candidate: &[DatedClose]) -> bool {
+    let (Some((cached_first, _, _)), Some((candidate_first, _, _))) =
+        (cached.first(), candidate.first())
+    else {
+        return false;
+    };
+    if candidate_first > cached_first
+        && (*candidate_first - *cached_first).num_days() > START_TOLERANCE_DAYS
+    {
+        return true;
+    }
+    let cached_last = cached.last().map(|(date, _, _)| *date);
+    let candidate_last = candidate.last().map(|(date, _, _)| *date);
+    candidate.len() < cached.len() && candidate_last <= cached_last
 }
 
 /// Listings to try for the world index, preferred first.
-fn world_index_symbols(conn: &Connection, stored: Option<&str>) -> Result<Vec<String>> {
+fn world_index_symbols(conn: &Connection, request: &HistoryRequest<'_>) -> Result<Vec<String>> {
     let mut symbols = Vec::new();
     let mut push = |symbol: String| {
         if !symbol.trim().is_empty()
@@ -922,10 +1036,11 @@ fn world_index_symbols(conn: &Connection, stored: Option<&str>) -> Result<Vec<St
             symbols.push(symbol);
         }
     };
+    push(request.current_symbol().to_string());
     if let Some(listing) = get_listing(conn, WORLD_INDEX_ISIN)? {
         push(yahoo_symbol(&listing.symbol, &listing.exchange));
     }
-    if let Some(symbol) = stored {
+    if let Some(symbol) = request.stored_symbol.as_deref() {
         push(symbol.to_string());
     }
     push(WORLD_INDEX_SYMBOL.to_string());
@@ -1968,10 +2083,48 @@ mod tests {
     }
 
     fn yahoo_chart(currency: &str, day: NaiveDate, close: &str) -> String {
+        yahoo_chart_days(currency, &[(day, close)])
+    }
+
+    fn yahoo_chart_days(currency: &str, days: &[(NaiveDate, &str)]) -> String {
+        let stamps: Vec<String> = days
+            .iter()
+            .map(|(day, _)| unix_date(*day).to_string())
+            .collect();
+        let closes: Vec<&str> = days.iter().map(|(_, close)| *close).collect();
+        let last = days.last().expect("chart days");
         format!(
-            r#"{{"chart":{{"result":[{{"meta":{{"currency":"{currency}"}},"timestamp":[{}],"indicators":{{"quote":[{{"close":[{close}]}}]}}}}]}}}}"#,
-            unix_date(day)
+            r#"{{"chart":{{"result":[{{"meta":{{"currency":"{currency}","regularMarketPrice":{},"regularMarketTime":{}}},"timestamp":[{}],"indicators":{{"quote":[{{"close":[{}]}}]}}}}]}}}}"#,
+            last.1,
+            unix_date(last.0),
+            stamps.join(","),
+            closes.join(",")
         )
+    }
+
+    fn seed_world_index_history(
+        conn: &Connection,
+        symbol: &str,
+        currency: &str,
+        days: &[(NaiveDate, &str)],
+        start: NaiveDate,
+    ) {
+        for (day, close) in days {
+            upsert_historical_price(
+                conn,
+                &HistoricalPricePoint {
+                    isin: WORLD_INDEX_ISIN.to_string(),
+                    price_date: *day,
+                    price: dec(close),
+                    currency: currency.to_string(),
+                    source: "yahoo".to_string(),
+                },
+            )
+            .unwrap();
+        }
+        upsert_history_series(conn, WORLD_INDEX_ISIN, symbol, currency).unwrap();
+        remember_coverage(conn, &format!("isin:{WORLD_INDEX_ISIN}"), start).unwrap();
+        remember_coverage(conn, &format!("checked:{WORLD_INDEX_ISIN}"), start).unwrap();
     }
 
     fn seed_depot_history_without_world_index(conn: &Connection, trade_date: NaiveDate) {
@@ -2119,6 +2272,288 @@ mod tests {
             .unwrap()
             .iter()
             .any(|point| point.base_currency == "EUR"));
+    }
+
+    #[test]
+    fn a_manual_world_index_ticker_replaces_the_stored_listing() {
+        let conn = open_in_memory().unwrap();
+        let trade_date = NaiveDate::from_ymd_opt(2024, 6, 3).unwrap();
+        seed_depot_history_without_world_index(&conn, trade_date);
+        conn.execute(
+            "INSERT INTO securities (isin, name, as_of) VALUES (?1, 'World Fund', '2024-06-03')",
+            params![WORLD_INDEX_ISIN],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (
+                account_id, content_hash, trade_date, kind, currency, price, shares, amount,
+                isin, value, value_currency, security_name, raw_type, imported_at
+             ) VALUES (77, 'hash-world', '2024-06-03', 'Buy', 'EUR', '90', '1', '90',
+                ?1, '90', 'EUR', 'World Fund', 'Buy', '2024-06-03T00:00:00Z')",
+            params![WORLD_INDEX_ISIN],
+        )
+        .unwrap();
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let index_start = world_index_start(trade_date);
+        seed_world_index_history(
+            &conn,
+            WORLD_INDEX_SYMBOL,
+            "EUR",
+            &[(trade_date, "90"), (today, "91")],
+            index_start,
+        );
+        crate::listings::set_manual_ticker(
+            &conn,
+            WORLD_INDEX_ISIN,
+            "EUNL",
+            Some("GY"),
+            Some("EUR"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE instrument_listings SET updated_at = '2099-01-01T00:00:00Z' WHERE isin = ?1",
+            params![WORLD_INDEX_ISIN],
+        )
+        .unwrap();
+        let manual = "EUNL.DE";
+        let manual_url = yahoo_daily_history_url(
+            manual,
+            unix_date(index_start),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let stored_url = yahoo_daily_history_url(
+            WORLD_INDEX_SYMBOL,
+            unix_date(incremental_start(index_start, Some(today), today)),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let depot_url = yahoo_daily_history_url(
+            "SYNTH.SW",
+            unix_date(incremental_start(trade_date, Some(trade_date), today)),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let http = MapHttp {
+            gets: HashMap::from([
+                (
+                    depot_url,
+                    HttpResponse {
+                        status: 200,
+                        body: yahoo_chart("CHF", trade_date, "10"),
+                    },
+                ),
+                (
+                    manual_url.clone(),
+                    HttpResponse {
+                        status: 200,
+                        body: yahoo_chart_days("EUR", &[(index_start, "90"), (today, "92")]),
+                    },
+                ),
+                (
+                    frankfurter_series_url(index_start, today, "EUR"),
+                    HttpResponse {
+                        status: 200,
+                        body: format!(
+                            r#"{{"base":"EUR","rates":{{"{trade_date}":{{"CHF":"0.95"}},"{today}":{{"CHF":"0.95"}}}}}}"#
+                        ),
+                    },
+                ),
+            ]),
+            seen: RefCell::new(Vec::new()),
+        };
+        refresh_historical_market(&conn, &http).unwrap();
+        assert_eq!(
+            history_series(&conn, WORLD_INDEX_ISIN).unwrap().unwrap().0,
+            manual
+        );
+        let seen = http.seen.borrow();
+        assert!(seen.contains(&manual_url), "{seen:?}");
+        assert!(
+            !seen.contains(&stored_url),
+            "the stored listing must not win over the manual ticker: {seen:?}"
+        );
+        let closes = historical_closes(&conn, WORLD_INDEX_ISIN).unwrap();
+        assert!(closes.iter().any(|(_, price, _)| *price == dec("92")));
+    }
+
+    #[test]
+    fn a_shorter_world_index_listing_does_not_replace_fuller_history() {
+        let conn = open_in_memory().unwrap();
+        let trade_date = NaiveDate::from_ymd_opt(2024, 6, 3).unwrap();
+        seed_depot_history_without_world_index(&conn, trade_date);
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let index_start = world_index_start(trade_date);
+        let earlier = trade_date;
+        seed_world_index_history(
+            &conn,
+            WORLD_INDEX_SYMBOL,
+            "EUR",
+            &[(earlier, "90"), (today, "93")],
+            index_start,
+        );
+        // Force a full fetch: the stored listing cannot be continued.
+        let short = WORLD_INDEX_FALLBACKS[0];
+        let longer = WORLD_INDEX_FALLBACKS[1];
+        let short_url = yahoo_daily_history_url(
+            short,
+            unix_date(index_start),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let longer_url = yahoo_daily_history_url(
+            longer,
+            unix_date(index_start),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let depot_url = yahoo_daily_history_url(
+            "SYNTH.SW",
+            unix_date(incremental_start(trade_date, Some(trade_date), today)),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let http = MapHttp {
+            gets: HashMap::from([
+                (
+                    depot_url,
+                    HttpResponse {
+                        status: 200,
+                        body: yahoo_chart("CHF", trade_date, "10"),
+                    },
+                ),
+                (
+                    short_url.clone(),
+                    HttpResponse {
+                        status: 200,
+                        body: yahoo_chart("EUR", today, "80"),
+                    },
+                ),
+                (
+                    longer_url.clone(),
+                    HttpResponse {
+                        status: 200,
+                        body: yahoo_chart_days(
+                            "USD",
+                            &[(index_start, "100"), (earlier, "101"), (today, "104")],
+                        ),
+                    },
+                ),
+                (
+                    frankfurter_series_url(index_start, today, "EUR"),
+                    HttpResponse {
+                        status: 200,
+                        body: format!(
+                            r#"{{"base":"EUR","rates":{{"{trade_date}":{{"CHF":"0.95"}}}}}}"#
+                        ),
+                    },
+                ),
+                (
+                    frankfurter_series_url(index_start, today, "USD"),
+                    HttpResponse {
+                        status: 200,
+                        body: format!(
+                            r#"{{"base":"USD","rates":{{"{index_start}":{{"CHF":"0.90"}},"{today}":{{"CHF":"0.90"}}}}}}"#
+                        ),
+                    },
+                ),
+            ]),
+            seen: RefCell::new(Vec::new()),
+        };
+        refresh_historical_market(&conn, &http).unwrap();
+        let closes = historical_closes(&conn, WORLD_INDEX_ISIN).unwrap();
+        assert!(
+            closes.iter().any(|(date, _, _)| *date == earlier),
+            "the earlier stored close must stay"
+        );
+        assert!(closes.len() >= 2, "{closes:?}");
+        let seen = http.seen.borrow();
+        assert!(seen.contains(&short_url), "{seen:?}");
+        assert!(seen.contains(&longer_url), "{seen:?}");
+        assert_ne!(
+            historical_closes(&conn, WORLD_INDEX_ISIN).unwrap().len(),
+            1,
+            "a one-day fallback must not wipe the stored series"
+        );
+    }
+
+    #[test]
+    fn a_doubtful_world_index_series_is_compared_with_other_listings() {
+        let conn = open_in_memory().unwrap();
+        let trade_date = NaiveDate::from_ymd_opt(2024, 6, 3).unwrap();
+        seed_depot_history_without_world_index(&conn, trade_date);
+        let today = crate::settings::snapshot_today(&conn).unwrap();
+        let index_start = world_index_start(trade_date);
+        let stale = today.checked_sub_days(Days::new(12)).unwrap_or(trade_date);
+        seed_world_index_history(
+            &conn,
+            WORLD_INDEX_SYMBOL,
+            "EUR",
+            &[(index_start, "90"), (stale, "90")],
+            index_start,
+        );
+        let overlap = incremental_start(index_start, Some(stale), today);
+        let stored_url = yahoo_daily_history_url(
+            WORLD_INDEX_SYMBOL,
+            unix_date(overlap),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let fallback = WORLD_INDEX_FALLBACKS[0];
+        let fallback_url = yahoo_daily_history_url(
+            fallback,
+            unix_date(index_start),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let depot_url = yahoo_daily_history_url(
+            "SYNTH.SW",
+            unix_date(incremental_start(trade_date, Some(trade_date), today)),
+            unix_date(today.succ_opt().unwrap()),
+        );
+        let http = MapHttp {
+            gets: HashMap::from([
+                (
+                    depot_url,
+                    HttpResponse {
+                        status: 200,
+                        body: yahoo_chart("CHF", trade_date, "10"),
+                    },
+                ),
+                (
+                    stored_url,
+                    HttpResponse {
+                        status: 200,
+                        body: yahoo_chart("EUR", stale, "90"),
+                    },
+                ),
+                (
+                    fallback_url.clone(),
+                    HttpResponse {
+                        status: 200,
+                        body: yahoo_chart_days(
+                            "EUR",
+                            &[(index_start, "90"), (stale, "90"), (today, "94")],
+                        ),
+                    },
+                ),
+                (
+                    frankfurter_series_url(index_start, today, "EUR"),
+                    HttpResponse {
+                        status: 200,
+                        body: format!(
+                            r#"{{"base":"EUR","rates":{{"{index_start}":{{"CHF":"0.95"}},"{today}":{{"CHF":"0.95"}}}}}}"#
+                        ),
+                    },
+                ),
+            ]),
+            seen: RefCell::new(Vec::new()),
+        };
+        refresh_historical_market(&conn, &http).unwrap();
+        let closes = historical_closes(&conn, WORLD_INDEX_ISIN).unwrap();
+        assert!(
+            closes
+                .iter()
+                .any(|(date, price, _)| *date == today && *price == dec("94")),
+            "{closes:?}"
+        );
+        assert_eq!(
+            history_series(&conn, WORLD_INDEX_ISIN).unwrap().unwrap().0,
+            fallback
+        );
+        assert!(http.seen.borrow().contains(&fallback_url));
     }
 
     #[test]
